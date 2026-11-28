@@ -122,65 +122,131 @@ async function syncRejectedDialInPasswords(ispId, prisma, options = {}) {
       }
     }
 
-    const updatedUsers = [];
+    // Batch-load all matching ConnectionUsers in 1 DB query
+    const candidateUsernames = Array.from(latestAttemptByUser.keys());
+    const connectionUsers = await prisma.ConnectionUser.findMany({
+      where: {
+        username: { in: candidateUsernames },
+        ...(targetIspId ? { ispId: targetIspId } : {}),
+        isDeleted: false
+      },
+      include: { customer: true }
+    });
+    const cuByUsername = new Map(connectionUsers.map(cu => [cu.username, cu]));
 
+    const usersToUpdate = [];
     for (const [username, log] of latestAttemptByUser.entries()) {
       const dialedPassword = String(log.pass || log.password || '').trim();
       if (!dialedPassword) continue;
+      const connectionUser = cuByUsername.get(username);
+      if (!connectionUser || connectionUser.password === dialedPassword) continue;
+      usersToUpdate.push({ username, dialedPassword, connectionUser });
+    }
 
-      // Check if ConnectionUser exists in CMS database
-      const connectionUser = await prisma.ConnectionUser.findFirst({
-        where: {
-          username: username,
-          ...(targetIspId ? { ispId: targetIspId } : {}),
-          isDeleted: false
-        },
-        include: { customer: true }
-      });
+    if (usersToUpdate.length === 0) {
+      return {
+        success: true,
+        enabled,
+        totalRejectionsScanned: candidateLogs.length,
+        updatedUsersCount: 0,
+        updatedUsers: []
+      };
+    }
 
-      if (!connectionUser) {
-        continue;
-      }
-
-      // If password in CMS or RADIUS differs from dialed password, update it!
-      if (connectionUser.password !== dialedPassword) {
-        console.log(`[RADIUS AUTO-PWD] Capturing new password for user '${username}' (Old: '${connectionUser.password}' -> Dialed: '${dialedPassword}')`);
-
-        // 1. Update ConnectionUser in DB
-        await prisma.ConnectionUser.update({
-          where: { id: connectionUser.id },
-          data: {
-            password: dialedPassword,
-            updatedAt: new Date()
-          }
-        });
-
-        // 2. Update FreeRADIUS radcheck password
-        await radiusClient.updateUserPassword(username, dialedPassword).catch(err => {
-          console.warn(`[RADIUS AUTO-PWD] Note: radcheck update for '${username}':`, err.message);
-        });
-
-        // 2b. Disconnect active/stale session so NAS/PPP reconnects with the new password and gets Access-Accept
-        let disconnected = false;
-        if (disconnectSession) {
-          try {
-            if (typeof radiusClient.disconnectUserSession === 'function') {
-              await radiusClient.disconnectUserSession(username);
-            } else {
-              await radiusClient.sendCoA(username, { action: 'disconnect' });
-            }
-            disconnected = true;
-          } catch (discErr) {
-            console.warn(`[RADIUS AUTO-PWD] Note: disconnect session for '${username}':`, discErr.message);
-          }
+    // Pre-fetch radcheck once in bulk when updating multiple users (avoids N * 80k radcheck scans)
+    const radcheckByUser = new Map();
+    if (usersToUpdate.length > 5) {
+      let rcOffset = 0;
+      const rcSeen = new Set();
+      while (true) {
+        const page = await radiusClient.getRadcheck(1000, rcOffset).catch(() => []);
+        if (!Array.isArray(page) || page.length === 0) break;
+        const firstId = page[0]?.id;
+        if (firstId !== undefined && rcSeen.has(firstId)) break;
+        if (firstId !== undefined) rcSeen.add(firstId);
+        for (const entry of page) {
+          if (!entry?.username) continue;
+          if (!radcheckByUser.has(entry.username)) radcheckByUser.set(entry.username, []);
+          radcheckByUser.get(entry.username).push(entry);
         }
+        rcOffset += page.length;
+      }
+    }
 
-        // 3. Update Portal User password hash if exists
-        try {
-          if (connectionUser.customerId) {
-            const portalUser = await prisma.User.findFirst({
-              where: { customerId: connectionUser.customerId }
-            });
+    // Pre-fetch portal users in 1 DB query
+    const customerIds = Array.from(new Set(usersToUpdate.map(u => u.connectionUser.customerId).filter(Boolean)));
+    const portalUsers = customerIds.length > 0
+      ? await prisma.User.findMany({ where: { customerId: { in: customerIds } } }).catch(() => [])
+      : [];
+    const portalUserByCustomerId = new Map(portalUsers.map(u => [u.customerId, u]));
+
+    const updatedUsers = [];
+    const BATCH_SIZE = 15;
+
+    for (let i = 0; i < usersToUpdate.length; i += BATCH_SIZE) {
+      const batch = usersToUpdate.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async ({ username, dialedPassword, connectionUser }) => {
+          console.log(`[RADIUS AUTO-PWD] Capturing new password for user '${username}' (Old: '${connectionUser.password}' -> Dialed: '${dialedPassword}')`);
+
+          // 1. Update ConnectionUser in DB
+          await prisma.ConnectionUser.update({
+            where: { id: connectionUser.id },
+            data: {
+              password: dialedPassword,
+              updatedAt: new Date()
+            }
+          });
+
+          // 2. Update FreeRADIUS radcheck password using pre-fetched map (or direct lookup for small batches)
+          try {
+            const entries = usersToUpdate.length > 5
+              ? (radcheckByUser.get(username) || [])
+              : await radiusClient.getRadcheckByUsername(username).catch(() => []);
+            const passwordEntries = entries.filter(
+              e => ['cleartext-password', 'user-password', 'md5-password', 'password'].includes(String(e.attribute || '').toLowerCase())
+            );
+            if (passwordEntries.length > 0) {
+              const [primary, ...duplicates] = passwordEntries;
+              await radiusClient.updateRadcheck(primary.id, {
+                username,
+                attribute: 'Cleartext-Password',
+                op: ':=',
+                value: dialedPassword
+              });
+              for (const dup of duplicates) {
+                if (dup?.id) await radiusClient.deleteRadcheck(dup.id).catch(() => {});
+              }
+            } else {
+              await radiusClient.createRadcheck({
+                username,
+                attribute: 'Cleartext-Password',
+                op: ':=',
+                value: dialedPassword
+              });
+            }
+          } catch (err) {
+            console.warn(`[RADIUS AUTO-PWD] Note: radcheck update for '${username}':`, err.message);
+          }
+
+          // 2b. Disconnect active/stale session so NAS/PPP reconnects with the new password and gets Access-Accept
+          let disconnected = false;
+          if (disconnectSession) {
+            try {
+              if (typeof radiusClient.disconnectUserSession === 'function') {
+                await radiusClient.disconnectUserSession(username);
+              } else {
+                await radiusClient.sendCoA(username, { action: 'disconnect' });
+              }
+              disconnected = true;
+            } catch (discErr) {
+              console.warn(`[RADIUS AUTO-PWD] Note: disconnect session for '${username}':`, discErr.message);
+            }
+          }
+
+          // 3. Update Portal User password hash if exists
+          try {
+            const portalUser = connectionUser.customerId ? portalUserByCustomerId.get(connectionUser.customerId) : null;
             if (portalUser) {
               const passwordHash = await bcrypt.hash(dialedPassword, 10);
               await prisma.User.update({
@@ -191,20 +257,20 @@ async function syncRejectedDialInPasswords(ispId, prisma, options = {}) {
                 }
               });
             }
+          } catch (usrErr) {
+            console.warn(`[RADIUS AUTO-PWD] Portal password update note for '${username}':`, usrErr.message);
           }
-        } catch (usrErr) {
-          console.warn(`[RADIUS AUTO-PWD] Portal password update note for '${username}':`, usrErr.message);
-        }
 
-        updatedUsers.push({
-          username,
-          customerId: connectionUser.customerId,
-          customerUniqueId: connectionUser.customer?.customerUniqueId || null,
-          dialedPassword,
-          disconnected,
-          updatedAt: new Date().toISOString()
-        });
-      }
+          updatedUsers.push({
+            username,
+            customerId: connectionUser.customerId,
+            customerUniqueId: connectionUser.customer?.customerUniqueId || null,
+            dialedPassword,
+            disconnected,
+            updatedAt: new Date().toISOString()
+          });
+        })
+      );
     }
 
     return {
