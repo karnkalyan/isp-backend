@@ -182,8 +182,18 @@ async function syncRejectedDialInPasswords(ispId, prisma, options = {}) {
 
     const updatedUsers = [];
     const BATCH_SIZE = 15;
+    const totalToUpdate = usersToUpdate.length;
+    const startedAt = Date.now();
+    const formatDuration = (ms) => {
+      const totalSec = Math.max(0, Math.round(ms / 1000));
+      const mins = Math.floor(totalSec / 60);
+      const secs = totalSec % 60;
+      return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+    };
 
-    for (let i = 0; i < usersToUpdate.length; i += BATCH_SIZE) {
+    console.log(`[RADIUS AUTO-PWD] Found ${totalToUpdate} user(s) to update. Starting batch updates...`);
+
+    for (let i = 0; i < totalToUpdate; i += BATCH_SIZE) {
       const batch = usersToUpdate.slice(i, i + BATCH_SIZE);
       await Promise.all(
         batch.map(async ({ username, dialedPassword, connectionUser }) => {
@@ -270,6 +280,14 @@ async function syncRejectedDialInPasswords(ispId, prisma, options = {}) {
             updatedAt: new Date().toISOString()
           });
         })
+      );
+
+      const done = Math.min(i + batch.length, totalToUpdate);
+      const elapsedMs = Date.now() - startedAt;
+      const pct = ((done / totalToUpdate) * 100).toFixed(1);
+      const etaMs = done > 0 ? (elapsedMs / done) * (totalToUpdate - done) : 0;
+      console.log(
+        `[RADIUS AUTO-PWD] Progress: ${done}/${totalToUpdate} (${pct}%) | Elapsed: ${formatDuration(elapsedMs)} | ETA: ${formatDuration(etaMs)}`
       );
     }
 

@@ -100,8 +100,17 @@ async function syncOntPasswordsToRadiusAndDb(ispId, prisma, options = {}) {
   const updatedUsers = [];
 
   const projection = '_id,_deviceId,InternetGatewayDevice.WANDevice,Device.PPP';
+  const totalDevices = validDevices.length;
+  const startedAt = Date.now();
+  const formatDuration = (ms) => {
+    const totalSec = Math.max(0, Math.round(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  };
+  console.log(`[ONT PWD SYNC] Scanning ${totalDevices} ONT device(s)...`);
 
-  for (let i = 0; i < validDevices.length; i += 10) {
+  for (let i = 0; i < totalDevices; i += 10) {
     const batch = validDevices.slice(i, i + 10);
     await Promise.all(
       batch.map(async (dev) => {
@@ -166,6 +175,12 @@ async function syncOntPasswordsToRadiusAndDb(ispId, prisma, options = {}) {
           console.warn(`[ONT PWD SYNC] Failed for serial ${serial}: ${err.message}`);
         }
       })
+    );
+    const elapsedMs = Date.now() - startedAt;
+    const pct = totalDevices > 0 ? ((scanned / totalDevices) * 100).toFixed(1) : '100.0';
+    const etaMs = scanned > 0 ? (elapsedMs / scanned) * (totalDevices - scanned) : 0;
+    console.log(
+      `[ONT PWD SYNC] Progress: ${scanned}/${totalDevices} (${pct}%) | Updated: ${updatedCount} | Elapsed: ${formatDuration(elapsedMs)} | ETA: ${formatDuration(etaMs)}`
     );
   }
 
