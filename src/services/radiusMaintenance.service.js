@@ -322,17 +322,19 @@ async function disconnectAllActiveRadiusSessions(ispId) {
   }
 
   const sessions = await client.getActiveSessions();
-  const usernames = Array.from(
-    new Set(
-      (Array.isArray(sessions) ? sessions : [])
-        .map((s) => String(s?.username || s?.UserName || '').trim())
-        .filter(Boolean)
-    )
-  );
+  const sessionsList = Array.isArray(sessions) ? sessions : [];
+  const sessionByUser = new Map();
+  for (const s of sessionsList) {
+    const username = String(s?.username || s?.UserName || '').trim();
+    if (!username || sessionByUser.has(username)) continue;
+    sessionByUser.set(username, s?.acctsessionid || s?.acctSessionId || null);
+  }
+  const targets = Array.from(sessionByUser.entries()).map(([username, sessionId]) => ({ username, sessionId }));
 
   let disconnected = 0;
   let failed = 0;
-  const total = usernames.length;
+  let done = 0;
+  const total = targets.length;
   const startedAt = Date.now();
   const formatDuration = (ms) => {
     const totalSec = Math.max(0, Math.round(ms / 1000));
@@ -340,37 +342,49 @@ async function disconnectAllActiveRadiusSessions(ispId) {
     const secs = totalSec % 60;
     return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
   };
-  console.log(`[DISCONNECT ALL] Found ${Array.isArray(sessions) ? sessions.length : 0} active sessions (${total} unique users). Starting CoA disconnect...`);
+  console.log(`[DISCONNECT ALL] Found ${sessionsList.length} active sessions (${total} unique users). Sending CoA disconnect (concurrency=25, timeout=3s)...`);
 
-  const BATCH_SIZE = 3;
-  for (let i = 0; i < total; i += BATCH_SIZE) {
-    const batch = usernames.slice(i, i + BATCH_SIZE);
-    const results = await Promise.all(
-      batch.map((username) =>
-        client
-          .sendCoA(username, { action: 'disconnect' })
-          .then(() => true)
-          .catch(() => false)
+  const withTimeout = (promise, ms) =>
+    Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
+    ]);
+
+  let cursor = 0;
+  const CONCURRENCY = 25;
+  const worker = async () => {
+    while (cursor < total) {
+      const idx = cursor++;
+      const { username, sessionId } = targets[idx];
+      const ok = await withTimeout(
+        client.sendCoA(username, { action: 'disconnect', ...(sessionId ? { sessionId } : {}) }),
+        3000
       )
-    );
-    for (const ok of results) {
+        .then(() => true)
+        .catch(() => false);
+
       if (ok) disconnected++;
       else failed++;
+      done++;
+
+      if (done % 25 === 0 || done === total) {
+        const elapsedMs = Date.now() - startedAt;
+        const pct = total > 0 ? ((done / total) * 100).toFixed(1) : '100.0';
+        const etaMs = done > 0 ? (elapsedMs / done) * (total - done) : 0;
+        console.log(
+          `[DISCONNECT ALL] Progress: ${done}/${total} (${pct}%) | Disconnected: ${disconnected} | Timeout/Failed: ${failed} | Elapsed: ${formatDuration(elapsedMs)} | ETA: ${formatDuration(etaMs)}`
+        );
+      }
     }
-    const done = Math.min(i + batch.length, total);
-    const elapsedMs = Date.now() - startedAt;
-    const pct = total > 0 ? ((done / total) * 100).toFixed(1) : '100.0';
-    const etaMs = done > 0 ? (elapsedMs / done) * (total - done) : 0;
-    console.log(
-      `[DISCONNECT ALL] Progress: ${done}/${total} (${pct}%) | Disconnected: ${disconnected} | Timeout/Failed: ${failed} | Elapsed: ${formatDuration(elapsedMs)} | ETA: ${formatDuration(etaMs)}`
-    );
-  }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, Math.max(1, total)) }, () => worker()));
 
   return {
     success: true,
     ispId: targetIspId,
-    activeSessionsFound: Array.isArray(sessions) ? sessions.length : 0,
-    uniqueUsers: usernames.length,
+    activeSessionsFound: sessionsList.length,
+    uniqueUsers: total,
     disconnected,
     failed,
   };
