@@ -14,7 +14,7 @@ async function main() {
 
   const ispIds = ispArg
     ? [Number(ispArg)]
-    : (await prisma.iSP.findMany({ where: { isDeleted: false }, select: { id: true } })).map((i) => i.id);
+    : (await prisma.iSP.findMany({ select: { id: true } })).map((i) => i.id);
 
   for (const ispId of ispIds) {
     console.log(`[radius:disconnect-all] Sending CoA disconnect to all active sessions for ISP #${ispId}...`);

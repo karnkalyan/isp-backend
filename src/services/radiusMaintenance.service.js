@@ -72,7 +72,6 @@ async function syncOntPasswordsToRadiusAndDb(ispId, prisma, options = {}) {
   }
 
   const deviceWhere = {
-    isDeleted: false,
     serialNumber: serialNumber ? String(serialNumber).trim() : { not: null },
     customer: { ispId: targetIspId, isDeleted: false },
   };

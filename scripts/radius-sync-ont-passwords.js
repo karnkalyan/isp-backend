@@ -17,7 +17,7 @@ async function main() {
 
   const ispIds = ispArg
     ? [Number(ispArg)]
-    : (await prisma.iSP.findMany({ where: { isDeleted: false }, select: { id: true } })).map((i) => i.id);
+    : (await prisma.iSP.findMany({ select: { id: true } })).map((i) => i.id);
 
   for (const ispId of ispIds) {
     console.log(`[radius:sync-ont-passwords] Running for ISP #${ispId}...`);
