@@ -1,7 +1,24 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
 const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
 const { disconnectAllActiveRadiusSessions } = require('../src/services/radiusMaintenance.service');
+
+if (process.argv.includes('--background')) {
+  const args = process.argv.slice(2).filter((a) => a !== '--background');
+  const logFile = path.join('/tmp', 'radius-disconnect-all.log');
+  const out = fs.openSync(logFile, 'a');
+  const child = spawn(process.execPath, [__filename, ...args], {
+    detached: true,
+    stdio: ['ignore', out, out],
+  });
+  child.unref();
+  console.log(`[radius:disconnect-all] Started in background (PID: ${child.pid}). Logs: ${logFile}`);
+  process.exit(0);
+}
+
+const prisma = new PrismaClient();
 
 function getArg(name) {
   const prefix = `--${name}=`;

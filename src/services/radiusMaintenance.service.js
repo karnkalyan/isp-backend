@@ -342,24 +342,34 @@ async function disconnectAllActiveRadiusSessions(ispId) {
     const secs = totalSec % 60;
     return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
   };
-  console.log(`[DISCONNECT ALL] Found ${sessionsList.length} active sessions (${total} unique users). Sending CoA disconnect (concurrency=25, timeout=3s)...`);
-
-  const withTimeout = (promise, ms) =>
-    Promise.race([
-      promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
-    ]);
+  console.log(`[DISCONNECT ALL] Found ${sessionsList.length} active sessions (${total} unique users). Sending CoA disconnect (concurrency=25, timeout=2.5s)...`);
 
   let cursor = 0;
   const CONCURRENCY = 25;
+  const isTTY = Boolean(process.stdout.isTTY);
+  const renderProgress = (final = false) => {
+    const elapsedMs = Date.now() - startedAt;
+    const pct = total > 0 ? ((done / total) * 100).toFixed(1) : '100.0';
+    const etaMs = done > 0 ? (elapsedMs / done) * (total - done) : 0;
+    const line = `[DISCONNECT ALL] Progress: ${done}/${total} (${pct}%) | Disconnected: ${disconnected} | Timeout/Failed: ${failed} | Elapsed: ${formatDuration(elapsedMs)} | ETA: ${formatDuration(etaMs)}`;
+    if (isTTY) {
+      process.stdout.write(`\r${line}   ${final ? '\n' : ''}`);
+    } else if (final || done % 100 === 0) {
+      console.log(line);
+    }
+  };
+
   const worker = async () => {
     while (cursor < total) {
       const idx = cursor++;
       const { username, sessionId } = targets[idx];
-      const ok = await withTimeout(
-        client.sendCoA(username, { action: 'disconnect', ...(sessionId ? { sessionId } : {}) }),
-        3000
-      )
+      const ok = await client
+        .sendCoA(username, {
+          action: 'disconnect',
+          ...(sessionId ? { sessionId } : {}),
+          timeout: 2500,
+          silent: true,
+        })
         .then(() => true)
         .catch(() => false);
 
@@ -367,13 +377,8 @@ async function disconnectAllActiveRadiusSessions(ispId) {
       else failed++;
       done++;
 
-      if (done % 25 === 0 || done === total) {
-        const elapsedMs = Date.now() - startedAt;
-        const pct = total > 0 ? ((done / total) * 100).toFixed(1) : '100.0';
-        const etaMs = done > 0 ? (elapsedMs / done) * (total - done) : 0;
-        console.log(
-          `[DISCONNECT ALL] Progress: ${done}/${total} (${pct}%) | Disconnected: ${disconnected} | Timeout/Failed: ${failed} | Elapsed: ${formatDuration(elapsedMs)} | ETA: ${formatDuration(etaMs)}`
-        );
+      if (done % 10 === 0 || done === total) {
+        renderProgress(done === total);
       }
     }
   };

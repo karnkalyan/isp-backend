@@ -220,7 +220,7 @@ class RadiusClient {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`
         },
-        timeout: 10000
+        timeout: Number(requestOptions?.timeout) || 10000
       };
 
       if (method.toLowerCase() === 'get') {
@@ -245,17 +245,19 @@ class RadiusClient {
       return response.data;
 
     } catch (error) {
-      console.error(`[RADIUS API ERROR] ${method} ${endpoint}:`, {
+      if (!requestOptions?.silent) {
+        console.error(`[RADIUS API ERROR] ${method} ${endpoint}:`, {
         status: error.response?.status,
         data: error.response?.data,
         message: error.message
-      });
+        });
+      }
 
       if (error.response?.status === 401 && retry) {
         console.log('[RADIUS] Token expired, re-authenticating...');
         this.#token = null;
         this.#tokenExpiry = null;
-        return this.#apiRequest(method, endpoint, data, false);
+        return this.#apiRequest(method, endpoint, data, false, requestOptions);
       }
 
       const err = new Error(error.response?.data?.message || error.message);
@@ -803,10 +805,11 @@ class RadiusClient {
     const action = options.action || 'disconnect';
     if (action === 'disconnect') {
       const sessionId = options.sessionId || options.acctSessionId;
+      const reqOpts = { timeout: options.timeout, silent: options.silent };
       if (sessionId) {
-        return this.#apiRequest('post', `/api/disconnect/session/${sessionId}`);
+        return this.#apiRequest('post', `/api/disconnect/session/${sessionId}`, null, true, reqOpts);
       } else {
-        return this.#apiRequest('post', `/api/disconnect/${username}`);
+        return this.#apiRequest('post', `/api/disconnect/${username}`, null, true, reqOpts);
       }
     }
 

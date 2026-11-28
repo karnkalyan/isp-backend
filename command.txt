@@ -65,8 +65,14 @@ docker exec -it kisan-api npm run radius:deduplicate -- --isp-id=2
 --------------------------------------------------------------------
 5. DISCONNECT ALL ACTIVE RADIUS SESSIONS (CoA)
 --------------------------------------------------------------------
-# Send CoA disconnect to all active online users
+# Send CoA disconnect to all active online users (live single-line ETA)
 docker exec -it kisan-api npm run radius:disconnect-all
+
+# Run in background inside container and exit immediately
+docker exec -it kisan-api npm run radius:disconnect-all -- --background
+
+# Watch background progress log
+docker exec -it kisan-api tail -f /tmp/radius-disconnect-all.log
 
 # For a specific ISP ID
 docker exec -it kisan-api npm run radius:disconnect-all -- --isp-id=2
