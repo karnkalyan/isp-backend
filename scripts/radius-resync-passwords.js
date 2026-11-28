@@ -1,6 +1,5 @@
 require('dotenv').config();
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../prisma/client.js');
 const { syncRejectedDialInPasswords } = require('../src/services/radiusAutoPassword.service');
 
 function getArg(name) {

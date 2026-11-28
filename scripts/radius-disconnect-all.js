@@ -2,8 +2,6 @@ require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { PrismaClient } = require('@prisma/client');
-const { disconnectAllActiveRadiusSessions } = require('../src/services/radiusMaintenance.service');
 
 if (process.argv.includes('--background')) {
   const args = process.argv.slice(2).filter((a) => a !== '--background');
@@ -18,7 +16,8 @@ if (process.argv.includes('--background')) {
   process.exit(0);
 }
 
-const prisma = new PrismaClient();
+const prisma = require('../prisma/client.js');
+const { disconnectAllActiveRadiusSessions } = require('../src/services/radiusMaintenance.service');
 
 function getArg(name) {
   const prefix = `--${name}=`;
