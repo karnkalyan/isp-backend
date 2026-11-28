@@ -332,8 +332,19 @@ async function disconnectAllActiveRadiusSessions(ispId) {
 
   let disconnected = 0;
   let failed = 0;
-  for (let i = 0; i < usernames.length; i += 10) {
-    const batch = usernames.slice(i, i + 10);
+  const total = usernames.length;
+  const startedAt = Date.now();
+  const formatDuration = (ms) => {
+    const totalSec = Math.max(0, Math.round(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  };
+  console.log(`[DISCONNECT ALL] Found ${Array.isArray(sessions) ? sessions.length : 0} active sessions (${total} unique users). Starting CoA disconnect...`);
+
+  const BATCH_SIZE = 3;
+  for (let i = 0; i < total; i += BATCH_SIZE) {
+    const batch = usernames.slice(i, i + BATCH_SIZE);
     const results = await Promise.all(
       batch.map((username) =>
         client
@@ -346,6 +357,13 @@ async function disconnectAllActiveRadiusSessions(ispId) {
       if (ok) disconnected++;
       else failed++;
     }
+    const done = Math.min(i + batch.length, total);
+    const elapsedMs = Date.now() - startedAt;
+    const pct = total > 0 ? ((done / total) * 100).toFixed(1) : '100.0';
+    const etaMs = done > 0 ? (elapsedMs / done) * (total - done) : 0;
+    console.log(
+      `[DISCONNECT ALL] Progress: ${done}/${total} (${pct}%) | Disconnected: ${disconnected} | Timeout/Failed: ${failed} | Elapsed: ${formatDuration(elapsedMs)} | ETA: ${formatDuration(etaMs)}`
+    );
   }
 
   return {
