@@ -55,10 +55,24 @@ async function syncRejectedDialInPasswords(ispId, prisma, options = {}) {
       };
     }
 
-    // Fetch recent radpostauth records (large limit so newest attempts are included)
-    let postAuthLogs = await radiusClient.getRadpostauthlimit(limit).catch(() => []);
-    if ((!Array.isArray(postAuthLogs) || postAuthLogs.length === 0) && forceResync) {
-      postAuthLogs = await radiusClient.getRadpostauth().catch(() => []);
+    // Fetch radpostauth records with offset pagination (handles RADIUS API 1000-row caps and large/all limits)
+    const maxRows = (limit === 'all' || Number(limit) === 0) ? Infinity : Math.max(1, Number(limit) || 5000);
+    const postAuthLogs = [];
+    const seenFirstIds = new Set();
+    let offset = 0;
+    const pageSize = Math.min(1000, maxRows);
+    while (postAuthLogs.length < maxRows) {
+      const page = await radiusClient.getRadpostauthlimit(pageSize, offset).catch(() => []);
+      if (!Array.isArray(page) || page.length === 0) break;
+      const firstId = page[0]?.id;
+      if (firstId !== undefined && seenFirstIds.has(firstId)) break;
+      if (firstId !== undefined) seenFirstIds.add(firstId);
+      postAuthLogs.push(...page);
+      offset += page.length;
+    }
+    if (postAuthLogs.length === 0 && forceResync) {
+      const fallback = await radiusClient.getRadpostauth().catch(() => []);
+      if (Array.isArray(fallback)) postAuthLogs.push(...fallback);
     }
     if (!Array.isArray(postAuthLogs) || postAuthLogs.length === 0) {
       return {

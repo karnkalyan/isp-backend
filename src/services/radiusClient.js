@@ -712,8 +712,8 @@ class RadiusClient {
     return this.#apiRequest('get', '/api/radpostauth');
   }
 
-  async getRadpostauthlimit(limit) {
-    return this.#apiRequest('get', `/api/radpostauth?limit=${limit}`);
+  async getRadpostauthlimit(limit, offset = 0) {
+    return this.#apiRequest('get', offset ? `/api/radpostauth?limit=${limit}&offset=${offset}` : `/api/radpostauth?limit=${limit}`);
   }
 
   // Get radpostauth by username

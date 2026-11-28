@@ -10,7 +10,8 @@ function getArg(name) {
 
 async function main() {
   const ispArg = getArg('isp-id');
-  const limit = Number(getArg('limit') || 10000);
+  const rawLimit = getArg('limit');
+  const limit = rawLimit === 'all' ? 'all' : (rawLimit !== null ? Number(rawLimit) : 10000);
   const disconnectSession = !process.argv.includes('--no-disconnect');
 
   const ispIds = ispArg
