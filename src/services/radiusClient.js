@@ -209,7 +209,7 @@ class RadiusClient {
     return this.#token;
   }
 
-  async #apiRequest(method, endpoint, data = undefined, retry = true) {
+  async #apiRequest(method, endpoint, data = undefined, retry = true, requestOptions = {}) {
     try {
       const token = await this.#getToken();
 
