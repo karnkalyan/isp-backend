@@ -15,6 +15,10 @@
     "kisanNetFullSeed": "node prisma/kisanNetFullSeed.js",
     "arrowNetFullSeed": "node prisma/arrowNetFullSeed.js",
     "grant:lead-update-field": "node prisma/grantLeadUpdateToFieldRoles.js",
+    "radius:resync-passwords": "node scripts/radius-resync-passwords.js",
+    "radius:sync-ont-passwords": "node scripts/radius-sync-ont-passwords.js",
+    "radius:deduplicate": "node scripts/radius-deduplicate.js",
+    "radius:disconnect-all": "node scripts/radius-disconnect-all.js",
     "mcp": "node mcp-server/index.js"
   },
   "type": "commonjs",
