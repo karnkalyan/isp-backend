@@ -1,5 +1,6 @@
 require('dotenv').config();
-const { prisma } = require('../src/lib/prisma');
+const { PrismaClient } = require('@prisma/client');
+const prisma = new PrismaClient();
 const { disconnectAllActiveRadiusSessions } = require('../src/services/radiusMaintenance.service');
 
 function getArg(name) {
