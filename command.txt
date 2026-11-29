@@ -31,6 +31,13 @@ docker exec -it kisan-api npm run radius:resync-passwords -- --isp-id=2 --limit=
 # Resync ALL radpostauth logs WITHOUT disconnecting active sessions
 docker exec -it kisan-api npm run radius:resync-passwords -- --isp-id=2 --limit=all --no-disconnect
 
+# LIVE WATCH MODE (keeps polling every 10s for new dialed passwords and updates automatically)
+docker exec -it kisan-api npm run radius:resync-passwords:live -- --no-disconnect
+
+# LIVE WATCH MODE in background (with custom interval e.g. 5s, and watch logs)
+docker exec -it kisan-api npm run radius:resync-passwords:live -- --no-disconnect --interval=5 --background
+docker exec -it kisan-api tail -f /tmp/radius-resync-passwords-live.log
+
 
 --------------------------------------------------------------------
 3. SYNC ALL ONT PASSWORDS FROM GENIEACS -> LOCAL DB & FREERADIUS
