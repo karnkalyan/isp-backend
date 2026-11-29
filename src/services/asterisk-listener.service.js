@@ -150,11 +150,13 @@ class AsteriskListenerService extends EventEmitter {
     if (lower === 'newchannel') {
       const channel = event.Channel;
       const callerId = event.CallerIDNum || event.CallerID || '';
+      const called = event.Exten || event.ConnectedLineNum || '';
       const uniqueid = event.Uniqueid || event.Linkedid || channel;
       this.#broadcast('asterisk.call.start', {
         ispId: this.#ispId,
         channel,
         caller: callerId,
+        called,
         uniqueid,
         status: 'Ringing'
       });
@@ -165,6 +167,8 @@ class AsteriskListenerService extends EventEmitter {
         this.#broadcast('asterisk.call.answered', {
           ispId: this.#ispId,
           channel: event.Channel,
+          caller: event.CallerIDNum || event.CallerID || '',
+          called: event.Exten || event.ConnectedLineNum || '',
           status: 'Up'
         });
         await this.#upsertActiveCall(event, 'Up');

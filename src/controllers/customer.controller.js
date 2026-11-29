@@ -1004,7 +1004,10 @@ async function createCustomer(req, res, next) {
     // on this package instead of selecting a separate trial package.
     const subscribedPackage = await prisma.packagePrice.findFirst({
       where: { id: Number(selectedSubscribedPkgId), isActive: true, isDeleted: false, isTrial: false, ispId: req.ispId },
-      include: { oneTimeCharges: { where: { isDeleted: false } } },
+      include: {
+        packagePlanDetails: true,
+        oneTimeCharges: { where: { isDeleted: false } }
+      },
     });
     if (!subscribedPackage) {
       return res.status(400).json({ success: false, error: 'Invalid subscribed package selected' });
@@ -1519,21 +1522,28 @@ async function createCustomer(req, res, next) {
         if (expiryDate) attributes.Expiration = expiryDate;
 
         let selectedNasName = null;
-        if (createdCustomer.nasId || req.body.nasId) {
-          const nasRecord = await prisma.nas.findFirst({
-            where: { id: Number(createdCustomer.nasId || req.body.nasId), ispId: req.ispId, isActive: true, isDeleted: false }
-          });
-          if (nasRecord) selectedNasName = nasRecord.nasname;
-        }
-        if (!selectedNasName) {
-          const defaultNas = await prisma.nas.findFirst({
-            where: { ispId: req.ispId, isActive: true, isDeleted: false },
-            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
-          });
-          if (defaultNas) selectedNasName = defaultNas.nasname;
-        }
-        if (selectedNasName) {
-          attributes['NAS-IP-Address'] = selectedNasName;
+        const nasModeSetting = await prisma.systemSetting.findFirst({
+          where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
+        });
+        const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
+
+        if (!isCentralizedNas) {
+          if (createdCustomer.nasId || req.body.nasId) {
+            const nasRecord = await prisma.nas.findFirst({
+              where: { id: Number(createdCustomer.nasId || req.body.nasId), ispId: req.ispId, isActive: true, isDeleted: false }
+            });
+            if (nasRecord) selectedNasName = nasRecord.nasname;
+          }
+          if (!selectedNasName) {
+            const defaultNas = await prisma.nas.findFirst({
+              where: { ispId: req.ispId, isActive: true, isDeleted: false },
+              orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
+            });
+            if (defaultNas) selectedNasName = defaultNas.nasname;
+          }
+          if (selectedNasName) {
+            attributes['NAS-IP-Address'] = selectedNasName;
+          }
         }
 
         const groups = radiusGroupName ? [radiusGroupName] : [];
@@ -2228,30 +2238,38 @@ async function provisionCustomer(req, res, next) {
                 }
                 break;
               }
-              case SERVICE_CODES.RADIUS:
+              case SERVICE_CODES.RADIUS: {
                 data.attributes = {
                   ...(data.attributes || {}),
                   Expiration: formatRadiusExpiration(testSubscription.planEnd)
                 };
-                let nasIp = data.attributes?.['NAS-IP-Address'];
-                if (!nasIp) {
-                  const availableNas = await prisma.nas.findMany({
-                    where: { ispId: req.ispId, isActive: true, isDeleted: false },
-                    orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
-                  });
-                  let selectedNas = null;
-                  if (data.nasId) {
-                    selectedNas = availableNas.find(n => n.id === Number(data.nasId));
+                const nasModeSetting = await prisma.systemSetting.findFirst({
+                  where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
+                });
+                const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
+                if (!isCentralizedNas) {
+                  let nasIp = data.attributes?.['NAS-IP-Address'];
+                  if (!nasIp) {
+                    const availableNas = await prisma.nas.findMany({
+                      where: { ispId: req.ispId, isActive: true, isDeleted: false },
+                      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
+                    });
+                    let selectedNas = null;
+                    if (data.nasId) {
+                      selectedNas = availableNas.find(n => n.id === Number(data.nasId));
+                    }
+                    if (!selectedNas) {
+                      selectedNas = availableNas.find(nas => nas.isDefault) || availableNas[0] || null;
+                    }
+                    if (selectedNas) {
+                      nasIp = selectedNas.nasname;
+                    }
                   }
-                  if (!selectedNas) {
-                    selectedNas = availableNas.find(nas => nas.isDefault) || availableNas[0] || null;
+                  if (nasIp) {
+                    data.attributes = { ...(data.attributes || {}), 'NAS-IP-Address': nasIp };
                   }
-                  if (selectedNas) {
-                    nasIp = selectedNas.nasname;
-                  }
-                }
-                if (nasIp) {
-                  data.attributes = { ...(data.attributes || {}), 'NAS-IP-Address': nasIp };
+                } else if (data.attributes && 'NAS-IP-Address' in data.attributes) {
+                  delete data.attributes['NAS-IP-Address'];
                 }
                 if (testSubscription?.packagePrice) {
                   const radiusGroupName =
@@ -2274,6 +2292,7 @@ async function provisionCustomer(req, res, next) {
                   value: '1'
                 });
                 break;
+              }
               case SERVICE_CODES.NETTV: {
                 const nettvUsername = String(data?.username || '').trim();
                 if (!nettvUsername) throw new Error('NetTV username is required');
@@ -2497,13 +2516,21 @@ async function listCustomers(req, res, next) {
       oltPort,
       subBranchId,
       branchId: queryBranchId,
+      branchIds,
       organizationId,
       area,
       packageId,
       planId,
+      planIds,
+      poolNames,
       connectionType,
-      onlineStatus
+      onlineStatus,
+      skipSessions,
+      light
     } = req.query;
+
+    const isLightQuery = String(light || '').toLowerCase() === 'true';
+    const shouldSkipSessions = String(skipSessions || '').toLowerCase() === 'true';
 
     const branchFilter = await getBranchFilter(req);
     const andConditions = [];
@@ -2516,7 +2543,20 @@ async function listCustomers(req, res, next) {
     if (onboardStatus && onboardStatus !== 'all') where.onboardStatus = onboardStatus;
 
     // Extra filters for SMS campaign targeting / Customer Management
-    if (queryBranchId && queryBranchId !== 'all' && !branchFilter) {
+    if (branchIds && !branchFilter) {
+      const parsedBranchIds = String(branchIds)
+        .split(',')
+        .map(v => parseInt(v.trim(), 10))
+        .filter(v => !isNaN(v));
+      if (parsedBranchIds.length > 0) {
+        andConditions.push({
+          OR: [
+            { branchId: { in: parsedBranchIds } },
+            { subBranchId: { in: parsedBranchIds } }
+          ]
+        });
+      }
+    } else if (queryBranchId && queryBranchId !== 'all' && !branchFilter) {
       const bId = parseInt(queryBranchId);
       if (!isNaN(bId)) {
         andConditions.push({
@@ -2585,16 +2625,51 @@ async function listCustomers(req, res, next) {
       andConditions.push({ OR: orList });
     }
 
-    const targetPkg = packageId || planId;
-    if (targetPkg && targetPkg !== 'all') {
-      const parsedPkgId = parseInt(targetPkg);
-      if (!isNaN(parsedPkgId)) {
+    if (planIds && planIds !== 'all') {
+      const parsedPlanIds = String(planIds)
+        .split(',')
+        .map(v => parseInt(v.trim(), 10))
+        .filter(v => !isNaN(v));
+      if (parsedPlanIds.length > 0) {
         andConditions.push({
           OR: [
-            { subscribedPkgId: parsedPkgId },
-            { assignedPkg: parsedPkgId },
-            { packagePrice: { id: parsedPkgId } },
-            { customerSubscriptions: { some: { package: parsedPkgId, isActive: true } } }
+            { subscribedPkg: { planId: { in: parsedPlanIds } } },
+            { packagePrice: { planId: { in: parsedPlanIds } } },
+            { customerSubscriptions: { some: { isActive: true, packagePrice: { planId: { in: parsedPlanIds } } } } }
+          ]
+        });
+      }
+    } else {
+      const targetPkg = packageId || planId;
+      if (targetPkg && targetPkg !== 'all') {
+        const parsedPkgId = parseInt(targetPkg);
+        if (!isNaN(parsedPkgId)) {
+          andConditions.push({
+            OR: [
+              { subscribedPkgId: parsedPkgId },
+              { assignedPkg: parsedPkgId },
+              { packagePrice: { id: parsedPkgId } },
+              { subscribedPkg: { planId: parsedPkgId } },
+              { packagePrice: { planId: parsedPkgId } },
+              { customerSubscriptions: { some: { package: parsedPkgId, isActive: true } } },
+              { customerSubscriptions: { some: { isActive: true, packagePrice: { planId: parsedPkgId } } } }
+            ]
+          });
+        }
+      }
+    }
+
+    if (poolNames && poolNames !== 'all') {
+      const parsedPools = String(poolNames)
+        .split(',')
+        .map(v => v.trim())
+        .filter(Boolean);
+      if (parsedPools.length > 0) {
+        andConditions.push({
+          OR: [
+            { subscribedPkg: { packagePlanDetails: { framedPoolValue: { in: parsedPools } } } },
+            { packagePrice: { packagePlanDetails: { framedPoolValue: { in: parsedPools } } } },
+            { customerSubscriptions: { some: { isActive: true, packagePrice: { packagePlanDetails: { framedPoolValue: { in: parsedPools } } } } } }
           ]
         });
       }
@@ -2677,7 +2752,7 @@ async function listCustomers(req, res, next) {
       where.AND = andConditions;
     }
     let activeUsernameSet = prefetchedActiveUsernameSet || new Set();
-    if (!prefetchedActiveUsernameSet) {
+    if (!prefetchedActiveUsernameSet && !shouldSkipSessions) {
       try {
         const { RadiusClient } = require('../services/radiusClient');
         const radius = await RadiusClient.create(req.ispId);
@@ -2696,7 +2771,21 @@ async function listCustomers(req, res, next) {
     const [customers, total, statusGroups] = await Promise.all([
       req.prisma.customer.findMany({
         where,
-        include: {
+        include: isLightQuery ? {
+          lead: true,
+          packagePrice: { include: { packagePlanDetails: true } },
+          subscribedPkg: { include: { packagePlanDetails: true } },
+          membership: true,
+          connectionUsers: { where: { isDeleted: false } },
+          customerSubscriptions: {
+            where: { isActive: true },
+            take: 1,
+            orderBy: { createdAt: 'desc' },
+            include: { packagePrice: { include: { packagePlanDetails: true } } }
+          },
+          branch: { select: { id: true, name: true } },
+          subBranch: { select: { id: true, name: true } }
+        } : {
           lead: true,
           packagePrice: { include: { packagePlanDetails: true } },
           subscribedPkg: { include: { packagePlanDetails: true } },
@@ -2722,8 +2811,8 @@ async function listCustomers(req, res, next) {
         orderBy: { [sortBy]: sortOrder },
         ...(fetchAll ? {} : { skip, take: parsedLimit })
       }),
-      req.prisma.customer.count({ where }),
-      req.prisma.customer.groupBy({
+      isLightQuery ? Promise.resolve(0) : req.prisma.customer.count({ where }),
+      isLightQuery ? Promise.resolve([]) : req.prisma.customer.groupBy({
         by: ['status'],
         where: { isDeleted: false, ispId: req.ispId, ...(branchFilter || {}) },
         _count: { _all: true }
@@ -2731,10 +2820,12 @@ async function listCustomers(req, res, next) {
     ]);
 
     // Enrich serviceDetails with VLAN objects
-    await enrichServiceDetailsWithVlans(req.prisma, customers);
+    if (!isLightQuery) {
+      await enrichServiceDetailsWithVlans(req.prisma, customers);
+    }
 
     // Flatten lead fields for API consistency
-    const portalUsers = await req.prisma.user.findMany({
+    const portalUsers = isLightQuery ? [] : await req.prisma.user.findMany({
       where: {
         ispId: req.ispId,
         isDeleted: false,
@@ -5521,21 +5612,28 @@ async function reprovisionRadius(req, res, next) {
     if (expiryDate) attributes.Expiration = expiryDate;
 
     let selectedNasName = null;
-    if (customer.nasId) {
-      const nasRecord = await prisma.nas.findFirst({
-        where: { id: Number(customer.nasId), ispId: req.ispId, isActive: true, isDeleted: false }
-      });
-      if (nasRecord) selectedNasName = nasRecord.nasname;
-    }
-    if (!selectedNasName) {
-      const defaultNas = await prisma.nas.findFirst({
-        where: { ispId: req.ispId, isActive: true, isDeleted: false },
-        orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
-      });
-      if (defaultNas) selectedNasName = defaultNas.nasname;
-    }
-    if (selectedNasName) {
-      attributes['NAS-IP-Address'] = selectedNasName;
+    const nasModeSetting = await prisma.systemSetting.findFirst({
+      where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
+    });
+    const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
+
+    if (!isCentralizedNas) {
+      if (customer.nasId) {
+        const nasRecord = await prisma.nas.findFirst({
+          where: { id: Number(customer.nasId), ispId: req.ispId, isActive: true, isDeleted: false }
+        });
+        if (nasRecord) selectedNasName = nasRecord.nasname;
+      }
+      if (!selectedNasName) {
+        const defaultNas = await prisma.nas.findFirst({
+          where: { ispId: req.ispId, isActive: true, isDeleted: false },
+          orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
+        });
+        if (defaultNas) selectedNasName = defaultNas.nasname;
+      }
+      if (selectedNasName) {
+        attributes['NAS-IP-Address'] = selectedNasName;
+      }
     }
 
     const groups = radiusGroupName ? [radiusGroupName] : [];
