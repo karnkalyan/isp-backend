@@ -1331,6 +1331,316 @@ const getPaymentModes = async (req, res) => {
   return res.json({ payment_modes: methods });
 };
 
+async function resyncSingleFailedRecord(req, failedRecord) {
+  const prisma = req.prisma || require('../../../backend/prisma/client');
+  if (!failedRecord) {
+    throw new Error('External payment record not found');
+  }
+  if (failedRecord.status === 'COMPLETED') {
+    return { id: failedRecord.id, status: 'SKIPPED', reason: 'Already completed' };
+  }
+
+  const payload = (failedRecord.packageDetails && typeof failedRecord.packageDetails === 'object' && failedRecord.packageDetails.payload)
+    ? failedRecord.packageDetails.payload
+    : {};
+
+  const candidateIdentifiers = Array.from(new Set([
+    failedRecord.customerId ? String(failedRecord.customerId) : null,
+    failedRecord.requestId,
+    failedRecord.username,
+    payload.username,
+    payload.customer_username,
+    payload.customerUniqueId,
+    payload.request_id,
+    payload.customerId,
+    payload.customer_id,
+    payload.phone,
+    payload.phoneNumber,
+    payload.secondary_number,
+    payload.secondaryNumber,
+    payload.email,
+    payload.subscriber_user,
+    payload.identifier,
+  ].map(v => (v !== undefined && v !== null ? String(v).trim() : '')).filter(Boolean)));
+
+  const duration = failedRecord.packageDuration || payload.duration || payload.package_duration || payload.packageDuration || null;
+  const packageId = payload.package_id || payload.packageId || null;
+  const packageName = payload.package_name || payload.packageName || payload.package || null;
+
+  let context = null;
+  let lastLookupError = null;
+  for (const identifier of candidateIdentifiers) {
+    try {
+      context = await getCustomerContext(req, identifier, packageId, duration, packageName, 'all');
+      if (context && context.customer) break;
+    } catch (err) {
+      lastLookupError = err;
+    }
+  }
+
+  if (!context || !context.customer) {
+    throw lastLookupError || new Error(`Customer not found for identifier(s): ${candidateIdentifiers.join(', ') || 'none'}`);
+  }
+
+  const {
+    customer, pkg, totalAmount, aggregatedItems,
+    otcItems, primaryConnectionUsername
+  } = context;
+
+  const paymentMode = String(
+    failedRecord.paymentMode
+    || payload.payment_mode
+    || payload.paymentMode
+    || payload.payment_method
+    || payload.paymentMethod
+    || 'EXTERNAL'
+  ).trim().toUpperCase();
+
+  const inputAmount = Number(failedRecord.amount) > 0
+    ? Number(failedRecord.amount)
+    : (payload.amount !== undefined && payload.amount !== null && Number(payload.amount) > 0 ? Number(payload.amount) : null);
+  const finalAmount = inputAmount !== null ? inputAmount : totalAmount;
+
+  const originalPaidAt = failedRecord.paidAt ? new Date(failedRecord.paidAt) : new Date(failedRecord.createdAt || Date.now());
+  const originalBoundary = atPlanBoundary(originalPaidAt);
+  const durationStr = String(pkg.packageDuration || duration || '1 month');
+
+  let subscription = await prisma.customerSubscription.findFirst({
+    where: { customerId: Number(customer.id), isActive: true },
+    orderBy: { createdAt: 'desc' }
+  });
+
+  if (!subscription) {
+    const initialEnd = computeExpiryFromBase(originalBoundary, durationStr);
+    initialEnd.setHours(0, 0, 0, 0);
+    subscription = await prisma.customerSubscription.create({
+      data: {
+        customerId: customer.id,
+        package: pkg.id,
+        planStart: originalBoundary,
+        planEnd: initialEnd,
+        isActive: true,
+        isTrial: false,
+        isInvoicing: true
+      }
+    });
+  }
+
+  // Use the original payment/request date (or active future planEnd if later) as renewal base
+  const existingPlanEnd = subscription?.planEnd ? atPlanBoundary(new Date(subscription.planEnd)) : null;
+  const renewalBase = (existingPlanEnd && existingPlanEnd > originalBoundary && !subscription.isTrial)
+    ? existingPlanEnd
+    : originalBoundary;
+
+  const expiryDateObj = computeExpiryFromBase(renewalBase, durationStr);
+  expiryDateObj.setHours(0, 0, 0, 0);
+
+  const orderItemsData = buildPackageOrderItems(pkg, otcItems, customer.isFree);
+
+  let billingMethod = await prisma.billingPaymentMethod.findFirst({
+    where: { ispId: Number(req.ispId || 1), code: paymentMode, isEnabled: true }
+  });
+  if (!billingMethod) {
+    billingMethod = await prisma.billingPaymentMethod.findFirst({
+      where: { ispId: Number(req.ispId || 1), code: paymentMode }
+    }) || await prisma.billingPaymentMethod.findFirst({
+      where: { ispId: Number(req.ispId || 1), isEnabled: true }
+    });
+  }
+
+  const result = await prisma.$transaction(async (tx) => {
+    const updatedSubData = {
+      planStart: renewalBase,
+      planEnd: expiryDateObj,
+      isTrial: false,
+      isInvoicing: true,
+      extensionCount: 0,
+      graceDaysBalance: 0,
+      compensationDays: 0,
+      adminExtensionDays: 0
+    };
+    if (pkg.id !== subscription.package) {
+      updatedSubData.package = pkg.id;
+    }
+
+    const updatedSubscription = context.payOnlyInvoices
+      ? subscription
+      : await tx.customerSubscription.update({
+          where: { id: subscription.id },
+          data: updatedSubData
+        });
+    await markUnpaidCreditOrdersPaid(tx, context.unpaidOrderIds, paymentMode || 'EXTERNAL', billingMethod?.id || null);
+
+    const customerUpdateData = {
+      isRechargeable: true,
+      status: 'active',
+      onboardStatus: 'fully_onboarded'
+    };
+    if (pkg.id !== customer.subscribedPkgId) {
+      customerUpdateData.subscribedPkgId = pkg.id;
+    }
+    await tx.customer.update({ where: { id: customer.id }, data: customerUpdateData });
+    await tx.customerServiceConnection.updateMany({ where: { customerId: customer.id }, data: { status: 'active' } });
+    await tx.connectionUser.updateMany({ where: { customerId: customer.id, isDeleted: false }, data: { isActive: true } });
+
+    const newOrder = await tx.customerOrderManagement.create({
+      data: {
+        customer: { connect: { id: customer.id } },
+        subscription: { connect: { id: updatedSubscription.id } },
+        packagePrice: { connect: { id: pkg.id } },
+        packageStart: updatedSubscription.planStart,
+        packageEnd: updatedSubscription.planEnd,
+        totalAmount: finalAmount,
+        orderDate: originalPaidAt,
+        isActive: true,
+        isDeleted: false,
+        isPaid: true,
+        paymentId: `EXTERNAL_${paymentMode}`,
+        paymentMethodId: billingMethod?.id || null,
+        items: {
+          create: orderItemsData.map(it => ({
+            itemName: it.itemName,
+            referenceId: it.referenceId,
+            itemPrice: it.itemPrice
+          }))
+        }
+      }
+    });
+
+    const referenceCode = generateExternalReferenceCode(newOrder.id);
+
+    const completedPayment = await tx.externalPayment.update({
+      where: { id: failedRecord.id },
+      data: {
+        customerId: customer.id,
+        customerUniqueId: customer.customerUniqueId || `CUST-${customer.id}`,
+        username: primaryConnectionUsername,
+        amount: finalAmount,
+        paymentMode,
+        status: 'COMPLETED',
+        orderId: String(newOrder.id),
+        referenceCode,
+        packageDuration: durationStr,
+        paidAt: originalPaidAt,
+        branchId: customer.branchId || null,
+        packageDetails: {
+          packageId: pkg.id,
+          packageName: pkg.packageName,
+          items: aggregatedItems,
+          resyncedAt: new Date().toISOString(),
+          previousError: failedRecord.packageDetails?.error || failedRecord.packageDetails?.reason || null
+        }
+      }
+    });
+
+    await logAudit(tx, req.user?.id || null, 'CUSTOMER_PACKAGE_RENEW', {
+      id: customer.id,
+      packageId: pkg.id,
+      packageName: pkg.packageName,
+      totalAmount: finalAmount,
+      paymentMethod: `External Payment Resync (${paymentMode})`,
+      transactionCode: failedRecord.transactionCode
+    }, req);
+
+    return { order: newOrder, payment: completedPayment, subscription: updatedSubscription };
+  });
+
+  // Sync RADIUS expiration & disconnect session
+  try {
+    const connUsers = await prisma.connectionUser.findMany({
+      where: { customerId: customer.id, isDeleted: false },
+      select: { username: true }
+    });
+    const usernames = connUsers.map(u => u.username).filter(Boolean);
+    if (usernames.length > 0) {
+      const radius = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId).catch(() => null);
+      if (radius) {
+        for (const uname of usernames) {
+          await radius.updateExpiration(uname, expiryDateObj).catch(() => {});
+          if (typeof radius.disconnectUserSession === 'function') {
+            await radius.disconnectUserSession(uname).catch(() => {});
+          } else if (typeof radius.disconnectAllSessions === 'function') {
+            await radius.disconnectAllSessions(uname).catch(() => {});
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  await syncExternalPaymentAccounting(prisma, req.ispId, result.order.id);
+
+  return {
+    id: failedRecord.id,
+    status: 'COMPLETED',
+    transactionCode: failedRecord.transactionCode,
+    customerId: customer.id,
+    username: primaryConnectionUsername,
+    planStart: renewalBase,
+    planEnd: expiryDateObj,
+    amount: finalAmount
+  };
+}
+
+const resyncFailedTransaction = async (req, res) => {
+  try {
+    const prisma = req.prisma || require('../../../backend/prisma/client');
+    const id = Number(req.params.id);
+    if (isNaN(id)) return res.status(400).json({ success: false, error: 'Invalid transaction ID' });
+
+    const failedRecord = await prisma.externalPayment.findFirst({
+      where: { id, ispId: req.ispId }
+    });
+    if (!failedRecord) return res.status(404).json({ success: false, error: 'External payment record not found' });
+
+    const data = await resyncSingleFailedRecord(req, failedRecord);
+    return res.json({ success: true, message: 'External payment resynced and renewed successfully', data });
+  } catch (err) {
+    console.error('External resyncFailedTransaction error:', err);
+    return res.status(err.statusCode || 400).json({ success: false, error: err.message });
+  }
+};
+
+const resyncAllFailedTransactions = async (req, res) => {
+  try {
+    const prisma = req.prisma || require('../../../backend/prisma/client');
+    const limit = Math.min(500, Math.max(1, Number(req.body?.limit || 200)));
+    const failedRecords = await prisma.externalPayment.findMany({
+      where: { ispId: req.ispId, status: 'FAILED' },
+      orderBy: { createdAt: 'asc' },
+      take: limit
+    });
+
+    let succeeded = 0;
+    let failed = 0;
+    let skipped = 0;
+    const results = [];
+
+    for (const rec of failedRecords) {
+      try {
+        const r = await resyncSingleFailedRecord(req, rec);
+        if (r.status === 'SKIPPED') skipped++;
+        else succeeded++;
+        results.push(r);
+      } catch (err) {
+        failed++;
+        results.push({ id: rec.id, transactionCode: rec.transactionCode, status: 'FAILED', error: err.message });
+      }
+    }
+
+    return res.json({
+      success: true,
+      total: failedRecords.length,
+      succeeded,
+      failed,
+      skipped,
+      results
+    });
+  } catch (err) {
+    console.error('External resyncAllFailedTransactions error:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+
 module.exports = {
   paymentInquiry,
   processPayment,
@@ -1338,5 +1648,7 @@ module.exports = {
   listTransactions,
   getPaymentModes,
   getCustomerContext,
-  buildPackageOrderItems
+  buildPackageOrderItems,
+  resyncFailedTransaction,
+  resyncAllFailedTransactions
 };

@@ -1022,6 +1022,88 @@ async function getSmsLogsReport(req, res, next) {
     }
 }
 
+async function getExternalPaymentsReport(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const { startDate, endDate, status, branchId } = req.query;
+
+        const where = { ispId };
+        if (status && status !== 'ALL') {
+            where.status = String(status).trim().toUpperCase();
+        }
+        if (branchId && branchId !== 'ALL') {
+            where.branchId = parseInt(branchId);
+        }
+        if (startDate || endDate) {
+            where.createdAt = {};
+            if (startDate) where.createdAt.gte = new Date(startDate);
+            if (endDate) {
+                const end = new Date(endDate);
+                end.setHours(23, 59, 59, 999);
+                where.createdAt.lte = end;
+            }
+        }
+
+        const rows = await req.prisma.externalPayment.findMany({
+            where,
+            orderBy: { createdAt: 'desc' },
+            include: {
+                customer: {
+                    include: {
+                        lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true } }
+                    }
+                }
+            }
+        });
+
+        const data = rows.map(r => {
+            const lead = r.customer?.lead;
+            const customerName = lead
+                ? [lead.firstName, lead.middleName, lead.lastName].filter(Boolean).join(' ').trim()
+                : (r.packageDetails?.reason || '');
+            return {
+                id: r.id,
+                transactionCode: r.transactionCode || '',
+                referenceCode: r.referenceCode || '',
+                orderId: r.orderId || '',
+                requestId: r.requestId || '',
+                username: r.username || '',
+                customerUniqueId: r.customerUniqueId || '',
+                customerName,
+                phone: lead?.phoneNumber || '',
+                paymentMode: r.paymentMode || '',
+                packageDuration: r.packageDuration || '',
+                amount: Number(r.amount || 0).toFixed(2),
+                status: r.status || '',
+                errorReason: r.packageDetails?.error || r.packageDetails?.reason || '',
+                paidAt: r.paidAt ? new Date(r.paidAt).toLocaleString() : '',
+                createdAt: r.createdAt ? new Date(r.createdAt).toLocaleString() : ''
+            };
+        });
+
+        return exportRows(req, res, 'External Payments Report', 'external_payments_report', data, {
+            id: 'ID',
+            transactionCode: 'Transaction Code',
+            referenceCode: 'Reference Code',
+            orderId: 'Order ID',
+            requestId: 'Request Lookup ID',
+            username: 'Username',
+            customerUniqueId: 'Customer ID',
+            customerName: 'Customer Name',
+            phone: 'Phone',
+            paymentMode: 'Payment Mode',
+            packageDuration: 'Duration',
+            amount: 'Amount (NPR)',
+            status: 'Status',
+            errorReason: 'Error / Reason',
+            paidAt: 'Paid At',
+            createdAt: 'Created At'
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     getTasksReport,
     getTicketsReport,
@@ -1034,5 +1116,6 @@ module.exports = {
     getCustomersReport,
     getYeastarLogsReport,
     getAsteriskLogsReport,
-    getSmsLogsReport
+    getSmsLogsReport,
+    getExternalPaymentsReport
 };

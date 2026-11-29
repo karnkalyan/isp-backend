@@ -4,7 +4,9 @@ const {
   processPayment,
   checkStatus,
   listTransactions,
-  getPaymentModes
+  getPaymentModes,
+  resyncFailedTransaction,
+  resyncAllFailedTransactions
 } = require('../controllers/externalPayment.controller');
 const { getAccessToken, login } = require('../controllers/externalPaymentAuth.controller');
 
@@ -44,8 +46,10 @@ module.exports = (prisma) => {
   // 5. Payment Modes
   router.get('/payment-modes', externalPaymentAuth, getPaymentModes);
 
-  // 6. Transaction Listing (Internal authenticated & permission check)
+  // 6. Transaction Listing & Resync (Internal authenticated & permission check)
   router.get('/transactions', isAuthenticated(prisma), checkPermission('services_read'), listTransactions);
+  router.post('/transactions/resync-failed', isAuthenticated(prisma), checkPermission('services_manage'), resyncAllFailedTransactions);
+  router.post('/transactions/:id/resync', isAuthenticated(prisma), checkPermission('services_manage'), resyncFailedTransaction);
 
   // 7. Test recharge from frontend dashboard
   router.post('/test-recharge', isAuthenticated(prisma), checkPermission('services_manage'), processPayment);

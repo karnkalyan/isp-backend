@@ -2456,6 +2456,7 @@ async function listCustomers(req, res, next) {
     } = req.query;
 
     const branchFilter = await getBranchFilter(req);
+    const andConditions = [];
     const where = { 
       isDeleted: false, 
       ispId: req.ispId,
@@ -2507,8 +2508,6 @@ async function listCustomers(req, res, next) {
         };
       }
     }
-
-    const andConditions = [];
 
     if (search && String(search).trim()) {
       const q = String(search).trim();

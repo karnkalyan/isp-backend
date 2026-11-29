@@ -18,6 +18,7 @@ module.exports = (prisma) => {
     router.get('/yeastar-logs', auth, checkPermission('reports_read'), reportController.getYeastarLogsReport);
     router.get('/asterisk-logs', auth, checkPermission('reports_read'), reportController.getAsteriskLogsReport);
     router.get('/sms-logs', auth, checkPermission('reports_read'), reportController.getSmsLogsReport);
+    router.get('/external-payments', auth, checkPermission('reports_read'), reportController.getExternalPaymentsReport);
     router.get('/overview', auth, checkPermission('reports_read'), reportController.getOverviewReport);
 
     return router;
