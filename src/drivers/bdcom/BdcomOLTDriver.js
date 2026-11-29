@@ -38,9 +38,16 @@ class BdcomOLTDriver {
     }
 
     async serviceBoardType(slot = 0) {
-        const serviceBoard = await prisma.serviceBoard.findFirst({
-            where: { oltId: this.device.id, slot },
+        let serviceBoard = await prisma.serviceBoard.findFirst({
+            where: { oltId: this.device.id, slot: Number(slot) || 0 },
         });
+
+        if (!serviceBoard) {
+            serviceBoard = await prisma.serviceBoard.findFirst({
+                where: { oltId: this.device.id },
+                orderBy: { slot: 'asc' }
+            });
+        }
 
         if (!serviceBoard) {
             return 'epon';
@@ -315,17 +322,36 @@ class BdcomOLTDriver {
     async autofindall(slot) {
         return this.runSession(async (send) => {
             const serviceBoardType = await this.serviceBoardType(slot);
-            const raw = await send(`show ${serviceBoardType} rejected-onu`);
-            console.log("Raw Rejected ONT", raw);
-            return this.parseRejectONT(raw);
+            const cmd = `show ${serviceBoardType} rejected-onu`;
+            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll | board=${serviceBoardType} | slot=${slot ?? 'all'} | cmd="${cmd}"`);
+            let raw = await send(cmd);
+            if (serviceBoardType === 'gpon' && (/unknown command|invalid input|incomplete command/i.test(raw || '') || !String(raw || '').trim())) {
+                const fallbackCmd = `show gpon onu-rejected`;
+                console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll fallback cmd="${fallbackCmd}"`);
+                raw = await send(fallbackCmd);
+            }
+            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll raw output:\n${raw}`);
+            const parsed = this.parseRejectONT(raw);
+            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll parsed count=${parsed.length}`);
+            return parsed;
         });
     }
 
     async autofind(frame, slot, port) {
         return this.runSession(async (send) => {
-            const serviceBoardType = await this.serviceBoardType();
-            const raw = await send(`show ${serviceBoardType} rejected-onu interface ${serviceBoardType} ${slot}/${port}`);
-            return this.parseRejectONT(raw);
+            const serviceBoardType = await this.serviceBoardType(slot);
+            const cmd = `show ${serviceBoardType} rejected-onu interface ${serviceBoardType} ${slot}/${port}`;
+            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFind | board=${serviceBoardType} | interface=${frame}/${slot}/${port} | cmd="${cmd}"`);
+            let raw = await send(cmd);
+            if (serviceBoardType === 'gpon' && (/unknown command|invalid input|incomplete command/i.test(raw || '') || !String(raw || '').trim())) {
+                const fallbackCmd = `show gpon rejected-onu`;
+                console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFind fallback cmd="${fallbackCmd}"`);
+                raw = await send(fallbackCmd);
+            }
+            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFind raw output:\n${raw}`);
+            const parsed = this.parseRejectONT(raw);
+            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFind parsed count=${parsed.length}`);
+            return parsed;
         });
     }
 
@@ -341,11 +367,13 @@ class BdcomOLTDriver {
         return this.runSession(async (send) => {
             const results = { ont_registration: {} };
 
-            await send(`interface ${serviceBoardType} ${slot}/${port}`);
+            const ifaceCmd = `interface ${serviceBoardType} ${slot}/${port}`;
             const ontCommand = `${serviceBoardType} bind-onu ${registerParam} ${formattedSerial}`;
-
-            console.log("Registation Param CLI", ontCommand);
-            results.ont_registration.result = (await send(ontCommand)).trim();
+            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] RegisterONT | board=${serviceBoardType} | iface="${ifaceCmd}" | cmd="${ontCommand}"`);
+            const ifaceOut = await send(ifaceCmd);
+            const regOut = (await send(ontCommand)).trim();
+            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] RegisterONT output | iface="${String(ifaceOut || '').trim()}" | result="${regOut}"`);
+            results.ont_registration.result = regOut;
             await send('quit');
 
             return results;
@@ -692,7 +720,8 @@ class BdcomOLTDriver {
         for (const line of lines) {
             const trimmedLine = line.trim();
 
-            const interfaceMatch = trimmedLine.match(/ONU rejected to register on interface (EPON\d+\/\d+):/);
+            const interfaceMatch = trimmedLine.match(/ONU rejected to register on interface ((?:EPON|GPON)\d+\/\d+):/i)
+                || trimmedLine.match(/^((?:EPON|GPON)\d+\/\d+)\s*:/i);
             if (interfaceMatch) {
                 currentInterface = interfaceMatch[1];
                 continue;
@@ -712,6 +741,16 @@ class BdcomOLTDriver {
                     discovered_at: `${parts[2]} ${parts[3]}`,
                     loid: parts[4] === '(N/A)' ? null : parts[4],
                     password: parts[5] === '(N/A)' ? null : parts[5]
+                });
+            } else if (parts.length >= 3 && /^(?:GPON|EPON)\d+\/\d+/i.test(parts[0])) {
+                // GPON table format: GPON0/1  <SN/MAC>  <Timestamp/Status...>
+                rejectedONUs.push({
+                    interface: parts[0],
+                    index: rejectedONUs.length + 1,
+                    ont_id_details: parts[1],
+                    discovered_at: parts.slice(2, 4).join(' ') || null,
+                    loid: null,
+                    password: null
                 });
             }
         }

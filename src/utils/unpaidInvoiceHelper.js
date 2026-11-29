@@ -22,6 +22,28 @@ async function resolveGatewayDueContext({
   aggregatedItems,
   requestedPackageId
 }) {
+  const showFirstSetting = customer?.ispId
+    ? await prisma.iSPSettings.findFirst({
+        where: {
+          ispId: Number(customer.ispId),
+          key: { in: ['showFirstInvoiceOnExternalPayment', 'show_first_invoice_on_external'] }
+        }
+      }).catch(() => null)
+    : null;
+
+  const showFirstInvoice = showFirstSetting
+    ? String(showFirstSetting.value || '').trim().toLowerCase() === 'true'
+    : false;
+
+  if (!showFirstInvoice) {
+    return {
+      totalAmount: packagePrice,
+      aggregatedItems,
+      unpaidOrderIds: [],
+      payOnlyInvoices: false
+    };
+  }
+
   const unpaidOrders = await getUnpaidCreditOrders(prisma, customer?.id);
   if (unpaidOrders.length === 0) {
     return {

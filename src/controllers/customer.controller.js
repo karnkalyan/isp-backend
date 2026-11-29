@@ -1101,9 +1101,20 @@ async function createCustomer(req, res, next) {
         });
       }
 
-      // Populate finalWirelessCredentials
-      finalWirelessCredentials.push(...parsedWirelessCredentials);
-      if (finalWirelessCredentials.length === 0 && autoGenRadius) {
+      // Populate finalWirelessCredentials (ignore blank rows; auto-generate if blank or autoGenRadius enabled)
+      const cleanedWireless = parsedWirelessCredentials
+        .map(cu => ({
+          username: String(cu?.username || '').trim(),
+          password: String(cu?.password || '').trim()
+        }))
+        .filter(cu => cu.username || cu.password)
+        .map(cu => ({
+          username: cu.username || customerUniqueId.toLowerCase(),
+          password: cu.password || generateSecurePassword(10)
+        }));
+
+      finalWirelessCredentials.push(...cleanedWireless);
+      if (finalWirelessCredentials.length === 0 && (autoGenRadius || parsedWirelessCredentials.length === 0)) {
         finalWirelessCredentials.push({
           username: customerUniqueId.toLowerCase(),
           password: generateSecurePassword(10)
@@ -1428,11 +1439,50 @@ async function createCustomer(req, res, next) {
           },
         });
 
-        // A trial is subscription state, not a billable event. Keep the package
-        // on the subscription for provisioning/display, but do not create a
-        // zero-value order or package items. The first paid activation creates
-        // the first order and flips customer.isRechargeable.
-        order = null;
+        // Create the unpaid initial invoice for the trial customer so it appears in Billing -> Invoices
+        // and can be adjusted (add/remove items) before payment.
+        const initialTotal = Number(subscribedPackage.initialTotalWithTax ?? subscribedPackage.price ?? 0);
+        const basePkgPrice = Number(subscribedPackage.price || 0);
+        const otcList = Array.isArray(subscribedPackage.oneTimeCharges) ? subscribedPackage.oneTimeCharges : [];
+        const initialItems = [
+          {
+            itemName: subscribedPackage.packageName || 'Initial Package',
+            referenceId: subscribedPackage.referenceId || null,
+            itemPrice: parsedIsFree ? 0 : basePkgPrice
+          },
+          ...otcList.map(otc => ({
+            itemName: otc.name || 'One-Time Charge',
+            referenceId: otc.referenceId || null,
+            itemPrice: parsedIsFree ? 0 : Number(otc.amount || 0)
+          }))
+        ];
+        const itemsSum = initialItems.reduce((s, it) => s + Number(it.itemPrice || 0), 0);
+        const taxDiff = parsedIsFree ? 0 : Math.max(0, Math.round((initialTotal - itemsSum) * 100) / 100);
+        if (taxDiff > 0) {
+          initialItems.push({
+            itemName: 'Taxes & VAT',
+            referenceId: null,
+            itemPrice: taxDiff
+          });
+        }
+
+        order = await tx.customerOrderManagement.create({
+          data: {
+            customer: { connect: { id: createdCustomer.id } },
+            subscription: { connect: { id: subscription.id } },
+            packagePrice: { connect: { id: subscribedPackage.id } },
+            packageStart: testStart,
+            packageEnd: testEnd,
+            totalAmount: parsedIsFree ? 0 : (initialTotal > 0 ? initialTotal : itemsSum),
+            orderDate: new Date(),
+            isActive: true,
+            isDeleted: false,
+            isPaid: false,
+            items: {
+              create: initialItems
+            }
+          }
+        });
       }
 
       // 8. Update lead
