@@ -4,6 +4,7 @@ async function getUnpaidCreditOrders(prisma, customerId) {
     where: {
       customerId: Number(customerId),
       isPaid: false,
+      approvedForOnlinePayment: true,
       isDeleted: false,
       isActive: true
     },

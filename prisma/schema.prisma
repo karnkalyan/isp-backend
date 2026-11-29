@@ -1174,6 +1174,7 @@ model CustomerOrderManagement {
   totalAmount     Float
   items           OrderDetail[]
   isPaid          Boolean              @default(false)
+  approvedForOnlinePayment Boolean     @default(false)
   isActive        Boolean              @default(true)
   isDeleted       Boolean              @default(false)
   invoiceId       String?

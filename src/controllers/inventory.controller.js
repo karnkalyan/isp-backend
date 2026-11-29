@@ -27,7 +27,7 @@ function formatEponMacAddress(value) {
 
 async function listInventoryItems(req, res, next) {
     try {
-        const { type, status, branchId, userId, customerId, serialNumber, search } = req.query;
+        const { type, status, branchId, userId, customerId, serialNumber, search, forProvisioning } = req.query;
         const ispId = req.ispId;
         const normalizedType = normalizeInventoryType(type);
 
@@ -37,10 +37,23 @@ async function listInventoryItems(req, res, next) {
         const where = {
             ispId,
             ...(normalizedType && { type: normalizedType }),
-            ...(userId && { userId: Number(userId) }),
+            ...(userId && !forProvisioning && { userId: Number(userId) }),
             ...(customerId && { customerId: Number(customerId) }),
             ...(serialNumber && { serialNumber: { contains: serialNumber } })
         };
+
+        if (forProvisioning === 'true') {
+            where.customerId = null;
+            if (branchFilter) {
+                // Branch-scoped users can ONLY provision devices assigned to them
+                where.status = 'ASSIGNED_TO_USER';
+                where.userId = Number(req.user?.id);
+            } else {
+                // Head Office / Global Support can provision devices allocated to the selected org/branch
+                // (or assigned to any user belonging to that branch/org)
+                where.status = { in: ['ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'IN_STOCK'] };
+            }
+        }
 
         if (branchFilter?.branchId) {
             where.branchId = branchFilter.branchId;
@@ -57,7 +70,26 @@ async function listInventoryItems(req, res, next) {
 
                 const { getAllSubBranchIds } = require('../utils/branchHelper');
                 const allSubBranchIds = await getAllSubBranchIds(req.prisma, requestedBranchId);
-                where.branchId = { in: allSubBranchIds };
+                if (forProvisioning === 'true' && !branchFilter) {
+                    where.AND = [
+                        ...(where.AND || []),
+                        {
+                            OR: [
+                                { branchId: { in: allSubBranchIds } },
+                                {
+                                    user: {
+                                        OR: [
+                                            { branchId: { in: allSubBranchIds } },
+                                            { userBranches: { some: { branchId: { in: allSubBranchIds } } } }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    ];
+                } else {
+                    where.branchId = { in: allSubBranchIds };
+                }
             }
         }
 

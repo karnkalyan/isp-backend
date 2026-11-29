@@ -4976,10 +4976,12 @@ async function importUsers(req, res, next) {
             const rawUsername = String(getVal(row, 'Username', 'username', 'User Name') || '').trim().toLowerCase();
             const rawEmail = String(getVal(row, 'Email', 'email') || '').trim().toLowerCase();
             const rawPassword = String(getVal(row, 'Password', 'password') || '').trim();
+            const rawRoleId = getVal(row, 'RoleId', 'roleId', 'role_id');
             const roleName = String(getVal(row, 'Role', 'role') || '').trim().toLowerCase();
             const orgRaw = String(getVal(row, 'Org Name', 'Organization', 'organization', 'orgName') || '').trim();
             const branchRaw = String(getVal(row, 'Org Branch', 'Branches', 'Branch', 'branch', 'branches') || '').trim();
-            const statusRaw = String(getVal(row, 'Status', 'status') || 'active').trim().toLowerCase();
+            const statusRaw = String(getVal(row, 'Status', 'status') || 'inactive').trim().toLowerCase();
+            const userStatus = ['active', 'inactive', 'pending'].includes(statusRaw) ? statusRaw : 'inactive';
 
             const email = rawEmail || (rawUsername ? (rawUsername.includes('@') ? rawUsername : `${rawUsername}@arrownet.com.np`) : '');
             if (!email) {
@@ -5017,7 +5019,11 @@ async function importUsers(req, res, next) {
                 ));
                 const primaryBranchId = allBranchIds[0] || null;
 
+                const parsedRoleId = rawRoleId !== '' && rawRoleId !== null && rawRoleId !== undefined && !isNaN(Number(rawRoleId))
+                    ? Number(rawRoleId)
+                    : null;
                 const resolvedRole =
+                    (parsedRoleId ? { id: parsedRoleId } : null) ||
                     (roleName && roleMap.get(roleName)) ||
                     (roleName.includes('field') && (roleMap.get('field staff') || roleMap.get('technician'))) ||
                     fallbackStaffRole;
@@ -5036,7 +5042,7 @@ async function importUsers(req, res, next) {
                             ...(resolvedRole ? { roleId: resolvedRole.id } : {}),
                             ...(primaryBranchId ? { branchId: primaryBranchId } : {}),
                             ispId,
-                            status: statusRaw === 'inactive' ? 'inactive' : 'active',
+                            status: userStatus,
                             isDeleted: false,
                             updatedAt: new Date()
                         }
@@ -5051,7 +5057,7 @@ async function importUsers(req, res, next) {
                             roleId: resolvedRole?.id || null,
                             branchId: primaryBranchId,
                             ispId,
-                            status: statusRaw === 'inactive' ? 'inactive' : 'active',
+                            status: userStatus,
                             isDeleted: false
                         }
                     });

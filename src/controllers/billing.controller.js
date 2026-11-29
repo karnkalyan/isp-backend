@@ -515,6 +515,30 @@ async function removeAdjustmentItem(req, res, next) {
     }
 }
 
+async function toggleOrderOnlineApproval(req, res, next) {
+    const prisma = req.prisma;
+    const orderId = Number(req.params.orderId || req.body.orderId);
+    if (isNaN(orderId)) return res.status(400).json({ error: 'Invalid orderId' });
+
+    try {
+        const order = await prisma.customerOrderManagement.findUnique({ where: { id: orderId } });
+        if (!order || order.isDeleted) return res.status(404).json({ error: 'Invoice not found' });
+        if (order.isPaid) return res.status(400).json({ error: 'Invoice is already paid' });
+
+        const nextValue = typeof req.body.approved === 'boolean'
+            ? req.body.approved
+            : !order.approvedForOnlinePayment;
+
+        const updated = await prisma.customerOrderManagement.update({
+            where: { id: orderId },
+            data: { approvedForOnlinePayment: nextValue }
+        });
+        return res.json({ success: true, data: updated });
+    } catch (err) {
+        return next(err);
+    }
+}
+
 /**
  * Pay an arbitrary order with invoice ID validation
  */
@@ -1736,6 +1760,7 @@ module.exports = {
     togglePause,
     addAdjustmentItem,
     removeAdjustmentItem,
+    toggleOrderOnlineApproval,
     applyDiscount,
     payOrder,
     renewSubscription,
