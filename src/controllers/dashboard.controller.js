@@ -389,7 +389,7 @@ async function getOperationsDashboard(req, res, next) {
 
         const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
 
-        const [branches, customers, ordersInRange, openTickets, radiusInfo] = await Promise.all([
+        const [branches, customers, ordersInRange, paymentMethods, openTickets, radiusInfo] = await Promise.all([
             req.prisma.branch.findMany({
                 where: { ispId, isDeleted: false },
                 select: { id: true, name: true, code: true, parentId: true }
@@ -423,15 +423,20 @@ async function getOperationsDashboard(req, res, next) {
                     id: true,
                     totalAmount: true,
                     orderDate: true,
-                    paymentMethod: true,
+                    paymentMethodId: true,
                     customer: { select: { branchId: true, subBranchId: true } }
                 }
+            }),
+            req.prisma.billingPaymentMethod.findMany({
+                where: { ispId },
+                select: { id: true, code: true, name: true }
             }),
             req.prisma.ticket.count({
                 where: { ispId, isDeleted: false, status: { in: ['OPEN', 'IN_PROGRESS'] }, ...(branchFilter || {}) }
             }),
             getActiveRadiusUsernameSet(ispId)
         ]);
+        const paymentMethodById = new Map(paymentMethods.map(pm => [pm.id, pm]));
 
         const branchById = new Map(branches.map(b => [b.id, b]));
         const orgMap = new Map();
@@ -581,9 +586,12 @@ async function getOperationsDashboard(req, res, next) {
         const revenueInRange = ordersInRange.reduce((sum, o) => sum + numeric(o.totalAmount), 0);
         const onlinePaymentCodes = new Set(['ESEWA', 'KHALTI', 'CONNECTIPS', 'FONEPAY', 'IME_PAY', 'ONLINE']);
         const onlinePayments = ordersInRange
-            .filter(o => onlinePaymentCodes.has(String(o.paymentMethod || '').toUpperCase()))
+            .filter(o => {
+                const code = String((o.paymentMethodId && paymentMethodById.get(o.paymentMethodId)?.code) || '').toUpperCase();
+                return onlinePaymentCodes.has(code);
+            })
             .reduce((acc, o) => {
-                const m = String(o.paymentMethod || 'ONLINE').toUpperCase();
+                const m = String((o.paymentMethodId && paymentMethodById.get(o.paymentMethodId)?.code) || 'ONLINE').toUpperCase();
                 acc[m] = (acc[m] || 0) + numeric(o.totalAmount);
                 return acc;
             }, {});
@@ -634,7 +642,7 @@ async function getFinanceDashboard(req, res, next) {
         const orgFilterId = req.query.organizationId && req.query.organizationId !== 'all' ? Number(req.query.organizationId) : null;
         const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
 
-        const [branches, orders, unpaidOrders] = await Promise.all([
+        const [branches, orders, unpaidOrders, paymentMethods] = await Promise.all([
             req.prisma.branch.findMany({
                 where: { ispId, isDeleted: false },
                 select: { id: true, name: true, parentId: true }
@@ -649,7 +657,7 @@ async function getFinanceDashboard(req, res, next) {
                 select: {
                     id: true,
                     totalAmount: true,
-                    paymentMethod: true,
+                    paymentMethodId: true,
                     orderDate: true,
                     customer: { select: { branchId: true, subBranchId: true } }
                 }
@@ -664,8 +672,13 @@ async function getFinanceDashboard(req, res, next) {
                     totalAmount: true,
                     customer: { select: { branchId: true, subBranchId: true } }
                 }
+            }),
+            req.prisma.billingPaymentMethod.findMany({
+                where: { ispId },
+                select: { id: true, code: true, name: true }
             })
         ]);
+        const paymentMethodById = new Map(paymentMethods.map(pm => [pm.id, pm]));
 
         const branchById = new Map(branches.map(b => [b.id, b]));
         const resolveOrg = (c) => {
@@ -706,7 +719,7 @@ async function getFinanceDashboard(req, res, next) {
             if (orgFilterId && orgId !== orgFilterId) continue;
 
             const amt = numeric(o.totalAmount);
-            const method = String(o.paymentMethod || 'CASH').toUpperCase();
+            const method = String((o.paymentMethodId && paymentMethodById.get(o.paymentMethodId)?.code) || 'CASH').toUpperCase();
             const isCash = method === 'CASH';
             const isOnline = onlineMethods.has(method);
 
