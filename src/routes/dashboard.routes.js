@@ -4,7 +4,12 @@ const {
     getDashboardSummary,
     getRevenueOverview,
     getTrafficOverview,
-    getSystemAlerts
+    getSystemAlerts,
+    getOperationsDashboard,
+    getFinanceDashboard,
+    getCustomerDashboard,
+    getNasDashboard,
+    getSystemInfo
 } = require('../controllers/dashboard.controller');
 const isAuthenticated = require('../middlewares/isAuthenticated');
 
@@ -23,6 +28,11 @@ module.exports = (prisma) => {
     router.get('/traffic', getTrafficOverview);
     router.get('/alerts', getSystemAlerts);
     router.get('/recent-activity', getRecentActivity);
+    router.get('/operations', getOperationsDashboard);
+    router.get('/finance', getFinanceDashboard);
+    router.get('/customers', getCustomerDashboard);
+    router.get('/nas', getNasDashboard);
+    router.get('/system-info', getSystemInfo);
 
     return router;
 };

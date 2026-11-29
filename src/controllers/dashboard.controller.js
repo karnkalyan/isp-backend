@@ -337,10 +337,634 @@ async function getRecentActivity(req, res, next) {
     }
 }
 
+function parseDateRange(fromParam, toParam) {
+    const now = new Date();
+    const start = fromParam ? new Date(fromParam) : new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const end = toParam ? new Date(toParam) : new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    if (Number.isNaN(start.getTime())) start.setTime(new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime());
+    if (Number.isNaN(end.getTime())) end.setTime(new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime());
+    if (toParam && String(toParam).length <= 10) {
+        end.setHours(23, 59, 59, 999);
+    }
+    return { start, end };
+}
+
+function formatDayKey(date) {
+    const d = new Date(date);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+}
+
+async function getActiveRadiusUsernameSet(ispId) {
+    const activeUsernames = new Set();
+    let sessions = [];
+    try {
+        const radius = await RadiusClient.create(ispId);
+        if (radius) {
+            const raw = await radius.getActiveSessions();
+            sessions = Array.isArray(raw) ? raw.filter(isActiveRadiusSession) : [];
+            for (const s of sessions) {
+                const uname = String(s?.username || s?.UserName || '').trim().toLowerCase();
+                if (uname) activeUsernames.add(uname);
+            }
+        }
+    } catch (_) {}
+    return { activeUsernames, sessions };
+}
+
+async function getOperationsDashboard(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const branchFilter = await getBranchFilter(req);
+        const { start, end } = parseDateRange(req.query.from, req.query.to);
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+        const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+        const soonEnd = new Date(todayEnd);
+        soonEnd.setDate(soonEnd.getDate() + 3);
+        const sevenDaysAgo = new Date(todayStart);
+        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
+
+        const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
+
+        const [branches, customers, ordersInRange, openTickets, radiusInfo] = await Promise.all([
+            req.prisma.branch.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, name: true, code: true, parentId: true }
+            }),
+            req.prisma.customer.findMany({
+                where: customerWhere,
+                select: {
+                    id: true,
+                    status: true,
+                    isFree: true,
+                    branchId: true,
+                    subBranchId: true,
+                    createdAt: true,
+                    connectionUsers: { where: { isDeleted: false }, select: { username: true } },
+                    customerSubscriptions: {
+                        where: { isActive: true },
+                        take: 1,
+                        orderBy: { createdAt: 'desc' },
+                        select: { planStart: true, planEnd: true, createdAt: true }
+                    }
+                }
+            }),
+            req.prisma.customerOrderManagement.findMany({
+                where: {
+                    isDeleted: false,
+                    isPaid: true,
+                    orderDate: { gte: start, lte: end },
+                    customer: customerWhere
+                },
+                select: {
+                    id: true,
+                    totalAmount: true,
+                    orderDate: true,
+                    paymentMethod: true,
+                    customer: { select: { branchId: true, subBranchId: true } }
+                }
+            }),
+            req.prisma.ticket.count({
+                where: { ispId, isDeleted: false, status: { in: ['OPEN', 'IN_PROGRESS'] }, ...(branchFilter || {}) }
+            }),
+            getActiveRadiusUsernameSet(ispId)
+        ]);
+
+        const branchById = new Map(branches.map(b => [b.id, b]));
+        const orgMap = new Map();
+        const ensureOrg = (orgId, orgName) => {
+            if (!orgMap.has(orgId)) {
+                orgMap.set(orgId, {
+                    organizationId: orgId,
+                    organizationName: orgName,
+                    branchIds: new Set(),
+                    branches: [],
+                    demoTrial: 0,
+                    active: 0,
+                    total: 0,
+                    expired: 0,
+                    expiringToday: 0,
+                    expiringSoon: 0,
+                    newCount: 0,
+                    todayRenew: 0,
+                    offline: 0
+                });
+            }
+            return orgMap.get(orgId);
+        };
+
+        for (const b of branches) {
+            if (!b.parentId) {
+                ensureOrg(b.id, b.name);
+            }
+        }
+        for (const b of branches) {
+            if (b.parentId && branchById.has(b.parentId)) {
+                const org = ensureOrg(b.parentId, branchById.get(b.parentId).name);
+                org.branchIds.add(b.id);
+                org.branches.push({
+                    id: b.id,
+                    name: b.name,
+                    demoTrial: 0,
+                    active: 0,
+                    total: 0,
+                    expired: 0,
+                    expiringToday: 0,
+                    expiringSoon: 0,
+                    newCount: 0,
+                    todayRenew: 0,
+                    offline: 0
+                });
+            }
+        }
+
+        // Last 7 days buckets
+        const dayMap = new Map();
+        for (let i = 6; i >= 0; i--) {
+            const d = new Date(todayStart);
+            d.setDate(d.getDate() - i);
+            const key = formatDayKey(d);
+            dayMap.set(key, { date: key, newCustomers: 0, expiredCustomers: 0, renewedCustomers: 0 });
+        }
+
+        let totalCustomers = 0;
+        let activeCustomers = 0;
+        let trialCustomers = 0;
+        let freeCustomers = 0;
+        let expiredCustomers = 0;
+        let expiringToday = 0;
+        let expiringSoon = 0;
+        let newCustomersInRange = 0;
+        let renewedInRange = 0;
+        let onlineCustomers = 0;
+        let offlineCustomers = 0;
+
+        for (const c of customers) {
+            totalCustomers++;
+            const status = String(c.status || '').toLowerCase();
+            const isTrial = status === 'trial';
+            const isActive = status === 'active';
+            if (isActive) activeCustomers++;
+            if (isTrial) trialCustomers++;
+            if (c.isFree) freeCustomers++;
+
+            const sub = c.customerSubscriptions?.[0];
+            const planEnd = sub?.planEnd ? new Date(sub.planEnd) : null;
+            const planStart = sub?.planStart ? new Date(sub.planStart) : null;
+            const isExpired = Boolean(planEnd && planEnd < todayStart);
+            const isExpiringToday = Boolean(planEnd && planEnd >= todayStart && planEnd <= todayEnd);
+            const isExpiringSoon = Boolean(planEnd && planEnd > todayEnd && planEnd <= soonEnd);
+            const isNewInRange = c.createdAt >= start && c.createdAt <= end;
+            const isRenewedInRange = Boolean(planStart && planStart >= start && planStart <= end && c.createdAt < start);
+
+            if (isExpired) expiredCustomers++;
+            if (isExpiringToday) expiringToday++;
+            if (isExpiringSoon) expiringSoon++;
+            if (isNewInRange) newCustomersInRange++;
+            if (isRenewedInRange) renewedInRange++;
+
+            const isOnline = (c.connectionUsers || []).some(cu =>
+                cu.username && radiusInfo.activeUsernames.has(String(cu.username).trim().toLowerCase())
+            );
+            if (isOnline) onlineCustomers++;
+            else offlineCustomers++;
+
+            if (c.createdAt >= sevenDaysAgo) {
+                const k = formatDayKey(c.createdAt);
+                if (dayMap.has(k)) dayMap.get(k).newCustomers++;
+            }
+            if (planEnd && planEnd >= sevenDaysAgo && planEnd <= todayEnd) {
+                const k = formatDayKey(planEnd);
+                if (dayMap.has(k)) dayMap.get(k).expiredCustomers++;
+            }
+            if (planStart && planStart >= sevenDaysAgo && planStart <= todayEnd && c.createdAt < planStart) {
+                const k = formatDayKey(planStart);
+                if (dayMap.has(k)) dayMap.get(k).renewedCustomers++;
+            }
+
+            // Assign to org/branch row
+            const targetBranchId = c.subBranchId || c.branchId;
+            const b = targetBranchId ? branchById.get(targetBranchId) : null;
+            const orgId = b ? (b.parentId || b.id) : 0;
+            const orgName = b ? (b.parentId && branchById.has(b.parentId) ? branchById.get(b.parentId).name : b.name) : 'Unassigned';
+            const orgRow = ensureOrg(orgId, orgName);
+
+            orgRow.total++;
+            if (isTrial) orgRow.demoTrial++;
+            if (isActive) orgRow.active++;
+            if (isExpired) orgRow.expired++;
+            if (isExpiringToday) orgRow.expiringToday++;
+            if (isExpiringSoon) orgRow.expiringSoon++;
+            if (isNewInRange) orgRow.newCount++;
+            if (isRenewedInRange) orgRow.todayRenew++;
+            if (!isOnline) orgRow.offline++;
+
+            if (b && b.parentId) {
+                const subRow = orgRow.branches.find(x => x.id === b.id);
+                if (subRow) {
+                    subRow.total++;
+                    if (isTrial) subRow.demoTrial++;
+                    if (isActive) subRow.active++;
+                    if (isExpired) subRow.expired++;
+                    if (isExpiringToday) subRow.expiringToday++;
+                    if (isExpiringSoon) subRow.expiringSoon++;
+                    if (isNewInRange) subRow.newCount++;
+                    if (isRenewedInRange) subRow.todayRenew++;
+                    if (!isOnline) subRow.offline++;
+                }
+            }
+        }
+
+        const revenueInRange = ordersInRange.reduce((sum, o) => sum + numeric(o.totalAmount), 0);
+        const onlinePaymentCodes = new Set(['ESEWA', 'KHALTI', 'CONNECTIPS', 'FONEPAY', 'IME_PAY', 'ONLINE']);
+        const onlinePayments = ordersInRange
+            .filter(o => onlinePaymentCodes.has(String(o.paymentMethod || '').toUpperCase()))
+            .reduce((acc, o) => {
+                const m = String(o.paymentMethod || 'ONLINE').toUpperCase();
+                acc[m] = (acc[m] || 0) + numeric(o.totalAmount);
+                return acc;
+            }, {});
+
+        const organizationReport = Array.from(orgMap.values())
+            .filter(o => o.total > 0 || o.branches.length > 0)
+            .map(({ branchIds, ...rest }) => ({
+                ...rest,
+                branchCount: rest.branches.length
+            }))
+            .sort((a, b) => b.total - a.total || a.organizationName.localeCompare(b.organizationName));
+
+        return res.json({
+            success: true,
+            data: {
+                range: { from: start.toISOString(), to: end.toISOString() },
+                kpis: {
+                    totalCustomers,
+                    activeCustomers,
+                    trialCustomers,
+                    freeCustomers,
+                    expiredCustomers,
+                    expiringToday,
+                    expiringSoon,
+                    newCustomersInRange,
+                    renewedInRange,
+                    onlineCustomers,
+                    onlineSessions: radiusInfo.sessions.length,
+                    offlineCustomers,
+                    openTickets,
+                    revenueInRange
+                },
+                last7Days: Array.from(dayMap.values()),
+                organizationReport,
+                onlinePayments
+            }
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
+async function getFinanceDashboard(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const branchFilter = await getBranchFilter(req);
+        const { start, end } = parseDateRange(req.query.from, req.query.to);
+        const orgFilterId = req.query.organizationId && req.query.organizationId !== 'all' ? Number(req.query.organizationId) : null;
+        const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
+
+        const [branches, orders, unpaidOrders] = await Promise.all([
+            req.prisma.branch.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, name: true, parentId: true }
+            }),
+            req.prisma.customerOrderManagement.findMany({
+                where: {
+                    isDeleted: false,
+                    isPaid: true,
+                    orderDate: { gte: start, lte: end },
+                    customer: customerWhere
+                },
+                select: {
+                    id: true,
+                    totalAmount: true,
+                    paymentMethod: true,
+                    orderDate: true,
+                    customer: { select: { branchId: true, subBranchId: true } }
+                }
+            }),
+            req.prisma.customerOrderManagement.findMany({
+                where: {
+                    isDeleted: false,
+                    isPaid: false,
+                    customer: customerWhere
+                },
+                select: {
+                    totalAmount: true,
+                    customer: { select: { branchId: true, subBranchId: true } }
+                }
+            })
+        ]);
+
+        const branchById = new Map(branches.map(b => [b.id, b]));
+        const resolveOrg = (c) => {
+            const bId = c?.subBranchId || c?.branchId;
+            const b = bId ? branchById.get(bId) : null;
+            if (!b) return { orgId: 0, orgName: 'Unassigned' };
+            if (b.parentId && branchById.has(b.parentId)) {
+                return { orgId: b.parentId, orgName: branchById.get(b.parentId).name };
+            }
+            return { orgId: b.id, orgName: b.name };
+        };
+
+        const orgMap = new Map();
+        const ensureOrg = (orgId, orgName) => {
+            if (!orgMap.has(orgId)) {
+                orgMap.set(orgId, { organizationId: orgId, organizationName: orgName, branchCount: 0, cash: 0, online: 0, other: 0, remainingBalance: 0, total: 0 });
+            }
+            return orgMap.get(orgId);
+        };
+
+        for (const b of branches) {
+            if (!b.parentId) ensureOrg(b.id, b.name);
+            else if (orgMap.has(b.parentId)) orgMap.get(b.parentId).branchCount++;
+        }
+
+        const methodTotals = new Map();
+        const dailyMap = new Map();
+        let totalAmount = 0;
+        let cashAmount = 0;
+        let onlineAmount = 0;
+        let otherAmount = 0;
+        let remainingBalance = 0;
+
+        const onlineMethods = new Set(['ESEWA', 'KHALTI', 'CONNECTIPS', 'FONEPAY', 'IME_PAY', 'ONLINE']);
+
+        for (const o of orders) {
+            const { orgId, orgName } = resolveOrg(o.customer);
+            if (orgFilterId && orgId !== orgFilterId) continue;
+
+            const amt = numeric(o.totalAmount);
+            const method = String(o.paymentMethod || 'CASH').toUpperCase();
+            const isCash = method === 'CASH';
+            const isOnline = onlineMethods.has(method);
+
+            totalAmount += amt;
+            if (isCash) cashAmount += amt;
+            else if (isOnline) onlineAmount += amt;
+            else otherAmount += amt;
+
+            methodTotals.set(method, {
+                method,
+                amount: (methodTotals.get(method)?.amount || 0) + amt,
+                count: (methodTotals.get(method)?.count || 0) + 1
+            });
+
+            const dayKey = formatDayKey(o.orderDate);
+            dailyMap.set(dayKey, (dailyMap.get(dayKey) || 0) + amt);
+
+            const row = ensureOrg(orgId, orgName);
+            if (isCash) row.cash += amt;
+            else if (isOnline) row.online += amt;
+            else row.other += amt;
+            row.total += amt;
+        }
+
+        for (const u of unpaidOrders) {
+            const { orgId, orgName } = resolveOrg(u.customer);
+            if (orgFilterId && orgId !== orgFilterId) continue;
+            const amt = numeric(u.totalAmount);
+            remainingBalance += amt;
+            ensureOrg(orgId, orgName).remainingBalance += amt;
+        }
+
+        return res.json({
+            success: true,
+            data: {
+                range: { from: start.toISOString(), to: end.toISOString() },
+                kpis: { totalAmount, cashAmount, onlineAmount, otherAmount, remainingBalance },
+                orgCollection: Array.from(orgMap.values()).sort((a, b) => b.total - a.total || a.organizationName.localeCompare(b.organizationName)),
+                byPaymentMethod: Array.from(methodTotals.values()).sort((a, b) => b.amount - a.amount),
+                dailyCollection: Array.from(dailyMap.entries()).map(([date, amount]) => ({ date, amount })).sort((a, b) => a.date.localeCompare(b.date))
+            }
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
+async function getCustomerDashboard(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const branchFilter = await getBranchFilter(req);
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+        const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
+
+        const [branches, customers, radiusInfo] = await Promise.all([
+            req.prisma.branch.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, name: true, parentId: true }
+            }),
+            req.prisma.customer.findMany({
+                where: customerWhere,
+                select: {
+                    id: true,
+                    status: true,
+                    isFree: true,
+                    branchId: true,
+                    subBranchId: true,
+                    createdAt: true,
+                    subscribedPkg: { select: { id: true, packageName: true, packagePlanDetails: { select: { id: true, planName: true } } } },
+                    connectionUsers: { where: { isDeleted: false }, select: { username: true } },
+                    customerSubscriptions: {
+                        where: { isActive: true },
+                        take: 1,
+                        orderBy: { createdAt: 'desc' },
+                        select: { planEnd: true, packagePrice: { select: { packageName: true, packagePlanDetails: { select: { id: true, planName: true } } } } }
+                    }
+                }
+            }),
+            getActiveRadiusUsernameSet(ispId)
+        ]);
+
+        const branchById = new Map(branches.map(b => [b.id, b]));
+        const planMap = new Map();
+        const branchMap = new Map();
+
+        let total = 0, active = 0, trial = 0, expired = 0, online = 0, offline = 0;
+
+        for (const c of customers) {
+            total++;
+            const st = String(c.status || '').toLowerCase();
+            if (st === 'active') active++;
+            if (st === 'trial') trial++;
+
+            const sub = c.customerSubscriptions?.[0];
+            const isExpired = Boolean(sub?.planEnd && new Date(sub.planEnd) < todayStart);
+            if (isExpired) expired++;
+
+            const isOnline = (c.connectionUsers || []).some(cu =>
+                cu.username && radiusInfo.activeUsernames.has(String(cu.username).trim().toLowerCase())
+            );
+            if (isOnline) online++;
+            else offline++;
+
+            const planName =
+                sub?.packagePrice?.packagePlanDetails?.planName ||
+                c.subscribedPkg?.packagePlanDetails?.planName ||
+                sub?.packagePrice?.packageName ||
+                c.subscribedPkg?.packageName ||
+                'Unassigned';
+
+            if (!planMap.has(planName)) {
+                planMap.set(planName, { planName, active: 0, expired: 0, trial: 0, total: 0 });
+            }
+            const pRow = planMap.get(planName);
+            pRow.total++;
+            if (st === 'active') pRow.active++;
+            if (st === 'trial') pRow.trial++;
+            if (isExpired) pRow.expired++;
+
+            const bId = c.subBranchId || c.branchId || 0;
+            const b = bId ? branchById.get(bId) : null;
+            const bName = b ? b.name : 'Unassigned';
+            if (!branchMap.has(bId)) {
+                branchMap.set(bId, { branchId: bId, branchName: bName, active: 0, expired: 0, trial: 0, total: 0, plans: new Map() });
+            }
+            const bRow = branchMap.get(bId);
+            bRow.total++;
+            if (st === 'active') bRow.active++;
+            if (st === 'trial') bRow.trial++;
+            if (isExpired) bRow.expired++;
+            bRow.plans.set(planName, (bRow.plans.get(planName) || 0) + 1);
+        }
+
+        const branchBreakdown = Array.from(branchMap.values())
+            .map(b => ({
+                branchId: b.branchId,
+                branchName: b.branchName,
+                active: b.active,
+                expired: b.expired,
+                trial: b.trial,
+                total: b.total,
+                topPlans: Array.from(b.plans.entries()).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count).slice(0, 5)
+            }))
+            .sort((a, b) => b.total - a.total);
+
+        return res.json({
+            success: true,
+            data: {
+                kpis: { total, active, trial, expired, online, offline },
+                planDistribution: Array.from(planMap.values()).sort((a, b) => b.total - a.total),
+                branchBreakdown
+            }
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
+async function getNasDashboard(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const [nasList, radiusInfo] = await Promise.all([
+            req.prisma.nas.findMany({
+                where: { ispId, isDeleted: false },
+                orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }]
+            }),
+            getActiveRadiusUsernameSet(ispId)
+        ]);
+
+        const sessionCountsByNas = new Map();
+        for (const s of radiusInfo.sessions) {
+            const ip = String(s?.nasipaddress || s?.nasIpAddress || s?.nas || 'unknown').trim();
+            sessionCountsByNas.set(ip, (sessionCountsByNas.get(ip) || 0) + 1);
+        }
+
+        const nasRows = nasList.map(n => ({
+            id: n.id,
+            nasname: n.nasname,
+            shortname: n.shortname,
+            type: n.type,
+            ports: n.ports,
+            isActive: n.isActive,
+            isDefault: n.isDefault,
+            description: n.description,
+            activeSessions: sessionCountsByNas.get(String(n.nasname).trim()) || 0
+        }));
+
+        return res.json({
+            success: true,
+            data: {
+                totalNas: nasRows.length,
+                activeNas: nasRows.filter(n => n.isActive).length,
+                totalActiveSessions: radiusInfo.sessions.length,
+                nasList: nasRows
+            }
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
+async function getSystemInfo(req, res, next) {
+    try {
+        const os = require('os');
+        const ispId = req.ispId;
+        const dbStart = Date.now();
+        await req.prisma.$queryRaw`SELECT 1`;
+        const dbLatencyMs = Date.now() - dbStart;
+
+        const [customerCount, branchCount, userCount, oltCount, nasCount, radiusInfo] = await Promise.all([
+            req.prisma.customer.count({ where: { ispId, isDeleted: false } }),
+            req.prisma.branch.count({ where: { ispId, isDeleted: false } }),
+            req.prisma.user.count({ where: { ispId, isDeleted: false } }),
+            req.prisma.oLT.count({ where: { ispId, isDeleted: false } }).catch(() => 0),
+            req.prisma.nas.count({ where: { ispId, isDeleted: false } }).catch(() => 0),
+            getActiveRadiusUsernameSet(ispId)
+        ]);
+
+        const mem = process.memoryUsage();
+        return res.json({
+            success: true,
+            data: {
+                runtime: {
+                    nodeVersion: process.version,
+                    platform: `${os.type()} ${os.release()} (${os.arch()})`,
+                    hostname: os.hostname(),
+                    uptimeSeconds: Math.floor(process.uptime()),
+                    osUptimeSeconds: Math.floor(os.uptime()),
+                    cpuCount: os.cpus()?.length || 1,
+                    loadAverage: os.loadavg(),
+                    totalMemoryMb: Math.round(os.totalmem() / 1024 / 1024),
+                    freeMemoryMb: Math.round(os.freemem() / 1024 / 1024),
+                    processRssMb: Math.round(mem.rss / 1024 / 1024),
+                    processHeapUsedMb: Math.round(mem.heapUsed / 1024 / 1024)
+                },
+                services: {
+                    database: { status: 'connected', latencyMs: dbLatencyMs },
+                    radius: { status: radiusInfo.sessions ? 'reachable' : 'unknown', activeSessions: radiusInfo.sessions.length },
+                    websocket: global.wsManager?.getStats ? global.wsManager.getStats() : { activeConnections: 0 }
+                },
+                counts: { customerCount, branchCount, userCount, oltCount, nasCount }
+            }
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     getRecentActivity,
     getDashboardSummary,
     getRevenueOverview,
     getTrafficOverview,
-    getSystemAlerts
+    getSystemAlerts,
+    getOperationsDashboard,
+    getFinanceDashboard,
+    getCustomerDashboard,
+    getNasDashboard,
+    getSystemInfo
 };
