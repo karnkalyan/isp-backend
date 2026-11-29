@@ -4897,6 +4897,207 @@ async function importOlts(req, res, next) {
     }
 }
 
+async function importUsers(req, res, next) {
+    try {
+        const prisma = req.prisma;
+        const ispId = Number(req.ispId);
+        const rows = extractImportRows(req.body);
+
+        if (!rows || rows.length === 0) {
+            return res.status(400).json({ error: 'No user data rows found in uploaded payload.' });
+        }
+
+        const bcrypt = require('bcrypt');
+        const defaultPasswordHash = await bcrypt.hash('arrownet123', 10);
+
+        const existingRoles = await prisma.role.findMany({
+            where: { isDeleted: false },
+            select: { id: true, name: true }
+        });
+        const roleMap = new Map(existingRoles.map(r => [String(r.name || '').trim().toLowerCase(), r]));
+        const fallbackStaffRole =
+            roleMap.get('field staff') ||
+            roleMap.get('staff') ||
+            roleMap.get('technician') ||
+            roleMap.get('support') ||
+            existingRoles.find(r => !String(r.name || '').toLowerCase().includes('customer')) ||
+            existingRoles[0] ||
+            null;
+
+        const existingBranches = await prisma.branch.findMany({
+            where: { ispId, isDeleted: false }
+        });
+        const branchByKey = new Map();
+        for (const b of existingBranches) {
+            branchByKey.set(`${String(b.name || '').trim().toLowerCase()}::${b.parentId || 'root'}`, b);
+            if (!branchByKey.has(String(b.name || '').trim().toLowerCase())) {
+                branchByKey.set(String(b.name || '').trim().toLowerCase(), b);
+            }
+        }
+
+        const ensureBranch = async (name, parentId = null) => {
+            const clean = String(name || '').trim();
+            if (!clean) return null;
+            const key = `${clean.toLowerCase()}::${parentId || 'root'}`;
+            if (branchByKey.has(key)) return branchByKey.get(key);
+            if (!parentId && branchByKey.has(clean.toLowerCase())) {
+                return branchByKey.get(clean.toLowerCase());
+            }
+
+            const baseCode = clean.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 18) || 'BR';
+            const uniqueCode = `${baseCode}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+            const created = await prisma.branch.create({
+                data: {
+                    name: clean,
+                    code: uniqueCode,
+                    parentId: parentId ? Number(parentId) : null,
+                    ispId,
+                    isActive: true,
+                    isDeleted: false
+                }
+            });
+            branchByKey.set(key, created);
+            if (!branchByKey.has(clean.toLowerCase())) {
+                branchByKey.set(clean.toLowerCase(), created);
+            }
+            return created;
+        };
+
+        const logs = [];
+        let importedCount = 0;
+        let updatedCount = 0;
+        let skippedCount = 0;
+        let failedCount = 0;
+
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            const rowNumber = i + 1;
+            const name = String(getVal(row, 'Name', 'name', 'Full Name', 'fullName') || '').trim();
+            const rawUsername = String(getVal(row, 'Username', 'username', 'User Name') || '').trim().toLowerCase();
+            const rawEmail = String(getVal(row, 'Email', 'email') || '').trim().toLowerCase();
+            const rawPassword = String(getVal(row, 'Password', 'password') || '').trim();
+            const roleName = String(getVal(row, 'Role', 'role') || '').trim().toLowerCase();
+            const orgRaw = String(getVal(row, 'Org Name', 'Organization', 'organization', 'orgName') || '').trim();
+            const branchRaw = String(getVal(row, 'Org Branch', 'Branches', 'Branch', 'branch', 'branches') || '').trim();
+            const statusRaw = String(getVal(row, 'Status', 'status') || 'active').trim().toLowerCase();
+
+            const email = rawEmail || (rawUsername ? (rawUsername.includes('@') ? rawUsername : `${rawUsername}@arrownet.com.np`) : '');
+            if (!email) {
+                logs.push({ row: rowNumber, name: name || 'Unknown', status: 'skipped', message: 'Missing Username and Email' });
+                skippedCount++;
+                continue;
+            }
+
+            try {
+                // Ensure organizations & branches exist
+                const orgNames = orgRaw ? orgRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+                const orgRecords = [];
+                for (const oName of orgNames) {
+                    const org = await ensureBranch(oName, null);
+                    if (org) orgRecords.push(org);
+                }
+
+                const branchNames = branchRaw ? branchRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+                const branchRecords = [];
+                const defaultParentId = orgRecords.length === 1 ? orgRecords[0].id : null;
+                for (const bName of branchNames) {
+                    // Check if bName matches one of the orgs directly
+                    const matchingOrg = orgRecords.find(o => o.name.toLowerCase() === bName.toLowerCase());
+                    if (matchingOrg) {
+                        branchRecords.push(matchingOrg);
+                    } else {
+                        const existingAny = branchByKey.get(bName.toLowerCase());
+                        const br = existingAny || await ensureBranch(bName, defaultParentId);
+                        if (br) branchRecords.push(br);
+                    }
+                }
+
+                const allBranchIds = Array.from(new Set(
+                    (branchRecords.length > 0 ? branchRecords : orgRecords).map(b => b.id)
+                ));
+                const primaryBranchId = allBranchIds[0] || null;
+
+                const resolvedRole =
+                    (roleName && roleMap.get(roleName)) ||
+                    (roleName.includes('field') && (roleMap.get('field staff') || roleMap.get('technician'))) ||
+                    fallbackStaffRole;
+
+                const passwordHash = (!rawPassword || rawPassword === 'arrownet123')
+                    ? defaultPasswordHash
+                    : await bcrypt.hash(rawPassword, 10);
+
+                const existingUser = await prisma.user.findUnique({ where: { email } });
+                let savedUser;
+                if (existingUser) {
+                    savedUser = await prisma.user.update({
+                        where: { id: existingUser.id },
+                        data: {
+                            name: name || existingUser.name || rawUsername || email,
+                            ...(resolvedRole ? { roleId: resolvedRole.id } : {}),
+                            ...(primaryBranchId ? { branchId: primaryBranchId } : {}),
+                            ispId,
+                            status: statusRaw === 'inactive' ? 'inactive' : 'active',
+                            isDeleted: false,
+                            updatedAt: new Date()
+                        }
+                    });
+                    updatedCount++;
+                } else {
+                    savedUser = await prisma.user.create({
+                        data: {
+                            email,
+                            passwordHash,
+                            name: name || rawUsername || email,
+                            roleId: resolvedRole?.id || null,
+                            branchId: primaryBranchId,
+                            ispId,
+                            status: statusRaw === 'inactive' ? 'inactive' : 'active',
+                            isDeleted: false
+                        }
+                    });
+                    importedCount++;
+                }
+
+                if (allBranchIds.length > 0) {
+                    await prisma.userBranch.createMany({
+                        data: allBranchIds.map(branchId => ({ userId: savedUser.id, branchId })),
+                        skipDuplicates: true
+                    });
+                }
+
+                logs.push({
+                    row: rowNumber,
+                    name: `${savedUser.name} (${email})`,
+                    status: existingUser ? 'updated' : 'success',
+                    message: existingUser ? `Updated user & ${allBranchIds.length} branch(es)` : `Created user & linked ${allBranchIds.length} branch(es)`
+                });
+            } catch (rowErr) {
+                logs.push({
+                    row: rowNumber,
+                    name: name || email,
+                    status: 'failed',
+                    message: `Error importing user '${email}': ${rowErr.message}`
+                });
+                failedCount++;
+            }
+        }
+
+        return res.status(200).json({
+            success: true,
+            summary: {
+                totalRows: rows.length,
+                importedCount,
+                updatedCount,
+                skippedCount,
+                failedCount
+            },
+            logs
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     importBranches,
     importPlans,
@@ -4904,5 +5105,6 @@ module.exports = {
     importLeads,
     importCustomers,
     importOlts,
+    importUsers,
     getSampleTemplate
 };
