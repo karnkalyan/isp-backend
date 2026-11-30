@@ -6771,6 +6771,12 @@ async function disconnectFilteredCustomerSessions(req, res, next) {
       const username = String(user.username || '').trim();
       if (username) usersByUsername.set(username, user);
     });
+    // Ensure direct usernames passed by the operator are always attempted even if not in connectionUser
+    requestedUsernames.forEach(u => {
+      if (u && !usersByUsername.has(u)) {
+        usersByUsername.set(u, { username: u, customerId: null });
+      }
+    });
 
     const usernames = Array.from(usersByUsername.keys());
     if (usernames.length === 0) {
@@ -6786,20 +6792,64 @@ async function disconnectFilteredCustomerSessions(req, res, next) {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const disconnected = [];
     const failed = [];
+    const CONCURRENCY = 15;
 
-    for (const username of usernames) {
-      try {
-        const result = await client.disconnectAllSessions(username);
-        disconnected.push({ username, customerId: usersByUsername.get(username)?.customerId || null, result });
-      } catch (error) {
-        failed.push({ username, customerId: usersByUsername.get(username)?.customerId || null, error: error.message || 'Disconnect failed' });
-      }
+    for (let i = 0; i < usernames.length; i += CONCURRENCY) {
+      const batch = usernames.slice(i, i + CONCURRENCY);
+      await Promise.all(batch.map(async (username) => {
+        try {
+          const result = await client.disconnectAllSessions(username);
+          if (result?.session_id || result?.sessionId) {
+            markSessionDisconnected(result.session_id || result.sessionId);
+          }
+          const serverMsg =
+            result?.message ||
+            (result?.code ? `RADIUS ${result.code}` : null) ||
+            'RADIUS session disconnect command sent successfully.';
+          disconnected.push({
+            username,
+            customerId: usersByUsername.get(username)?.customerId || null,
+            message: serverMsg,
+            result
+          });
+        } catch (error) {
+          const radiusData = error.responseData || null;
+          const rawText = `${error.message || ''} ${radiusData?.raw || ''} ${radiusData?.stdout || ''}`;
+          if (/Session-Context-Not-Found/i.test(rawText)) {
+            if (radiusData?.session_id || radiusData?.sessionId) {
+              markSessionDisconnected(radiusData.session_id || radiusData.sessionId);
+            }
+            disconnected.push({
+              username,
+              customerId: usersByUsername.get(username)?.customerId || null,
+              message: 'Already disconnected on NAS (Session-Context-Not-Found)',
+              alreadyDisconnected: true,
+              result: radiusData
+            });
+          } else {
+            const reason =
+              radiusData?.error ||
+              radiusData?.message ||
+              radiusData?.detail ||
+              error.message ||
+              'Disconnect failed';
+            failed.push({
+              username,
+              customerId: usersByUsername.get(username)?.customerId || null,
+              error: reason,
+              result: radiusData
+            });
+          }
+        }
+      }));
     }
 
-    return res.status(failed.length > 0 && disconnected.length === 0 ? 502 : 200).json({
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
+
+    return res.status(200).json({
       success: failed.length === 0,
       partialSuccess: failed.length > 0 && disconnected.length > 0,
-      message: `Disconnected sessions for ${disconnected.length} of ${usernames.length} customer RADIUS users.`,
+      message: `Disconnected sessions for ${disconnected.length} of ${usernames.length} customer RADIUS users (${failed.length} failed).`,
       totalUsers: usernames.length,
       disconnected,
       failed

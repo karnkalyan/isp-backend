@@ -2795,8 +2795,9 @@ class ServiceController {
       });
 
     } catch (error) {
+      const targetSerial = req.params?.serialNumber || req.params?.serial || 'unknown';
       if (error.message && error.message.includes('not found')) {
-        console.warn(`[GenieACS] Device ${serialNumber} not found: ${error.message}`);
+        console.warn(`[GenieACS] Device ${targetSerial} not found: ${error.message}`);
       } else {
         console.error("Error getting GenieACS device:", error);
       }
@@ -2974,8 +2975,9 @@ class ServiceController {
       return res.json(response);
 
     } catch (error) {
+      const targetSerial = req.params?.serialNumber || req.params?.serial || 'unknown';
       if (error.message && error.message.includes('not found')) {
-        console.warn(`[GenieACS] Device ${serialNumber} not found: ${error.message}`);
+        console.warn(`[GenieACS] Device ${targetSerial} not found: ${error.message}`);
       } else {
         console.error("Error getting GenieACS device:", error);
       }
@@ -3071,8 +3073,9 @@ class ServiceController {
       return res.json(response);
 
     } catch (error) {
+      const targetSerial = req.params?.serialNumber || req.params?.serial || 'unknown';
       if (error.message && error.message.includes('not found')) {
-        console.warn(`[GenieACS] Device ${serialNumber} not found: ${error.message}`);
+        console.warn(`[GenieACS] Device ${targetSerial} not found: ${error.message}`);
       } else {
         console.error("Error getting GenieACS device:", error);
       }
@@ -3324,8 +3327,9 @@ class ServiceController {
       });
 
     } catch (error) {
+      const targetSerial = req.params?.serialNumber || req.params?.serial || 'unknown';
       if (error.message && error.message.includes('not found')) {
-        console.warn(`[GenieACS] Device ${serialNumber} not found: ${error.message}`);
+        console.warn(`[GenieACS] Device ${targetSerial} not found: ${error.message}`);
       } else {
         console.error("Error getting GenieACS device:", error);
       }
@@ -3669,8 +3673,9 @@ class ServiceController {
       });
 
     } catch (error) {
+      const targetSerial = req.params?.serialNumber || req.params?.serial || 'unknown';
       if (error.message && error.message.includes('not found')) {
-        console.warn(`[GenieACS] Device ${serialNumber} not found: ${error.message}`);
+        console.warn(`[GenieACS] Device ${targetSerial} not found: ${error.message}`);
       } else {
         console.error("Error getting GenieACS device:", error);
       }
