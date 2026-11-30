@@ -1914,6 +1914,41 @@ async function renameRadiusUsername(ispId, oldUsername, newUsername) {
   return { radcheck: radcheck.length, radreply: radreply.length, radusergroup: radusergroup.length };
 }
 
+const ACTIVE_RADIUS_SESSIONS_CACHE = new Map();
+const ACTIVE_RADIUS_SESSIONS_TTL_MS = 30 * 1000;
+
+function withTimeout(promise, ms = 2500, fallback = null) {
+  return Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(() => resolve(fallback), ms))
+  ]);
+}
+
+async function getCachedActiveRadiusSessions(ispId, radiusClient = null) {
+  const key = String(ispId || 'default');
+  const cached = ACTIVE_RADIUS_SESSIONS_CACHE.get(key);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.sessions;
+  }
+  try {
+    let client = radiusClient;
+    if (!client) {
+      const { RadiusClient } = require('../services/radiusClient');
+      client = await RadiusClient.create(ispId);
+    }
+    if (!client) return [];
+    const sessions = await withTimeout(client.getActiveSessions().catch(() => []), 2500, []);
+    const list = Array.isArray(sessions) ? sessions : [];
+    ACTIVE_RADIUS_SESSIONS_CACHE.set(key, {
+      sessions: list,
+      expiresAt: Date.now() + ACTIVE_RADIUS_SESSIONS_TTL_MS
+    });
+    return list;
+  } catch (_) {
+    return [];
+  }
+}
+
 async function getRealtimeNetworkStatus(prisma, customer) {
   let primaryDevice = null;
   let ontRealtimeStatus = 'offline';
@@ -1931,11 +1966,15 @@ async function getRealtimeNetworkStatus(prisma, customer) {
       || null;
     
     if (primaryDevice && primaryDevice.serialNumber) {
-      const genieClient = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, customer.ispId).catch(() => null);
+      const genieClient = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.GENIEACS, customer.ispId).catch(() => null), 1500, null);
       if (genieClient) {
-        const acsDevice = await genieClient.getDeviceBySerial(primaryDevice.serialNumber, {
-          projection: '_id,_deviceId,_lastInform'
-        }).catch(() => null);
+        const acsDevice = await withTimeout(
+          genieClient.getDeviceBySerial(primaryDevice.serialNumber, {
+            projection: '_id,_deviceId,_lastInform'
+          }).catch(() => null),
+          2500,
+          null
+        );
         if (acsDevice) {
           const lastInform = acsDevice._lastInform;
           const isOnline = lastInform && (Date.now() - new Date(lastInform).getTime() < 5 * 60 * 1000);
@@ -1973,12 +2012,12 @@ async function getRealtimeNetworkStatus(prisma, customer) {
     const username = usernames[0];
     if (username) {
       const usernameSet = new Set(usernames.map(u => u.toLowerCase()));
-      const radiusClient = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, customer.ispId).catch(() => null);
+      const radiusClient = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.RADIUS, customer.ispId).catch(() => null), 1500, null);
       if (radiusClient) {
         const [activeSessionsList, sessions, postAuthLogs] = await Promise.all([
-          radiusClient.getActiveSessions().catch(() => []),
-          radiusClient.getRadacctByUsername(username).catch(() => []),
-          radiusClient.getRadpostauthByUsername(username).catch(() => [])
+          getCachedActiveRadiusSessions(customer.ispId, radiusClient),
+          withTimeout(radiusClient.getRadacctByUsername(username).catch(() => []), 2500, []),
+          withTimeout(radiusClient.getRadpostauthByUsername(username).catch(() => []), 2500, [])
         ]);
         const matchedLiveSession = Array.isArray(activeSessionsList)
           ? activeSessionsList.find(s => {
@@ -2776,17 +2815,13 @@ async function listCustomers(req, res, next) {
     let activeUsernameSet = prefetchedActiveUsernameSet || new Set();
     if (!prefetchedActiveUsernameSet && !shouldSkipSessions) {
       try {
-        const { RadiusClient } = require('../services/radiusClient');
-        const radius = await RadiusClient.create(req.ispId);
-        if (radius) {
-          const sessions = await radius.getActiveSessions();
-          const active = Array.isArray(sessions)
-            ? sessions.filter(s => !s?.acctstoptime || s.acctstoptime === '0000-00-00 00:00:00')
-            : [];
-          activeUsernameSet = new Set(
-            active.map(s => String(s?.username || s?.UserName || '').trim().toLowerCase()).filter(Boolean)
-          );
-        }
+        const sessions = await getCachedActiveRadiusSessions(req.ispId);
+        const active = Array.isArray(sessions)
+          ? sessions.filter(s => !s?.acctstoptime || s.acctstoptime === '0000-00-00 00:00:00')
+          : [];
+        activeUsernameSet = new Set(
+          active.map(s => String(s?.username || s?.UserName || '').trim().toLowerCase()).filter(Boolean)
+        );
       } catch (_) {}
     }
 
@@ -3043,18 +3078,16 @@ async function getCustomerById(req, res, next) {
       };
     });
 
-    // Enrich serviceDetails with VLAN objects
-    await enrichServiceDetailsWithVlans(req.prisma, customer);
-
-    const inventoryItems = await req.prisma.InventoryItem.findMany({
-      where: { customerId: id, ispId: req.ispId },
-      orderBy: { updatedAt: 'desc' }
-    });
-
-    const portalUser = await findPortalUserForCustomer(req.prisma, customer);
-
-    // Fetch realtime ONT and Radius statuses
-    const realtimeNet = await getRealtimeNetworkStatus(req.prisma, customer);
+    // Enrich serviceDetails, inventoryItems, portalUser, and realtime network status in parallel
+    const [, inventoryItems, portalUser, realtimeNet] = await Promise.all([
+      enrichServiceDetailsWithVlans(req.prisma, customer),
+      req.prisma.InventoryItem.findMany({
+        where: { customerId: id, ispId: req.ispId },
+        orderBy: { updatedAt: 'desc' }
+      }),
+      findPortalUserForCustomer(req.prisma, customer),
+      getRealtimeNetworkStatus(req.prisma, customer)
+    ]);
 
     // Let's enrich tr069Devices in response with realtime status if available
     const enrichedDevices = (customer.devices || []).map(d => {
