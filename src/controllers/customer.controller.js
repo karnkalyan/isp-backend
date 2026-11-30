@@ -2836,18 +2836,24 @@ async function listCustomers(req, res, next) {
 
       if (normalizedExpiryFilter === 'expired') {
         andConditions.push({
-          customerSubscriptions: {
-            some: {
-              isActive: true,
-              planEnd: { lt: todayStart }
+          OR: [
+            {
+              customerSubscriptions: {
+                some: {
+                  isActive: true,
+                  planEnd: { lt: todayStart }
+                }
+              }
+            },
+            {
+              onboardStatus: 'expired_package'
             }
-          }
+          ]
         });
       } else if (normalizedExpiryFilter === 'expiring_today') {
         andConditions.push({
           customerSubscriptions: {
             some: {
-              isActive: true,
               planEnd: { gte: todayStart, lte: todayEnd }
             }
           }
@@ -2856,7 +2862,6 @@ async function listCustomers(req, res, next) {
         andConditions.push({
           customerSubscriptions: {
             some: {
-              isActive: true,
               planEnd: { gte: tomorrowStart, lte: tomorrowEnd }
             }
           }
@@ -2865,8 +2870,7 @@ async function listCustomers(req, res, next) {
         andConditions.push({
           customerSubscriptions: {
             some: {
-              isActive: true,
-              planEnd: { gt: todayEnd, lte: soon3DaysEnd }
+              planEnd: { gte: todayStart, lte: soon3DaysEnd }
             }
           }
         });
@@ -2874,8 +2878,17 @@ async function listCustomers(req, res, next) {
         andConditions.push({
           customerSubscriptions: {
             some: {
-              isActive: true,
               planEnd: { gte: todayStart, lte: soon7DaysEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_custom') {
+        const rangeStart = parseDateStart(from);
+        const rangeEnd = parseDateEnd(to || from);
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              planEnd: { gte: rangeStart, lte: rangeEnd }
             }
           }
         });
@@ -3212,7 +3225,8 @@ async function getCustomerById(req, res, next) {
           include: { service: true }
         },
         customerType: true,
-        subBranch: { select: { id: true, name: true } },
+        branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+        subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
         orders: {
           where: { isActive: true, isDeleted: false },
           include: { items: true, packagePrice: { include: { packagePlanDetails: true } } },
@@ -3291,10 +3305,17 @@ async function getCustomerById(req, res, next) {
       return d;
     });
 
+    const resolvedBranch = customer.subBranch || customer.branch || null;
+    const resolvedOrg = customer.subBranch?.parent || customer.branch?.parent || customer.branch || null;
+
     // Flatten lead fields
     const leadMeta = customer.lead?.metadata ? (typeof customer.lead.metadata === 'string' ? JSON.parse(customer.lead.metadata) : customer.lead.metadata) : null;
     const response = {
       ...enrichCustomerDocumentFields(customer),
+      organizationName: resolvedOrg?.name || null,
+      organizationCode: resolvedOrg?.code || null,
+      branchName: resolvedBranch?.name || null,
+      branchCode: resolvedBranch?.code || null,
       devices: enrichedDevices,
       portalUser,
       profilePicture: portalUser?.profilePicture || null,

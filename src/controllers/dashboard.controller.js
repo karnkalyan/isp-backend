@@ -1056,6 +1056,263 @@ async function getSystemInfo(req, res, next) {
     }
 }
 
+async function getExpiringDashboard(req, res, next) {
+    try {
+        const ispId = req.ispId;
+        const branchFilter = await getBranchFilter(req);
+        const preset = String(req.query.preset || 'today').trim().toLowerCase();
+        const search = String(req.query.search || '').trim().toLowerCase();
+        const orgFilterId = req.query.organizationId && req.query.organizationId !== 'all' ? parseInt(req.query.organizationId, 10) : null;
+        const branchFilterId = req.query.branchId && req.query.branchId !== 'all' ? parseInt(req.query.branchId, 10) : null;
+        const onlineFilter = String(req.query.onlineStatus || 'all').trim().toLowerCase();
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(500, Math.max(10, parseInt(req.query.limit, 10) || 25));
+
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+        const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+        const tomorrowStart = new Date(todayStart);
+        tomorrowStart.setDate(tomorrowStart.getDate() + 1);
+        const tomorrowEnd = new Date(todayEnd);
+        tomorrowEnd.setDate(tomorrowEnd.getDate() + 1);
+        const plus3End = new Date(todayEnd);
+        plus3End.setDate(plus3End.getDate() + 3);
+        const plus7End = new Date(todayEnd);
+        plus7End.setDate(plus7End.getDate() + 7);
+
+        let customStart = todayStart;
+        let customEnd = todayEnd;
+        if (req.query.from) {
+            const d = new Date(req.query.from);
+            if (!isNaN(d.getTime())) {
+                d.setHours(0, 0, 0, 0);
+                customStart = d;
+            }
+        }
+        if (req.query.to) {
+            const d = new Date(req.query.to);
+            if (!isNaN(d.getTime())) {
+                d.setHours(23, 59, 59, 999);
+                customEnd = d;
+            }
+        } else if (req.query.from) {
+            customEnd = new Date(customStart);
+            customEnd.setHours(23, 59, 59, 999);
+        }
+
+        const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
+
+        const [branches, customers, radiusInfo] = await Promise.all([
+            req.prisma.branch.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, name: true, code: true, parentId: true },
+                orderBy: { name: 'asc' }
+            }),
+            req.prisma.customer.findMany({
+                where: customerWhere,
+                select: {
+                    id: true,
+                    customerUniqueId: true,
+                    status: true,
+                    isFree: true,
+                    branchId: true,
+                    subBranchId: true,
+                    createdAt: true,
+                    lead: {
+                        select: {
+                            firstName: true,
+                            middleName: true,
+                            lastName: true,
+                            phoneNumber: true,
+                            email: true
+                        }
+                    },
+                    subscribedPkg: {
+                        select: {
+                            packageName: true,
+                            packagePlanDetails: { select: { planName: true } }
+                        }
+                    },
+                    connectionUsers: {
+                        where: { isDeleted: false },
+                        select: { username: true }
+                    },
+                    customerSubscriptions: {
+                        orderBy: [{ isActive: 'desc' }, { planEnd: 'desc' }, { createdAt: 'desc' }],
+                        take: 1,
+                        select: {
+                            planStart: true,
+                            planEnd: true,
+                            isActive: true,
+                            isTrial: true,
+                            packagePrice: {
+                                select: {
+                                    packageName: true,
+                                    packagePlanDetails: { select: { planName: true } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            getActiveRadiusUsernameSet(ispId)
+        ]);
+
+        const branchById = new Map(branches.map(b => [b.id, b]));
+        const scopedBranchIds = new Set();
+        const scopedOrgIds = new Set();
+
+        let expiringToday = 0;
+        let expiringTomorrow = 0;
+        let expiring3Days = 0;
+        let expiring7Days = 0;
+        let expired = 0;
+
+        const matchedRows = [];
+
+        for (const c of customers) {
+            const sub = c.customerSubscriptions?.[0];
+            const planEnd = sub?.planEnd ? new Date(sub.planEnd) : null;
+            if (!planEnd || isNaN(planEnd.getTime())) continue;
+
+            const targetBranchId = c.subBranchId || c.branchId || null;
+            const b = targetBranchId ? branchById.get(targetBranchId) : null;
+            const orgId = b ? (b.parentId || b.id) : null;
+            const orgObj = orgId ? branchById.get(orgId) : null;
+            const organizationName = orgObj?.name || b?.name || 'Unassigned';
+            const branchName = b?.name || 'Unassigned';
+
+            if (targetBranchId) scopedBranchIds.add(targetBranchId);
+            if (orgId) scopedOrgIds.add(orgId);
+
+            // Apply optional org/branch filter from UI dropdowns (always within user's branch scope!)
+            if (!isNaN(orgFilterId) && orgFilterId) {
+                if (orgId !== orgFilterId && targetBranchId !== orgFilterId) continue;
+            }
+            if (!isNaN(branchFilterId) && branchFilterId) {
+                if (c.branchId !== branchFilterId && c.subBranchId !== branchFilterId) continue;
+            }
+
+            const isToday = planEnd >= todayStart && planEnd <= todayEnd;
+            const isTomorrow = planEnd >= tomorrowStart && planEnd <= tomorrowEnd;
+            const is3Days = planEnd >= todayStart && planEnd <= plus3End;
+            const is7Days = planEnd >= todayStart && planEnd <= plus7End;
+            const isExpired = planEnd < todayStart;
+
+            if (isToday) expiringToday++;
+            if (isTomorrow) expiringTomorrow++;
+            if (is3Days) expiring3Days++;
+            if (is7Days) expiring7Days++;
+            if (isExpired) expired++;
+
+            let matchesPreset = false;
+            if (preset === 'today') matchesPreset = isToday;
+            else if (preset === 'tomorrow') matchesPreset = isTomorrow;
+            else if (preset === '3days' || preset === 'soon') matchesPreset = is3Days;
+            else if (preset === '7days') matchesPreset = is7Days;
+            else if (preset === 'expired') matchesPreset = isExpired;
+            else if (preset === 'custom') matchesPreset = planEnd >= customStart && planEnd <= customEnd;
+            else matchesPreset = isToday || is3Days;
+
+            if (!matchesPreset) continue;
+
+            const isOnline = (c.connectionUsers || []).some(cu =>
+                cu.username && radiusInfo.activeUsernames.has(String(cu.username).trim().toLowerCase())
+            );
+            if (onlineFilter === 'online' && !isOnline) continue;
+            if (onlineFilter === 'offline' && isOnline) continue;
+
+            const fullName = [c.lead?.firstName, c.lead?.middleName, c.lead?.lastName].filter(Boolean).join(' ').trim() || `Customer #${c.id}`;
+            const username = c.connectionUsers?.[0]?.username || 'N/A';
+            const phoneNumber = c.lead?.phoneNumber || '';
+            const email = c.lead?.email || '';
+            const planName =
+                sub?.packagePrice?.packagePlanDetails?.planName ||
+                c.subscribedPkg?.packagePlanDetails?.planName ||
+                sub?.packagePrice?.packageName ||
+                c.subscribedPkg?.packageName ||
+                'Unassigned';
+
+            if (search) {
+                const hay = `${fullName} ${username} ${phoneNumber} ${email} ${c.customerUniqueId || ''} ${organizationName} ${branchName} ${planName}`.toLowerCase();
+                if (!hay.includes(search)) continue;
+            }
+
+            const planEndDayStart = new Date(planEnd.getFullYear(), planEnd.getMonth(), planEnd.getDate(), 0, 0, 0, 0);
+            const daysRemaining = Math.round((planEndDayStart.getTime() - todayStart.getTime()) / (24 * 60 * 60 * 1000));
+
+            matchedRows.push({
+                id: c.id,
+                customerUniqueId: c.customerUniqueId || `CUST-${String(c.id).padStart(3, '0')}`,
+                fullName,
+                username,
+                phoneNumber,
+                email,
+                organizationId: orgId,
+                organizationName,
+                branchId: targetBranchId,
+                branchName,
+                planName,
+                status: c.status || 'inactive',
+                isTrial: Boolean(sub?.isTrial || String(c.status || '').toLowerCase() === 'trial'),
+                isOnline,
+                planStart: sub?.planStart || null,
+                planEnd: planEnd.toISOString(),
+                daysRemaining
+            });
+        }
+
+        // Sort soonest expiring first (or most recently expired first for expired preset)
+        matchedRows.sort((a, b) => {
+            const ta = new Date(a.planEnd).getTime();
+            const tb = new Date(b.planEnd).getTime();
+            return preset === 'expired' ? tb - ta : ta - tb;
+        });
+
+        const total = matchedRows.length;
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const safePage = Math.min(page, totalPages);
+        const startIdx = (safePage - 1) * limit;
+        const paginated = matchedRows.slice(startIdx, startIdx + limit);
+
+        const availableOrganizations = branches
+            .filter(b => !b.parentId && (scopedOrgIds.size === 0 || !branchFilter || scopedOrgIds.has(b.id)))
+            .map(b => ({ id: b.id, name: b.name, code: b.code }));
+        const availableBranches = branches
+            .filter(b => !branchFilter || scopedBranchIds.has(b.id))
+            .map(b => ({ id: b.id, name: b.name, code: b.code, parentId: b.parentId }));
+
+        return res.json({
+            success: true,
+            data: {
+                preset,
+                isBranchScoped: Boolean(branchFilter),
+                kpis: {
+                    expiringToday,
+                    expiringTomorrow,
+                    expiring3Days,
+                    expiring7Days,
+                    expired,
+                    totalMatched: total
+                },
+                filters: {
+                    organizations: availableOrganizations,
+                    branches: availableBranches
+                },
+                pagination: {
+                    page: safePage,
+                    limit,
+                    total,
+                    totalPages
+                },
+                customers: paginated
+            }
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     getRecentActivity,
     getDashboardSummary,
@@ -1065,6 +1322,7 @@ module.exports = {
     getOperationsDashboard,
     getFinanceDashboard,
     getCustomerDashboard,
+    getExpiringDashboard,
     getNasDashboard,
     getSystemInfo
 };

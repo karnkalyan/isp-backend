@@ -327,8 +327,70 @@ async function togglePause(req, res, next) {
     }
 }
 
+function isTaxLineItem(name = '') {
+    const cleaned = String(name || '').trim().toLowerCase();
+    return cleaned === 'taxes & vat' || cleaned === 'tax & vat' || cleaned === 'vat' || cleaned === 'tax' || cleaned === 'taxes' || /^taxes\s*&\s*vat/i.test(cleaned);
+}
+
+async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
+    const allItems = await tx.orderDetail.findMany({
+        where: { orderId },
+        orderBy: { id: 'asc' }
+    });
+
+    const taxItem = allItems.find((item) => isTaxLineItem(item.itemName));
+
+    if (taxItem && !options.skipTaxRecalc) {
+        let tscRate = 10;
+        if (ispId) {
+            const tscSetting = await tx.ISPSettings.findFirst({
+                where: { ispId, key: 'tscPercentage' },
+                select: { value: true }
+            }).catch(() => null);
+            const parsed = parseFloat(tscSetting?.value);
+            if (!isNaN(parsed) && parsed >= 0) tscRate = parsed;
+        }
+
+        const nonTaxItems = allItems.filter((item) => item.id !== taxItem.id);
+        const taxableSubtotal = Math.max(
+            0,
+            Math.round(nonTaxItems.reduce((sum, item) => sum + Number(item.itemPrice || 0), 0) * 100) / 100
+        );
+        const tscBase = nonTaxItems
+            .filter((item) => Number(item.itemPrice || 0) > 0 && /internet/i.test(String(item.itemName || '')))
+            .reduce((sum, item) => sum + Number(item.itemPrice || 0), 0);
+        const tscAmount = tscBase * (tscRate / 100);
+        const vatAmount = (taxableSubtotal + tscAmount) * 0.13;
+        const recalculatedTax = taxableSubtotal > 0
+            ? Math.max(0, Math.round((tscAmount + vatAmount) * 100) / 100)
+            : 0;
+
+        await tx.orderDetail.update({
+            where: { id: taxItem.id },
+            data: { itemPrice: recalculatedTax }
+        });
+
+        const totalAmount = Math.max(0, Math.round((taxableSubtotal + recalculatedTax) * 100) / 100);
+        return await tx.customerOrderManagement.update({
+            where: { id: orderId },
+            data: { totalAmount },
+            include: { items: { orderBy: { id: 'asc' } } }
+        });
+    }
+
+    const totalAmount = Math.max(
+        0,
+        Math.round(allItems.reduce((sum, item) => sum + Number(item.itemPrice || 0), 0) * 100) / 100
+    );
+    return await tx.customerOrderManagement.update({
+        where: { id: orderId },
+        data: { totalAmount },
+        include: { items: { orderBy: { id: 'asc' } } }
+    });
+}
+
 /**
- * Add / Remove Custom Adjustment Items
+ * Add / Update / Remove Custom Adjustment Items
  */
 async function addAdjustmentItem(req, res, next) {
     const prisma = req.prisma;
@@ -361,20 +423,78 @@ async function addAdjustmentItem(req, res, next) {
         if (order.isPaid) return res.status(400).json({ error: 'Cannot add adjustment to a paid invoice.' });
 
         const updatedOrder = await prisma.$transaction(async (tx) => {
-            const newItem = await tx.orderDetail.create({
+            await tx.orderDetail.create({
                 data: {
                     orderId: order.id,
                     itemName,
-                    itemPrice: parseFloat(itemPrice)
+                    itemPrice: Math.round(parseFloat(itemPrice) * 100) / 100
                 }
             });
 
-            const totalAmount = order.totalAmount + newItem.itemPrice;
+            return await recalculateOrderTaxesAndTotal(tx, order.id, req.ispId, {
+                skipTaxRecalc: isTaxLineItem(itemName)
+            });
+        });
 
-            return await tx.customerOrderManagement.update({
-                where: { id: order.id },
-                data: { totalAmount },
-                include: { items: true }
+        res.json(updatedOrder);
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function updateAdjustmentItem(req, res, next) {
+    const prisma = req.prisma;
+    const detailId = Number(req.params.detailId || req.body.detailId);
+    const { itemName, itemPrice } = req.body;
+
+    if (isNaN(detailId)) {
+        return res.status(400).json({ error: 'Invalid detailId' });
+    }
+
+    const parsedPrice = parseFloat(itemPrice);
+    if (isNaN(parsedPrice) || !isFinite(parsedPrice)) {
+        return res.status(400).json({ error: 'Valid itemPrice is required' });
+    }
+
+    try {
+        const detail = await prisma.orderDetail.findUnique({
+            where: { id: detailId },
+            include: { order: true }
+        });
+
+        if (!detail) return res.status(404).json({ error: 'Invoice item not found' });
+        if (detail.order.isPaid) return res.status(400).json({ error: 'Cannot modify items on a paid invoice.' });
+
+        if (parsedPrice < 0) {
+            const orderCustomer = await prisma.customer.findUnique({
+                where: { id: detail.order.customerId },
+                include: { branch: true }
+            });
+            const branch = orderCustomer?.branch;
+            if (branch && branch.discountThresholdEnabled && Math.abs(parsedPrice) > branch.discountThresholdValue) {
+                return res.status(400).json({
+                    error: `Discount exceeds branch limit of ${branch.discountThresholdValue} NPR. Please request admin approval.`,
+                    exceedsLimit: true,
+                    limitValue: branch.discountThresholdValue,
+                    requestedValue: Math.abs(parsedPrice)
+                });
+            }
+        }
+
+        const nextName = itemName && String(itemName).trim() ? String(itemName).trim() : detail.itemName;
+        const roundedPrice = Math.round(parsedPrice * 100) / 100;
+
+        const updatedOrder = await prisma.$transaction(async (tx) => {
+            await tx.orderDetail.update({
+                where: { id: detail.id },
+                data: {
+                    itemName: nextName,
+                    itemPrice: roundedPrice
+                }
+            });
+
+            return await recalculateOrderTaxesAndTotal(tx, detail.order.id, req.ispId, {
+                skipTaxRecalc: isTaxLineItem(detail.itemName) || isTaxLineItem(nextName)
             });
         });
 
@@ -462,16 +582,7 @@ async function applyDiscount(req, res, next) {
                 }
             });
 
-            const allItems = await tx.orderDetail.findMany({
-                where: { orderId: order.id }
-            });
-            const newTotal = Math.max(0, allItems.reduce((sum, i) => sum + Number(i.itemPrice), 0));
-
-            return await tx.customerOrderManagement.update({
-                where: { id: order.id },
-                data: { totalAmount: newTotal },
-                include: { items: true }
-            });
+            return await recalculateOrderTaxesAndTotal(tx, order.id, req.ispId);
         });
 
         res.json(updatedOrder);
@@ -496,16 +607,9 @@ async function removeAdjustmentItem(req, res, next) {
 
         const updatedOrder = await prisma.$transaction(async (tx) => {
             await tx.orderDetail.delete({ where: { id: detail.id } });
-            
-            const allItems = await tx.orderDetail.findMany({
-                where: { orderId: detail.order.id }
-            });
-            const totalAmount = Math.max(0, allItems.reduce((sum, i) => sum + Number(i.itemPrice), 0));
 
-            return await tx.customerOrderManagement.update({
-                where: { id: detail.order.id },
-                data: { totalAmount },
-                include: { items: true }
+            return await recalculateOrderTaxesAndTotal(tx, detail.order.id, req.ispId, {
+                skipTaxRecalc: isTaxLineItem(detail.itemName)
             });
         });
 
@@ -1759,6 +1863,7 @@ module.exports = {
     extendSubscription,
     togglePause,
     addAdjustmentItem,
+    updateAdjustmentItem,
     removeAdjustmentItem,
     toggleOrderOnlineApproval,
     applyDiscount,

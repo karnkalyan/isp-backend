@@ -203,6 +203,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'dashboard_main', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
   { name: 'dashboard_today', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
   { name: 'dashboard_customer', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_expiring', menuName: 'sidebar_dashboards', legacy: ['dashboard_view', 'dashboard_today', 'dashboard_customer'] },
   { name: 'dashboard_finance', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
   { name: 'dashboard_nas', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
   { name: 'dashboard_system_info', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
@@ -313,6 +314,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'customer_edit_lead', menuName: 'special_customer_actions', legacy: ['lead_update'] },
 
   // Special Permissions - Customer Module
+  { name: 'export_data', menuName: 'special_customer', legacy: [] },
   { name: 'customer_detail_limited', menuName: 'special_customer', legacy: [] },
   { name: 'customer_display_activity_logs', menuName: 'special_customer', legacy: ['customer_read'] },
   { name: 'customer_hide_list_by_default', menuName: 'special_customer', legacy: [] },

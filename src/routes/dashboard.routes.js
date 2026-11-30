@@ -8,6 +8,7 @@ const {
     getOperationsDashboard,
     getFinanceDashboard,
     getCustomerDashboard,
+    getExpiringDashboard,
     getNasDashboard,
     getSystemInfo
 } = require('../controllers/dashboard.controller');
@@ -31,6 +32,7 @@ module.exports = (prisma) => {
     router.get('/operations', getOperationsDashboard);
     router.get('/finance', getFinanceDashboard);
     router.get('/customers', getCustomerDashboard);
+    router.get('/expiring', getExpiringDashboard);
     router.get('/nas', getNasDashboard);
     router.get('/system-info', getSystemInfo);
 
