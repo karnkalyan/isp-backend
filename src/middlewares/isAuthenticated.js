@@ -98,9 +98,27 @@ module.exports = (prisma) => {
       }
     }
 
+    // Check if an Admin impersonation session is active
+    let isImpersonatingAdmin = false;
+    const impersonatorCookie = req.cookies?.impersonator_token;
+    if (impersonatorCookie) {
+      try {
+        const impDecoded = jwt.verify(impersonatorCookie, ACCESS_SECRET);
+        if (impDecoded?.adminId) isImpersonatingAdmin = true;
+      } catch (_) {}
+    }
+
+    const isAuthControlRoute = /^\/api\/auth\/(me|switch-user|switch-branch|logout)/i.test(req.originalUrl || req.url || '');
+
     if (selectedBranchId && !hasAccess) {
-      console.error(`[Auth] Access Denied: User ${user.email} (Role: ${user.role?.name}, Primary: ${user.branchId}) tried to access branch ${selectedBranchId}. userBranches:`, user.userBranches);
-      return res.status(403).json({ error: 'Access denied: You do not have permission for this branch' });
+      // If switching/reverting auth or impersonating with a stale header branch from the previous user,
+      // fall back to the target user's primary branch instead of blocking with 403.
+      if (isAuthControlRoute || (isImpersonatingAdmin && parsedHeaderBranchId)) {
+        selectedBranchId = user.branchId || null;
+      } else {
+        console.error(`[Auth] Access Denied: User ${user.email} (Role: ${user.role?.name}, Primary: ${user.branchId}) tried to access branch ${selectedBranchId}. userBranches:`, user.userBranches);
+        return res.status(403).json({ error: 'Access denied: You do not have permission for this branch' });
+      }
     }
 
     // 5) Attach normalized auth context
