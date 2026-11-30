@@ -27,8 +27,11 @@ module.exports = function checkAnyPermission(permissionNames = []) {
         );
 
         if (!hasPermission) {
-            console.log(`[checkAnyPermission] Access Denied for ${req.user.email} (Role: ${req.user.role}). Required one of: ${permissionNames.join(', ')}. User has:`, userPermissions);
-            return res.status(403).json({ message: 'Access Denied: Insufficient permissions' });
+            console.warn(`[checkAnyPermission] Access Denied (${req.method} ${req.originalUrl}) for ${req.user.email} (Role: ${req.user.role}). Required one of: ${permissionNames.join(', ')}. User has:`, userPermissions);
+            return res.status(403).json({
+                message: `Access Denied: Missing one of required permissions [${permissionNames.join(', ')}]`,
+                requiredPermissions: permissionNames
+            });
         }
 
         next();

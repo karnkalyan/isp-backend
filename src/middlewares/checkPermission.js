@@ -26,8 +26,11 @@ module.exports = function checkPermission(permissionName) {
             userPermissions.includes(permissionName.replace(/_packages_/, '_package_'));
 
         if (!hasPermission) {
-            console.log(`[checkPermission] Access Denied for ${req.user.email} (Role: ${req.user.role}). Required: ${permissionName}. User has:`, userPermissions);
-            return res.status(403).json({ message: 'Access Denied: Insufficient permissions' });
+            console.warn(`[checkPermission] Access Denied (${req.method} ${req.originalUrl}) for ${req.user.email} (Role: ${req.user.role}). Required: ${permissionName}. User has:`, userPermissions);
+            return res.status(403).json({
+                message: `Access Denied: Missing required permission '${permissionName}'`,
+                requiredPermission: permissionName
+            });
         }
 
         next();
