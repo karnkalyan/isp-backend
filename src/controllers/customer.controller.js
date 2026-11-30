@@ -2652,6 +2652,9 @@ async function listCustomers(req, res, next) {
       poolNames,
       connectionType,
       onlineStatus,
+      expiryFilter,
+      from,
+      to,
       skipSessions,
       light
     } = req.query;
@@ -2798,6 +2801,101 @@ async function listCustomers(req, res, next) {
             { packagePrice: { packagePlanDetails: { framedPoolValue: { in: parsedPools } } } },
             { customerSubscriptions: { some: { isActive: true, packagePrice: { packagePlanDetails: { framedPoolValue: { in: parsedPools } } } } } }
           ]
+        });
+      }
+    }
+
+    const normalizedExpiryFilter = String(expiryFilter || 'all').trim().toLowerCase();
+    if (normalizedExpiryFilter && normalizedExpiryFilter !== 'all') {
+      const now = new Date();
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      const tomorrowStart = new Date(todayStart);
+      tomorrowStart.setDate(tomorrowStart.getDate() + 1);
+      const tomorrowEnd = new Date(todayEnd);
+      tomorrowEnd.setDate(tomorrowEnd.getDate() + 1);
+      const soon3DaysEnd = new Date(todayEnd);
+      soon3DaysEnd.setDate(soon3DaysEnd.getDate() + 3);
+      const soon7DaysEnd = new Date(todayEnd);
+      soon7DaysEnd.setDate(soon7DaysEnd.getDate() + 7);
+
+      const parseDateStart = (val) => {
+        if (!val) return todayStart;
+        const d = new Date(val);
+        if (isNaN(d.getTime())) return todayStart;
+        d.setHours(0, 0, 0, 0);
+        return d;
+      };
+      const parseDateEnd = (val) => {
+        if (!val) return todayEnd;
+        const d = new Date(val);
+        if (isNaN(d.getTime())) return todayEnd;
+        d.setHours(23, 59, 59, 999);
+        return d;
+      };
+
+      if (normalizedExpiryFilter === 'expired') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              isActive: true,
+              planEnd: { lt: todayStart }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_today') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              isActive: true,
+              planEnd: { gte: todayStart, lte: todayEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_tomorrow') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              isActive: true,
+              planEnd: { gte: tomorrowStart, lte: tomorrowEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_soon') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              isActive: true,
+              planEnd: { gt: todayEnd, lte: soon3DaysEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'expiring_7_days') {
+        andConditions.push({
+          customerSubscriptions: {
+            some: {
+              isActive: true,
+              planEnd: { gte: todayStart, lte: soon7DaysEnd }
+            }
+          }
+        });
+      } else if (normalizedExpiryFilter === 'free') {
+        andConditions.push({ isFree: true });
+      } else if (normalizedExpiryFilter === 'new_range') {
+        const rangeStart = parseDateStart(from);
+        const rangeEnd = parseDateEnd(to);
+        andConditions.push({ createdAt: { gte: rangeStart, lte: rangeEnd } });
+      } else if (normalizedExpiryFilter === 'renewed_range') {
+        const rangeStart = parseDateStart(from);
+        const rangeEnd = parseDateEnd(to);
+        andConditions.push({
+          createdAt: { lt: rangeStart },
+          customerSubscriptions: {
+            some: {
+              isActive: true,
+              planStart: { gte: rangeStart, lte: rangeEnd }
+            }
+          }
         });
       }
     }
@@ -5439,41 +5537,70 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
     const allLogs = [];
     for (const user of customer.connectionUsers) {
       const username = user.username;
-      
-      const [postAuth, radAcct, radChecks, sessionInfo] = await Promise.all([
-        withTimeout(client.getRadpostauthByUsername(username).catch(() => []), 2500, []),
-        withTimeout(client.getRadacctByUsername(username).catch(() => []), 2500, []),
-        withTimeout(client.getRadcheckByUsername(username).catch(() => []), 2500, []),
-        withTimeout(client.getSessionInfo(username).catch(() => null), 2500, null)
+
+      const [postAuth, radAcct, radChecks, radUserGroups, sessionInfo] = await Promise.all([
+        withTimeout(client.getRadpostauthByUsername(username).catch(() => []), 5000, []),
+        withTimeout(client.getRadacctByUsername(username).catch(() => []), 5000, []),
+        withTimeout(client.getRadcheckByUsername(username).catch(() => []), 5000, []),
+        withTimeout(client.getRadusergroupByUsername(username).catch(() => []), 5000, []),
+        withTimeout(client.getSessionInfo(username).catch(() => null), 5000, null)
       ]);
-      const macBinding = (Array.isArray(radChecks) ? radChecks : []).find(
-        (entry) => String(entry.attribute || '').trim().toLowerCase() === 'calling-station-id'
-      );
+
+      const checksArr = Array.isArray(radChecks) ? radChecks : [];
+      const findRadcheckAttr = (attrName) =>
+        checksArr.find((entry) => String(entry?.attribute || '').trim().toLowerCase() === attrName.toLowerCase()) || null;
+
+      const passwordCheck =
+        findRadcheckAttr('Cleartext-Password') ||
+        findRadcheckAttr('User-Password') ||
+        findRadcheckAttr('NT-Password');
+      const expirationCheck = findRadcheckAttr('Expiration');
+      const authTypeCheck = findRadcheckAttr('Auth-Type');
+      const macBinding = findRadcheckAttr('Calling-Station-Id');
+      const simultaneousUseCheck = findRadcheckAttr('Simultaneous-Use');
+
       const normalizedBoundMac = macBinding?.value ? findMacAddress(String(macBinding.value)) : null;
       const boundMac = normalizedBoundMac === 'N/A' ? null : normalizedBoundMac;
+      const groups = (Array.isArray(radUserGroups) ? radUserGroups : [])
+        .map((g) => g?.groupname || g?.groupName)
+        .filter(Boolean);
+
+      const expirationRaw = expirationCheck?.value ? String(expirationCheck.value).trim() : null;
+      const radiusExpiryDate = expirationRaw ? new Date(expirationRaw) : null;
+      const hasValidRadiusExpiry = Boolean(radiusExpiryDate && !isNaN(radiusExpiryDate.getTime()));
+      const isRadiusExpired = hasValidRadiusExpiry && radiusExpiryDate < new Date();
+      const subExpiryDate = customer.customerSubscriptions?.[0]?.planEnd ? new Date(customer.customerSubscriptions[0].planEnd) : null;
+      const hasValidSubExpiry = Boolean(subExpiryDate && !isNaN(subExpiryDate.getTime()));
+      const isSubExpired = hasValidSubExpiry && subExpiryDate < new Date();
+      const isExpired = isRadiusExpired || isSubExpired;
+      const formattedExpiry = expirationRaw || (hasValidSubExpiry ? subExpiryDate.toLocaleString() : 'N/A');
+
+      const customerStatusLower = String(customer.status || '').toLowerCase();
+      const isAuthTypeReject = String(authTypeCheck?.value || '').trim().toLowerCase() === 'reject';
+      const isDisabledOrSuspended = isAuthTypeReject || customerStatusLower === 'suspended' || customerStatusLower === 'disabled';
 
       // Sort and keep latest 20 auth records so both Access-Accept and Access-Reject history appear
       const sortedPostAuth = [...(Array.isArray(postAuth) ? postAuth : [])].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
       const filteredPostAuth = sortedPostAuth.slice(0, 20);
 
-      const expirationCheck = (Array.isArray(radChecks) ? radChecks : []).find(
-        (entry) => String(entry.attribute || '').trim().toLowerCase() === 'expiration'
-      );
-      const radiusExpiryDate = expirationCheck?.value ? new Date(expirationCheck.value) : null;
-      const subExpiryDate = customer.customerSubscriptions?.[0]?.planEnd ? new Date(customer.customerSubscriptions[0].planEnd) : null;
-      const isExpired =
-        (radiusExpiryDate && !isNaN(radiusExpiryDate.getTime()) && radiusExpiryDate < new Date()) ||
-        (subExpiryDate && !isNaN(subExpiryDate.getTime()) && subExpiryDate < new Date());
-      const customerStatusLower = String(customer.status || '').toLowerCase();
-
       const enriched = filteredPostAuth.map(log => {
         const logTime = new Date(log.authdate).getTime();
-        
+        const rawReply = String(log.reply || '').trim();
+        let normalizedReply = rawReply || 'N/A';
+        let moduleFailureMessage = '';
+
+        if (/^access-reject\s*:/i.test(rawReply)) {
+          const splitIdx = rawReply.indexOf(': ');
+          normalizedReply = 'Access-Reject';
+          moduleFailureMessage = splitIdx !== -1
+            ? rawReply.slice(splitIdx + 2).trim()
+            : rawReply.replace(/^access-reject\s*:\s*/i, '').trim();
+        } else if (/^access-accept\s*:/i.test(rawReply)) {
+          normalizedReply = 'Access-Accept';
+        }
+
         let matchedSession = null;
-        if (log.reply === 'Access-Accept' && Array.isArray(radAcct) && radAcct.length > 0) {
-          // An Access-Accept can be written while a PPP session that started days
-          // earlier is still active. Prefer that active session; otherwise use the
-          // accounting record whose start/update time is closest to the auth event.
+        if (normalizedReply === 'Access-Accept' && Array.isArray(radAcct) && radAcct.length > 0) {
           const activeSessions = radAcct.filter(session => !session.acctstoptime && !session.acctStopTime);
           const candidates = activeSessions.length > 0 ? activeSessions : radAcct;
           matchedSession = [...candidates].sort((a, b) => {
@@ -5495,34 +5622,61 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
         const nasIp = log.nasipaddress || log.nasIpAddress || log.nas || matchedSession?.nasipaddress || matchedSession?.nasIpAddress || 'N/A';
         const nasPort = log.nasportid || log.nasPortId || matchedSession?.nasportid || matchedSession?.nasPortId || 'N/A';
 
-        let reason = log.replymessage || log.reply_message || log.reason || log.error || log.message || log.class || '';
-        if (!reason) {
-          if (log.reply === 'Access-Accept') {
-            reason = 'Login Success';
-          } else if (isExpired) {
-            reason = `Your account has expired (${username})`;
-          } else if (customerStatusLower === 'suspended' || customerStatusLower === 'inactive') {
-            reason = `Account is ${customerStatusLower}`;
+        const rawReason = String(
+          moduleFailureMessage ||
+          log.replymessage ||
+          log.reply_message ||
+          log.reason ||
+          log.error ||
+          log.message ||
+          log.class ||
+          ''
+        ).trim();
+
+        let reason = '';
+        if (normalizedReply === 'Access-Accept') {
+          reason = rawReason || 'Login Success';
+        } else if (normalizedReply === 'Access-Reject') {
+          if (/expiration|maximum never usage/i.test(rawReason) || isRadiusExpired) {
+            reason = `Expired on ${formattedExpiry}`;
+          } else if (/password|pap|chap/i.test(rawReason)) {
+            reason = 'Invalid PPPoE password';
+          } else if (/multiple logins|simultaneous-use/i.test(rawReason)) {
+            reason = 'Simultaneous-Use limit reached (already online)';
+          } else if (/calling-station-id/i.test(rawReason)) {
+            reason = 'MAC address mismatch';
+          } else if (rawReason) {
+            reason = rawReason;
+          } else if (isDisabledOrSuspended) {
+            reason = 'Account suspended / Auth-Type Reject';
+          } else if (isSubExpired) {
+            reason = `Expired on ${formattedExpiry}`;
           } else if (boundMac && mac !== 'N/A' && boundMac.toLowerCase() !== mac.toLowerCase()) {
-            reason = `MAC mismatch (bound: ${boundMac})`;
+            reason = 'MAC address mismatch';
+          } else if (customerStatusLower === 'inactive') {
+            reason = 'Account is inactive';
           } else {
             reason = 'Incorrect credentials / Access-Reject';
           }
+        } else {
+          reason = rawReason || 'Unknown reply';
         }
 
         return {
           id: log.id,
           date: log.authdate,
           username: log.username,
-          password: log.reply === 'Access-Reject' ? (log.pass || 'N/A') : '••••••••',
+          password: normalizedReply === 'Access-Reject' ? (log.pass || 'N/A') : '••••••••',
           mac,
           calledId,
           framedIp,
           nasIp,
           nasPort,
-          reply: log.reply,
+          reply: normalizedReply,
           reason,
-          boundMac
+          boundMac,
+          groups,
+          simultaneousUse: simultaneousUseCheck?.value || null
         };
       });
 
@@ -5541,7 +5695,9 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
           nasPort: session.nasportid || 'N/A',
           reply: 'Accounting',
           reason: session.acctterminatecause || (session.acctstoptime ? 'Session stopped' : 'Session active'),
-          boundMac
+          boundMac,
+          groups,
+          simultaneousUse: simultaneousUseCheck?.value || null
         })));
       }
 
@@ -5560,11 +5716,27 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
             nasPort: liveSession.nas_port || 'N/A',
             reply: 'Access-Accept',
             reason: 'Active RADIUS session',
-            boundMac
+            boundMac,
+            groups,
+            simultaneousUse: simultaneousUseCheck?.value || null
           });
         } else {
+          let diagReply = 'Not Dialed';
+          let diagReason = `Not dialed (ONT offline, WAN unconfigured, or OLT/VLAN drop — valid until ${formattedExpiry})`;
+
+          if (!passwordCheck || !String(passwordCheck.value || '').trim()) {
+            diagReply = 'Not Provisioned';
+            diagReason = 'Missing RADIUS credentials in radcheck';
+          } else if (isDisabledOrSuspended) {
+            diagReply = 'Disabled';
+            diagReason = 'Account suspended / Auth-Type Reject';
+          } else if (isExpired) {
+            diagReply = 'Expired';
+            diagReason = `Plan expired on ${formattedExpiry}`;
+          }
+
           allLogs.push({
-            id: `missing-${user.id}`,
+            id: `diag-${user.id}`,
             date: null,
             username,
             password: 'N/A',
@@ -5573,9 +5745,11 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
             framedIp: 'N/A',
             nasIp: 'N/A',
             nasPort: 'N/A',
-            reply: 'N/A',
-            reason: 'No Radius post-auth or accounting records found',
-            boundMac
+            reply: diagReply,
+            reason: diagReason,
+            boundMac,
+            groups,
+            simultaneousUse: simultaneousUseCheck?.value || null
           });
         }
       }

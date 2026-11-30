@@ -305,6 +305,8 @@ async function me(req, res) {
   try {
     res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     const userId = req.user.id;
+    const { ensureUiPermissionsOnce } = require('./roles.controller');
+    await ensureUiPermissionsOnce(prisma);
 
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -332,7 +334,11 @@ async function me(req, res) {
     }
 
     const { passwordHash, ...safeUser } = user;
-    res.json({ user: safeUser, impersonating: Boolean(req.cookies?.impersonator_token) });
+    res.json({
+      user: safeUser,
+      impersonating: Boolean(req.cookies?.impersonator_token),
+      defaultReadPermissions: Boolean(req.defaultReadPermissions)
+    });
   } catch (error) {
     console.error('Error fetching user profile:', error);
     res.status(500).json({ error: 'Failed to fetch user profile.' });

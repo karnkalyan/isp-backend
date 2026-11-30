@@ -1,3 +1,17 @@
+function isReadOnlyPermission(permissionName = '') {
+    const p = String(permissionName || '').trim().toLowerCase();
+    if (!p || p.startsWith('nav_') || p.startsWith('tab_')) return false;
+    return (
+        p.endsWith('_read') ||
+        p.endsWith('_read_self') ||
+        p.endsWith('_view') ||
+        p.endsWith('_list') ||
+        p === 'dashboard_view' ||
+        p === 'reports_read' ||
+        p === 'audit_log_read'
+    );
+}
+
 module.exports = function checkAnyPermission(permissionNames = []) {
     return (req, res, next) => {
         if (!req.user) {
@@ -11,8 +25,16 @@ module.exports = function checkAnyPermission(permissionNames = []) {
             roleName === 'super admin' ||
             roleName === 'superadmin' ||
             roleName === 'isp_admin' ||
-            roleName === 'global manager' ||
-            roleName.startsWith('global ')
+            roleName === 'isp admin'
+        ) {
+            return next();
+        }
+
+        // System Setting: Default Read Permissions for all non-customer roles
+        if (
+            req.defaultReadPermissions === true &&
+            roleName !== 'customer' &&
+            permissionNames.some((permission) => isReadOnlyPermission(permission))
         ) {
             return next();
         }

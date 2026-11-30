@@ -104,6 +104,11 @@ async function updateSetting(req, res, next) {
 
         const [updated] = await req.prisma.$transaction(operations);
 
+        if (normalizedSettings.some(s => s.key === 'defaultReadPermissions')) {
+            const isAuthenticated = require('../middlewares/isAuthenticated');
+            isAuthenticated.invalidateDefaultReadPermissionsCache?.(ispId);
+        }
+
         res.json(updated);
     } catch (err) {
         next(err);
@@ -132,6 +137,10 @@ async function batchUpdateSettings(req, res, next) {
 
         if (operations.length > 0) {
             await req.prisma.$transaction(operations);
+        }
+        if (normalizedSettings.some(s => s.key === 'defaultReadPermissions')) {
+            const isAuthenticated = require('../middlewares/isAuthenticated');
+            isAuthenticated.invalidateDefaultReadPermissionsCache?.(ispId);
         }
         res.json({ message: 'Settings updated successfully' });
     } catch (err) {

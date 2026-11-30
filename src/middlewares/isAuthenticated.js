@@ -7,7 +7,40 @@ if (!process.env.ACCESS_SECRET) {
 
 const ACCESS_SECRET = process.env.ACCESS_SECRET;
 
-module.exports = (prisma) => {
+// Cache defaultReadPermissions setting per ISP for 15 seconds (invalidated on settings update)
+const DEFAULT_READ_PERM_CACHE = new Map();
+const DEFAULT_READ_PERM_TTL_MS = 15 * 1000;
+
+async function getDefaultReadPermissionsEnabled(prisma, ispId) {
+  if (!ispId) return true;
+  const key = String(ispId);
+  const cached = DEFAULT_READ_PERM_CACHE.get(key);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.value;
+  }
+  try {
+    const setting = await prisma.ISPSettings.findFirst({
+      where: { ispId, key: 'defaultReadPermissions' },
+      select: { value: true }
+    });
+    // Default to enabled unless explicitly set to 'false'
+    const enabled = setting ? String(setting.value).trim().toLowerCase() !== 'false' : true;
+    DEFAULT_READ_PERM_CACHE.set(key, { value: enabled, expiresAt: Date.now() + DEFAULT_READ_PERM_TTL_MS });
+    return enabled;
+  } catch (_) {
+    return true;
+  }
+}
+
+function invalidateDefaultReadPermissionsCache(ispId) {
+  if (ispId) {
+    DEFAULT_READ_PERM_CACHE.delete(String(ispId));
+  } else {
+    DEFAULT_READ_PERM_CACHE.clear();
+  }
+}
+
+const isAuthenticatedMiddleware = (prisma) => {
   return async (req, res, next) => {
     req.prisma = prisma;
 
@@ -141,7 +174,15 @@ module.exports = (prisma) => {
     req.selectedBranchId = selectedBranchId;
     req.branchId = isAllAccess ? null : selectedBranchId; // Only global roles see all; branch roles are strictly scoped
     req.extId = user.yeastarExt;
+    req.defaultReadPermissions = roleName === 'customer'
+      ? false
+      : await getDefaultReadPermissionsEnabled(prisma, user.ispId);
 
     next();
   };
 };
+
+isAuthenticatedMiddleware.invalidateDefaultReadPermissionsCache = invalidateDefaultReadPermissionsCache;
+isAuthenticatedMiddleware.getDefaultReadPermissionsEnabled = getDefaultReadPermissionsEnabled;
+
+module.exports = isAuthenticatedMiddleware;

@@ -197,32 +197,120 @@ async function deleteRole(req, res, next) {
 }
 
 const UI_PERMISSION_DEFINITIONS = [
-  { name: 'dashboard_overview', menuName: 'dashboard', legacy: ['dashboard_view'] },
-  { name: 'dashboard_realtime', menuName: 'dashboard', legacy: ['dashboard_view'] },
-  { name: 'dashboard_settings', menuName: 'dashboard', legacy: ['settings_read'] },
-  { name: 'dashboard_customer', menuName: 'dashboard', legacy: [] },
-  { name: 'dashboard_finance', menuName: 'dashboard', legacy: [] },
-  { name: 'dashboard_nas', menuName: 'dashboard', legacy: [] },
-  { name: 'dashboard_today', menuName: 'dashboard', legacy: [] },
-  { name: 'dashboard_main', menuName: 'dashboard', legacy: [] },
-  { name: 'dashboard_system_info', menuName: 'dashboard', legacy: [] },
-  { name: 'customers_list', menuName: 'customers', legacy: ['customer_read'] },
-  { name: 'customers_create', menuName: 'customers', legacy: ['customer_create'] },
-  { name: 'leads_manage', menuName: 'leads', legacy: ['lead_read'] },
-  { name: 'inventory_assigned', menuName: 'inventory', legacy: [] },
-  { name: 'tasks_manage', menuName: 'tasks', legacy: ['tasks_read', 'tasks_read_self'] },
-  { name: 'tickets_manage', menuName: 'tickets', legacy: ['tickets_read', 'tickets_read_self'] },
-  { name: 'radius_disconnect', menuName: 'radius', legacy: ['settings_read', 'settings_update'] },
-  { name: 'communication_messaging', menuName: 'communication', legacy: [] },
-  { name: 'communication_notifications', menuName: 'communication', legacy: [] },
-  { name: 'communication_sms_campaigns', menuName: 'communication', legacy: [] },
-  { name: 'communication_notices', menuName: 'communication', legacy: [] },
-  { name: 'communication_webmail', menuName: 'communication', legacy: [] },
+  // Dashboards (Main)
+  { name: 'dashboard_overview', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_realtime', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_main', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_today', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_customer', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_finance', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_nas', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_system_info', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_settings', menuName: 'sidebar_system', legacy: ['settings_read'] },
+
+  // Management
+  { name: 'nav_admin_users', menuName: 'sidebar_management', legacy: ['users_read'], apiDeps: ['users_read'] },
+  { name: 'nav_admin_roles', menuName: 'sidebar_management', legacy: ['roles_read'], apiDeps: ['roles_read'] },
+  { name: 'nav_admin_audit_logs', menuName: 'sidebar_management', legacy: ['audit_log_read'], apiDeps: ['audit_log_read'] },
+  { name: 'customers_list', menuName: 'sidebar_management', legacy: ['customer_read'], apiDeps: ['customer_read'] },
+  { name: 'customers_create', menuName: 'sidebar_management', legacy: ['customer_create'], apiDeps: ['customer_create'] },
+  { name: 'nav_customers_import', menuName: 'sidebar_management', legacy: ['customers_create', 'customer_create'], apiDeps: ['customer_create'] },
+  { name: 'nav_branches_list', menuName: 'sidebar_management', legacy: ['branches_read'], apiDeps: ['branches_read'] },
+  { name: 'nav_branches_import', menuName: 'sidebar_management', legacy: ['branches_create'], apiDeps: ['branches_create'] },
+  { name: 'nav_departments_list', menuName: 'sidebar_management', legacy: ['departments_read'], apiDeps: ['departments_read'] },
+  { name: 'nav_membership_list', menuName: 'sidebar_management', legacy: ['membership_read'], apiDeps: ['membership_read'] },
+
+  // Sales & Marketing
+  { name: 'nav_leads_create', menuName: 'sidebar_sales', legacy: ['lead_create'], apiDeps: ['lead_create'] },
+  { name: 'leads_manage', menuName: 'sidebar_sales', legacy: ['lead_read'], apiDeps: ['lead_read'] },
+  { name: 'nav_leads_qualified', menuName: 'sidebar_sales', legacy: ['lead_read'], apiDeps: ['lead_read'] },
+  { name: 'nav_leads_unqualified', menuName: 'sidebar_sales', legacy: ['lead_read'], apiDeps: ['lead_read'] },
+  { name: 'nav_leads_converted', menuName: 'sidebar_sales', legacy: ['lead_read'], apiDeps: ['lead_read'] },
+  { name: 'nav_leads_followups', menuName: 'sidebar_sales', legacy: ['lead_read'], apiDeps: ['lead_read'] },
+  { name: 'nav_leads_import', menuName: 'sidebar_sales', legacy: ['lead_create'], apiDeps: ['lead_create'] },
+  { name: 'nav_leads_reports', menuName: 'sidebar_sales', legacy: ['reports_read'], apiDeps: ['reports_read'] },
+  { name: 'nav_existing_isp', menuName: 'sidebar_sales', legacy: ['existingisp_read'], apiDeps: ['existingisp_read'] },
+  { name: 'communication_sms_campaigns', menuName: 'sidebar_sales', legacy: ['services_manage'] },
+
+  // Network Infrastructure
+  { name: 'nav_tr069', menuName: 'sidebar_network', legacy: ['olt_read'] },
+  { name: 'nav_nas_list', menuName: 'sidebar_network', legacy: ['nas_read'], apiDeps: ['nas_read'] },
+  { name: 'nav_nas_create', menuName: 'sidebar_network', legacy: ['nas_create'], apiDeps: ['nas_create'] },
+  { name: 'radius_disconnect', menuName: 'sidebar_network', legacy: ['customer_update'] },
+
+  // Access Networks
+  { name: 'nav_fiber_networks', menuName: 'sidebar_access_networks', legacy: ['olt_read'], apiDeps: ['olt_read'] },
+  { name: 'nav_fiber_map', menuName: 'sidebar_access_networks', legacy: ['olt_read'], apiDeps: ['olt_read'] },
+  { name: 'nav_fiber_service', menuName: 'sidebar_access_networks', legacy: ['olt_read'], apiDeps: ['olt_read'] },
+  { name: 'nav_fiber_olt', menuName: 'sidebar_access_networks', legacy: ['olt_read'], apiDeps: ['olt_read'] },
+  { name: 'nav_fiber_splitters', menuName: 'sidebar_access_networks', legacy: ['tasks_read_self', 'olt_read'] },
+  { name: 'nav_inventory_assign', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_read', 'inventory_manage'] },
+  { name: 'nav_inventory_add', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_manage'] },
+  { name: 'nav_inventory_bulk', menuName: 'sidebar_access_networks', legacy: ['bulk_inventory_read'], apiDeps: ['bulk_inventory_read'] },
+  { name: 'nav_inventory_import', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_manage'] },
+  { name: 'nav_inventory_lifecycle', menuName: 'sidebar_access_networks', legacy: ['inventory_read'], apiDeps: ['inventory_read'] },
+  { name: 'nav_inventory_vendors', menuName: 'sidebar_access_networks', legacy: ['inventory_read', 'settings_read'] },
+  { name: 'inventory_assigned', menuName: 'sidebar_access_networks', legacy: [] },
+  { name: 'nav_drums_list', menuName: 'sidebar_access_networks', legacy: ['drums_read'], apiDeps: ['drums_read'] },
+  { name: 'nav_drums_assignments', menuName: 'sidebar_access_networks', legacy: ['drums_read'], apiDeps: ['drums_read'] },
+
+  // Services
+  { name: 'nav_services_catalog', menuName: 'sidebar_services', legacy: ['services_read'], apiDeps: ['services_read'] },
+  { name: 'nav_services_settings', menuName: 'sidebar_services', legacy: ['services_manage'], apiDeps: ['services_manage'] },
+  { name: 'nav_services_add', menuName: 'sidebar_services', legacy: ['services_manage'], apiDeps: ['services_manage'] },
+  { name: 'nav_services_nettv', menuName: 'sidebar_services', legacy: ['services_read'], apiDeps: ['services_read'] },
+  { name: 'nav_services_tshul', menuName: 'sidebar_services', legacy: ['services_read'], apiDeps: ['services_read'] },
+  { name: 'nav_services_nepurix', menuName: 'sidebar_services', legacy: ['services_read'], apiDeps: ['services_read'] },
+  { name: 'nav_services_radius', menuName: 'sidebar_services', legacy: ['services_read'], apiDeps: ['services_read'] },
+  { name: 'nav_services_esewa', menuName: 'sidebar_services', legacy: ['services_read'], apiDeps: ['services_read'] },
+  { name: 'nav_services_aakashsms', menuName: 'sidebar_services', legacy: ['services_read'], apiDeps: ['services_read'] },
+  { name: 'nav_yeastar', menuName: 'sidebar_services', legacy: [] },
+  { name: 'nav_asterisk', menuName: 'sidebar_services', legacy: ['asterisk_read'], apiDeps: ['asterisk_read'] },
+  { name: 'nav_external_payment', menuName: 'sidebar_services', legacy: ['services_read'], apiDeps: ['services_read'] },
+
+  // Finance
+  { name: 'nav_finance_invoices', menuName: 'sidebar_finance', legacy: ['billing_read'], apiDeps: ['billing_read'] },
+  { name: 'nav_finance_invoice_ranges', menuName: 'sidebar_finance', legacy: ['billing_update'], apiDeps: ['billing_read'] },
+  { name: 'nav_finance_recharge', menuName: 'sidebar_finance', legacy: ['billing_read_self', 'billing_read'] },
+  { name: 'nav_finance_renewal', menuName: 'sidebar_finance', legacy: ['billing_read_self', 'billing_read'] },
+  { name: 'nav_finance_requests', menuName: 'sidebar_finance', legacy: ['billing_read'], apiDeps: ['billing_read'] },
+
+  // Operations & Support
+  { name: 'tasks_manage', menuName: 'sidebar_operations', legacy: ['tasks_read', 'tasks_read_self'] },
+  { name: 'tickets_manage', menuName: 'sidebar_support', legacy: ['tickets_read', 'tickets_read_self'] },
+  { name: 'nav_tickets_create', menuName: 'sidebar_support', legacy: ['tickets_create'], apiDeps: ['tickets_create'] },
+
+  // System & Communications
+  { name: 'nav_settings_system', menuName: 'sidebar_system', legacy: ['settings_read'] },
+  { name: 'nav_settings_package', menuName: 'sidebar_system', legacy: ['settings_read'] },
+  { name: 'nav_settings_import', menuName: 'sidebar_system', legacy: ['settings_read'] },
+  { name: 'nav_reports', menuName: 'sidebar_system', legacy: ['reports_read'], apiDeps: ['reports_read'] },
+  { name: 'nav_system_audit_logs', menuName: 'sidebar_system', legacy: ['audit_log_read'], apiDeps: ['audit_log_read'] },
+  { name: 'communication_messaging', menuName: 'sidebar_communications', legacy: [] },
+  { name: 'communication_webmail', menuName: 'sidebar_communications', legacy: [] },
+  { name: 'nav_comm_templates', menuName: 'sidebar_communications', legacy: ['settings_read'] },
+  { name: 'communication_notifications', menuName: 'sidebar_communications', legacy: [] },
+  { name: 'communication_notices', menuName: 'sidebar_communications', legacy: [] },
+  { name: 'nav_comm_push', menuName: 'sidebar_communications', legacy: ['communication_notifications'] },
+
+  // Customer Types
   { name: 'customer_types_read', menuName: 'customer_types', legacy: ['settings_read'] },
   { name: 'customer_types_create', menuName: 'customer_types', legacy: ['settings_update'] },
   { name: 'customer_types_update', menuName: 'customer_types', legacy: ['settings_update'] },
   { name: 'customer_types_delete', menuName: 'customer_types', legacy: ['settings_update'] },
-  { name: 'nav_yeastar', menuName: 'sidebar_visibility', legacy: [] },
+
+  // Special Permissions - Customer Profile Action Buttons
+  { name: 'customer_edit_profile', menuName: 'special_customer_actions', legacy: ['customer_update'] },
+  { name: 'customer_provision_services', menuName: 'special_customer_actions', legacy: ['customer_update'] },
+  { name: 'customer_create_invoice', menuName: 'special_customer_actions', legacy: ['billing_create', 'billing_update'] },
+  { name: 'customer_sync_acs', menuName: 'special_customer_actions', legacy: ['customer_update'] },
+  { name: 'customer_change_radius_password', menuName: 'special_customer_actions', legacy: ['customer_update'] },
+  { name: 'customer_mac_reset', menuName: 'special_customer_actions', legacy: ['customer_update'] },
+  { name: 'customer_reprovision_radius', menuName: 'special_customer_actions', legacy: ['customer_update'] },
+  { name: 'customer_reprovision_nettv', menuName: 'special_customer_actions', legacy: ['customer_update'] },
+  { name: 'customer_open_nettv', menuName: 'special_customer_actions', legacy: ['customer_read'] },
+  { name: 'customer_reprovision_account', menuName: 'special_customer_actions', legacy: ['customer_update'] },
+  { name: 'customer_edit_lead', menuName: 'special_customer_actions', legacy: ['lead_update'] },
 
   // Special Permissions - Customer Module
   { name: 'customer_detail_limited', menuName: 'special_customer', legacy: [] },
@@ -295,6 +383,18 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'tab_customer_support', menuName: 'customer_tabs', legacy: ['customer_read'] },
   { name: 'tab_customer_audit', menuName: 'customer_tabs', legacy: ['customer_read'] }
 ];
+
+let ensureUiPermissionsPromise = null;
+
+async function ensureUiPermissionsOnce(prisma) {
+  if (!ensureUiPermissionsPromise) {
+    ensureUiPermissionsPromise = ensureUiPermissions(prisma).catch((err) => {
+      ensureUiPermissionsPromise = null;
+      console.warn('[roles] ensureUiPermissionsOnce failed:', err.message);
+    });
+  }
+  return ensureUiPermissionsPromise;
+}
 
 async function ensureUiPermissions(prisma) {
   const existing = await prisma.permission.findMany({
@@ -469,16 +569,16 @@ async function updateRolePermissions(req, res, next) {
       });
     }
 
-    // Route-level UI permissions automatically include the underlying API
-    // capabilities without coupling sibling sidebar selections together.
+    // Route-level UI permissions only attach narrow non-sidebar API dependencies
+    // (apiDeps) so toggling one menu item never silently enables sibling sidebar items.
     const selected = await req.prisma.permission.findMany({
       where: { id: { in: permissionIds.map(pid => parseInt(pid)) } },
       select: { id: true, name: true }
     });
     const selectedNames = new Set(selected.map(permission => permission.name));
     const dependencyNames = UI_PERMISSION_DEFINITIONS
-      .filter(definition => selectedNames.has(definition.name))
-      .flatMap(definition => definition.legacy);
+      .filter(definition => selectedNames.has(definition.name) && Array.isArray(definition.apiDeps) && definition.apiDeps.length > 0)
+      .flatMap(definition => definition.apiDeps);
     const dependencies = dependencyNames.length
       ? await req.prisma.permission.findMany({
           where: { name: { in: [...new Set(dependencyNames)] } },
@@ -535,5 +635,7 @@ module.exports = {
   deleteRole,
   getPermissions,
   getRolePermissions,
-  updateRolePermissions
+  updateRolePermissions,
+  ensureUiPermissions,
+  ensureUiPermissionsOnce
 };

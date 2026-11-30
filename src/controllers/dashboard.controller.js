@@ -429,6 +429,10 @@ async function getOperationsDashboard(req, res, next) {
         const now = new Date();
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
         const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+        const tomorrowStart = new Date(todayStart);
+        tomorrowStart.setDate(tomorrowStart.getDate() + 1);
+        const tomorrowEnd = new Date(todayEnd);
+        tomorrowEnd.setDate(tomorrowEnd.getDate() + 1);
         const soonEnd = new Date(todayEnd);
         soonEnd.setDate(soonEnd.getDate() + 3);
         const sevenDaysAgo = new Date(todayStart);
@@ -548,6 +552,7 @@ async function getOperationsDashboard(req, res, next) {
         let freeCustomers = 0;
         let expiredCustomers = 0;
         let expiringToday = 0;
+        let expiringTomorrow = 0;
         let expiringSoon = 0;
         let newCustomersInRange = 0;
         let renewedInRange = 0;
@@ -568,12 +573,14 @@ async function getOperationsDashboard(req, res, next) {
             const planStart = sub?.planStart ? new Date(sub.planStart) : null;
             const isExpired = Boolean(planEnd && planEnd < todayStart);
             const isExpiringToday = Boolean(planEnd && planEnd >= todayStart && planEnd <= todayEnd);
+            const isExpiringTomorrow = Boolean(planEnd && planEnd >= tomorrowStart && planEnd <= tomorrowEnd);
             const isExpiringSoon = Boolean(planEnd && planEnd > todayEnd && planEnd <= soonEnd);
             const isNewInRange = c.createdAt >= start && c.createdAt <= end;
             const isRenewedInRange = Boolean(planStart && planStart >= start && planStart <= end && c.createdAt < start);
 
             if (isExpired) expiredCustomers++;
             if (isExpiringToday) expiringToday++;
+            if (isExpiringTomorrow) expiringTomorrow++;
             if (isExpiringSoon) expiringSoon++;
             if (isNewInRange) newCustomersInRange++;
             if (isRenewedInRange) renewedInRange++;
@@ -660,6 +667,7 @@ async function getOperationsDashboard(req, res, next) {
                     freeCustomers,
                     expiredCustomers,
                     expiringToday,
+                    expiringTomorrow,
                     expiringSoon,
                     newCustomersInRange,
                     renewedInRange,

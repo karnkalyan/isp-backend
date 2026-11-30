@@ -109,57 +109,57 @@ module.exports = (prisma) => {
 
   // Customer CRUD endpoints
   router.post('/',
-    checkPermission('customer_create'),
+    checkAnyPermission(['customers_create', 'customer_create']),
     handleFileUpload,
     createCustomer
   );
 
   // New provision endpoint
   router.post('/:id/provision',
-    checkPermission('customer_update'),
+    checkPermission('customer_provision_services'),
     provisionCustomer
   );
-  router.patch('/:id/provisioning-status', checkPermission('customer_update'), updateCustomerProvisioningStatus);
+  router.patch('/:id/provisioning-status', checkPermission('customer_provision_services'), updateCustomerProvisioningStatus);
 
-  router.get('/', checkAnyPermission(['customer_read', 'tasks_read_self', 'tasks_update']), listCustomers);
-  router.get('/summary', checkPermission('customer_read'), getCustomerStatusSummary); // New endpoint
+  router.get('/', checkAnyPermission(['customer_read', 'customers_list', 'tasks_read_self', 'tasks_update']), listCustomers);
+  router.get('/summary', checkAnyPermission(['customer_read', 'customers_list']), getCustomerStatusSummary); // New endpoint
   router.post('/by-phone',
-    checkPermission('customer_read'),
+    checkAnyPermission(['customer_read', 'customers_list']),
     getCustomerByPhoneNumber
   );
   // Disconnect & Sessions Features must be declared before /:id.
-  router.get('/nas-devices', checkPermission('nas_read'), listNasDevices);
-  router.get('/sessions', checkPermission('customer_read'), listActiveSessions);
-  router.get('/sessions/:username', checkPermission('customer_read'), getSessionInfoForUser);
-  router.post('/disconnect/branch/:branchId/all', checkPermission('customer_update'), disconnectBranchSessions);
-  router.post('/disconnect/pool/:poolValue/all', checkPermission('customer_update'), disconnectPoolSessions);
-  router.post('/disconnect/filter/customers', checkPermission('customer_update'), disconnectFilteredCustomerSessions);
-  router.post('/disconnect/session/:sessionId', checkPermission('customer_update'), disconnectBySessionId);
-  router.post('/disconnect/:username/all', checkPermission('customer_update'), disconnectAllSessions);
-  router.post('/disconnect/:username', checkPermission('customer_update'), disconnectLatestSession);
-  router.get('/:id', checkPermission('customer_read'), getCustomerById);
-  router.get('/:id/radius/auth-logs', checkPermission('customer_read'), getCustomerRadiusAuthLogs);
-  router.put('/:id/radius/bind-mac', checkPermission('customer_update'), bindCustomerRadiusMac);
-  router.put('/:id', checkPermission('customer_update'), updateCustomer);
+  router.get('/nas-devices', checkAnyPermission(['nas_read', 'radius_disconnect']), listNasDevices);
+  router.get('/sessions', checkAnyPermission(['customer_read', 'radius_disconnect']), listActiveSessions);
+  router.get('/sessions/:username', checkAnyPermission(['customer_read', 'radius_disconnect']), getSessionInfoForUser);
+  router.post('/disconnect/branch/:branchId/all', checkPermission('radius_disconnect'), disconnectBranchSessions);
+  router.post('/disconnect/pool/:poolValue/all', checkPermission('radius_disconnect'), disconnectPoolSessions);
+  router.post('/disconnect/filter/customers', checkPermission('radius_disconnect'), disconnectFilteredCustomerSessions);
+  router.post('/disconnect/session/:sessionId', checkPermission('radius_disconnect'), disconnectBySessionId);
+  router.post('/disconnect/:username/all', checkPermission('radius_disconnect'), disconnectAllSessions);
+  router.post('/disconnect/:username', checkPermission('radius_disconnect'), disconnectLatestSession);
+  router.get('/:id', checkAnyPermission(['customer_read', 'customers_list']), getCustomerById);
+  router.get('/:id/radius/auth-logs', checkAnyPermission(['customer_read', 'customers_list', 'tab_customer_radius']), getCustomerRadiusAuthLogs);
+  router.put('/:id/radius/bind-mac', checkPermission('customer_mac_reset'), bindCustomerRadiusMac);
+  router.put('/:id', checkPermission('customer_edit_profile'), updateCustomer);
   router.delete('/:id', checkPermission('customer_delete'), deleteCustomer);
   // Action endpoints
-  router.put('/:id/username', checkPermission('customer_update'), changeUsername);
-  router.put('/:id/portal-password', checkPermission('customer_update'), changePortalPassword);
-  router.put('/:id/connection-users/:connectionUserId/password', checkPermission('customer_update'), changeConnectionUserPassword);
-  router.put('/:id/package', checkPermission('customer_update'), changePackage);
-  router.put('/:id/mac', checkPermission('customer_update'), resetMac);
-  router.post('/:id/reprovision/radius', checkPermission('customer_update'), reprovisionRadius);
-  router.post('/:id/reprovision/nettv', checkPermission('customer_update'), reprovisionNettv);
-  router.post('/:id/sync/nettv', checkPermission('customer_update'), syncNettv);
-  router.post('/:id/reprovision/account', checkPermission('customer_update'), reprovisionAccount);
-  router.post('/:id/disconnect-session', checkPermission('customer_update'), disconnectRadiusSession);
+  router.put('/:id/username', checkPermission('customer_change_username'), changeUsername);
+  router.put('/:id/portal-password', checkAnyPermission(['customer_change_radius_password', 'customer_edit_profile']), changePortalPassword);
+  router.put('/:id/connection-users/:connectionUserId/password', checkPermission('customer_change_radius_password'), changeConnectionUserPassword);
+  router.put('/:id/package', checkPermission('sub_quick_package_change'), changePackage);
+  router.put('/:id/mac', checkPermission('customer_mac_reset'), resetMac);
+  router.post('/:id/reprovision/radius', checkPermission('customer_reprovision_radius'), reprovisionRadius);
+  router.post('/:id/reprovision/nettv', checkPermission('customer_reprovision_nettv'), reprovisionNettv);
+  router.post('/:id/sync/nettv', checkPermission('customer_reprovision_nettv'), syncNettv);
+  router.post('/:id/reprovision/account', checkPermission('customer_reprovision_account'), reprovisionAccount);
+  router.post('/:id/disconnect-session', checkPermission('radius_disconnect'), disconnectRadiusSession);
 
   // Device endpoints
-  router.put('/:id/devices/:deviceId', checkPermission('customer_update'), updateCustomerDevice);
-  router.delete('/:id/devices/:deviceId', checkPermission('customer_update'), deleteCustomerDevice);
+  router.put('/:id/devices/:deviceId', checkAnyPermission(['customer_edit_profile', 'customer_update']), updateCustomerDevice);
+  router.delete('/:id/devices/:deviceId', checkAnyPermission(['customer_edit_profile', 'customer_update']), deleteCustomerDevice);
 
   // Package subscription
-  router.post('/subscribe', checkPermission('customer_create'), subscribePackage);
+  router.post('/subscribe', checkAnyPermission(['sub_renew', 'customers_create', 'customer_create']), subscribePackage);
 
   // Document endpoints
   router.get('/:id/documents', checkPermission('customer_read'), getCustomerDocuments);
