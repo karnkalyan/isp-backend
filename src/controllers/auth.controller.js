@@ -515,6 +515,79 @@ function logout(req, res) {
   res.json({ message: 'Logged out successfully' });
 }
 
+// Update current user's profile (name, email, profilePicture)
+async function updateMyProfile(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { name, email } = req.body || {};
+    const updateData = {};
+    if (name !== undefined && String(name).trim()) {
+      updateData.name = String(name).trim();
+    }
+    if (email !== undefined && String(email).trim()) {
+      const normalizedEmail = String(email).trim().toLowerCase();
+      const existing = await prisma.user.findFirst({
+        where: { email: normalizedEmail, id: { not: userId } }
+      });
+      if (existing) {
+        return res.status(409).json({ error: 'Email is already in use by another account' });
+      }
+      updateData.email = normalizedEmail;
+    }
+    if (req.file) {
+      updateData.profilePicture = `/uploads/${req.file.filename}`;
+    }
+
+    const updated = await prisma.user.update({
+      where: { id: userId },
+      data: updateData,
+      include: LOGIN_USER_INCLUDE
+    });
+    const { passwordHash, ...safeUser } = updated;
+    return res.json({ success: true, user: safeUser, message: 'Profile updated successfully' });
+  } catch (error) {
+    console.error('Error updating profile:', error);
+    return res.status(500).json({ error: 'Failed to update profile' });
+  }
+}
+
+// Change current user's password
+async function changeMyPassword(req, res) {
+  try {
+    const userId = Number(req.user?.id);
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { currentPassword, newPassword } = req.body || {};
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required' });
+    }
+    if (String(newPassword).length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters' });
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    const isValid = await bcrypt.compare(String(currentPassword), user.passwordHash);
+    if (!isValid) {
+      return res.status(400).json({ error: 'Current password is incorrect' });
+    }
+
+    const hashed = await bcrypt.hash(String(newPassword), 10);
+    await prisma.user.update({
+      where: { id: userId },
+      data: { passwordHash: hashed }
+    });
+
+    return res.json({ success: true, message: 'Password updated successfully' });
+  } catch (error) {
+    console.error('Error changing password:', error);
+    return res.status(500).json({ error: 'Failed to change password' });
+  }
+}
+
 module.exports = {
   login,
   googleLogin,
@@ -525,4 +598,6 @@ module.exports = {
   me,
   switchBranch,
   switchUser,
+  updateMyProfile,
+  changeMyPassword,
 };

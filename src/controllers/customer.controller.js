@@ -5353,6 +5353,11 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
         connectionUsers: {
           where: { isDeleted: false }
         },
+        customerSubscriptions: {
+          where: { isActive: true },
+          orderBy: { createdAt: 'desc' },
+          take: 1
+        },
         devices: true
       }
     });
@@ -5404,13 +5409,19 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       const normalizedBoundMac = macBinding?.value ? findMacAddress(String(macBinding.value)) : null;
       const boundMac = normalizedBoundMac === 'N/A' ? null : normalizedBoundMac;
 
-      // Sort and take only the latest Access-Accept and latest Access-Reject
-      const sortedPostAuth = [...postAuth].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
-      const filteredPostAuth = [];
-      const latestAccept = sortedPostAuth.find(log => log.reply === 'Access-Accept');
-      const latestReject = sortedPostAuth.find(log => log.reply === 'Access-Reject');
-      if (latestAccept) filteredPostAuth.push(latestAccept);
-      if (latestReject) filteredPostAuth.push(latestReject);
+      // Sort and keep latest 20 auth records so both Access-Accept and Access-Reject history appear
+      const sortedPostAuth = [...(Array.isArray(postAuth) ? postAuth : [])].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
+      const filteredPostAuth = sortedPostAuth.slice(0, 20);
+
+      const expirationCheck = (Array.isArray(radChecks) ? radChecks : []).find(
+        (entry) => String(entry.attribute || '').trim().toLowerCase() === 'expiration'
+      );
+      const radiusExpiryDate = expirationCheck?.value ? new Date(expirationCheck.value) : null;
+      const subExpiryDate = customer.customerSubscriptions?.[0]?.planEnd ? new Date(customer.customerSubscriptions[0].planEnd) : null;
+      const isExpired =
+        (radiusExpiryDate && !isNaN(radiusExpiryDate.getTime()) && radiusExpiryDate < new Date()) ||
+        (subExpiryDate && !isNaN(subExpiryDate.getTime()) && subExpiryDate < new Date());
+      const customerStatusLower = String(customer.status || '').toLowerCase();
 
       const enriched = filteredPostAuth.map(log => {
         const logTime = new Date(log.authdate).getTime();
@@ -5440,7 +5451,21 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
         const framedIp = log.framedipaddress || log.framedIpAddress || matchedSession?.framedipaddress || matchedSession?.framedIpAddress || 'N/A';
         const nasIp = log.nasipaddress || log.nasIpAddress || log.nas || matchedSession?.nasipaddress || matchedSession?.nasIpAddress || 'N/A';
         const nasPort = log.nasportid || log.nasPortId || matchedSession?.nasportid || matchedSession?.nasPortId || 'N/A';
-        const reason = log.reply === 'Access-Accept' ? 'Login Success' : 'Incorrect credentials / access-reject';
+
+        let reason = log.replymessage || log.reply_message || log.reason || log.error || log.message || log.class || '';
+        if (!reason) {
+          if (log.reply === 'Access-Accept') {
+            reason = 'Login Success';
+          } else if (isExpired) {
+            reason = `Your account has expired (${username})`;
+          } else if (customerStatusLower === 'suspended' || customerStatusLower === 'inactive') {
+            reason = `Account is ${customerStatusLower}`;
+          } else if (boundMac && mac !== 'N/A' && boundMac.toLowerCase() !== mac.toLowerCase()) {
+            reason = `MAC mismatch (bound: ${boundMac})`;
+          } else {
+            reason = 'Incorrect credentials / Access-Reject';
+          }
+        }
 
         return {
           id: log.id,
@@ -5453,7 +5478,7 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
           nasIp,
           nasPort,
           reply: log.reply,
-          reason: log.class || reason,
+          reason,
           boundMac
         };
       });
