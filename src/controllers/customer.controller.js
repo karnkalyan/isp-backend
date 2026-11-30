@@ -1932,6 +1932,26 @@ async function renameRadiusUsername(ispId, oldUsername, newUsername) {
 
 const ACTIVE_RADIUS_SESSIONS_CACHE = new Map();
 const ACTIVE_RADIUS_SESSIONS_TTL_MS = 30 * 1000;
+const STALE_DISCONNECTED_SESSIONS = new Map(); // sessionId -> expiresAt (24h)
+const STALE_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function markSessionDisconnected(sessionId) {
+  const id = String(sessionId || '').trim();
+  if (!id) return;
+  STALE_DISCONNECTED_SESSIONS.set(id, Date.now() + STALE_SESSION_TTL_MS);
+}
+
+function isStaleDisconnectedSession(session) {
+  const sid = String(session?.acctsessionid || session?.acctSessionId || session?.session_id || session?.sessionId || '').trim();
+  if (!sid) return false;
+  const exp = STALE_DISCONNECTED_SESSIONS.get(sid);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    STALE_DISCONNECTED_SESSIONS.delete(sid);
+    return false;
+  }
+  return true;
+}
 
 function withTimeout(promise, ms = 2500, fallback = null) {
   return Promise.race([
@@ -1954,7 +1974,7 @@ async function getCachedActiveRadiusSessions(ispId, radiusClient = null) {
     }
     if (!client) return [];
     const sessions = await withTimeout(client.getActiveSessions().catch(() => []), 2500, []);
-    const list = Array.isArray(sessions) ? sessions : [];
+    const list = (Array.isArray(sessions) ? sessions : []).filter(s => !isStaleDisconnectedSession(s));
     ACTIVE_RADIUS_SESSIONS_CACHE.set(key, {
       sessions: list,
       expiresAt: Date.now() + ACTIVE_RADIUS_SESSIONS_TTL_MS
@@ -2047,7 +2067,7 @@ async function getRealtimeNetworkStatus(prisma, customer) {
         );
         const activeRadacctSession = Array.isArray(sessions) ? sessions.find(session => {
           const stopTime = session.acctstoptime ?? session.acctStopTime;
-          return !stopTime || stopTime === '0000-00-00 00:00:00';
+          return (!stopTime || stopTime === '0000-00-00 00:00:00') && !isStaleDisconnectedSession(session);
         }) : null;
         const activeSession = matchedLiveSession || activeRadacctSession;
         const isRadiusOnline = Boolean(activeSession) || (Array.isArray(sessions) && sessions.length === 0 && hasAccessAccept);
@@ -6213,6 +6233,15 @@ async function listActiveSessions(req, res, next) {
     const offset = parseInt(req.query.offset) || 0;
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.listActiveSessions(limit, offset);
+    if (Array.isArray(result)) {
+      return res.json(result.filter(s => !isStaleDisconnectedSession(s)));
+    }
+    if (result && Array.isArray(result.sessions)) {
+      return res.json({ ...result, sessions: result.sessions.filter(s => !isStaleDisconnectedSession(s)) });
+    }
+    if (result && Array.isArray(result.data)) {
+      return res.json({ ...result, data: result.data.filter(s => !isStaleDisconnectedSession(s)) });
+    }
     return res.json(result);
   } catch (error) {
     console.error('Error listing active sessions:', error);
@@ -6225,6 +6254,13 @@ async function getSessionInfoForUser(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.getSessionInfo(username);
+    if (result?.online && isStaleDisconnectedSession(result)) {
+      return res.json({ success: true, online: false, username, staleCleared: true });
+    }
+    if (result && Array.isArray(result.sessions)) {
+      const filtered = result.sessions.filter(s => !isStaleDisconnectedSession(s));
+      return res.json({ ...result, sessions: filtered, online: filtered.length > 0 });
+    }
     return res.json(result);
   } catch (error) {
     console.error(`Error getting session info for user ${username}:`, error);
@@ -6237,12 +6273,19 @@ async function disconnectLatestSession(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectUser(username);
+    if (result?.session_id || result?.sessionId) markSessionDisconnected(result.session_id || result.sessionId);
     ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
     console.error(`Error disconnecting latest session for user ${username}:`, error);
     const message = error.message || 'Disconnect failed';
     const radiusData = error.responseData || null;
+    const rawText = `${message} ${radiusData?.raw || ''} ${radiusData?.stdout || ''}`;
+    if (/Session-Context-Not-Found/i.test(rawText)) {
+      if (radiusData?.session_id || radiusData?.sessionId) markSessionDisconnected(radiusData.session_id || radiusData.sessionId);
+      ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
+      return res.json({ success: true, alreadyDisconnected: true, message: 'Session already disconnected on NAS', username, ...(radiusData || {}) });
+    }
     const isUpstreamError = message.includes('Disconnect failed') || message.includes('ERROR');
     return res.status(isUpstreamError ? 502 : 500).json({ 
       success: false, 
@@ -6260,12 +6303,19 @@ async function disconnectAllSessions(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectAllSessions(username);
+    if (result?.session_id || result?.sessionId) markSessionDisconnected(result.session_id || result.sessionId);
     ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
     console.error(`Error disconnecting all sessions for user ${username}:`, error);
     const message = error.message || 'Disconnect failed';
     const radiusData = error.responseData || null;
+    const rawText = `${message} ${radiusData?.raw || ''} ${radiusData?.stdout || ''}`;
+    if (/Session-Context-Not-Found/i.test(rawText)) {
+      if (radiusData?.session_id || radiusData?.sessionId) markSessionDisconnected(radiusData.session_id || radiusData.sessionId);
+      ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
+      return res.json({ success: true, alreadyDisconnected: true, message: 'Session already disconnected on NAS', username, ...(radiusData || {}) });
+    }
     const isUpstreamError = message.includes('Disconnect failed') || message.includes('ERROR');
     return res.status(isUpstreamError ? 502 : 500).json({ 
       success: false, 
@@ -6709,12 +6759,19 @@ async function disconnectBySessionId(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectBySessionId(sessionId);
+    markSessionDisconnected(sessionId);
     ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
     console.error(`Error disconnecting session ${sessionId}:`, error);
     const message = error.message || 'Disconnect failed';
     const radiusData = error.responseData || null;
+    const rawText = `${message} ${radiusData?.raw || ''} ${radiusData?.stdout || ''}`;
+    if (/Session-Context-Not-Found/i.test(rawText)) {
+      markSessionDisconnected(sessionId);
+      ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
+      return res.json({ success: true, alreadyDisconnected: true, message: 'Session already disconnected on NAS', sessionId, ...(radiusData || {}) });
+    }
     const isUpstreamError = message.includes('Disconnect failed') || message.includes('ERROR');
     return res.status(isUpstreamError ? 502 : 500).json({ 
       success: false, 
