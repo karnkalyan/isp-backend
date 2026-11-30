@@ -5342,10 +5342,11 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
     for (const user of customer.connectionUsers) {
       const username = user.username;
       
-      const [postAuth, radAcct, radChecks] = await Promise.all([
-        client.getRadpostauthByUsername(username).catch(() => []),
-        client.getRadacctByUsername(username).catch(() => []),
-        client.getRadcheckByUsername(username).catch(() => [])
+      const [postAuth, radAcct, radChecks, sessionInfo] = await Promise.all([
+        withTimeout(client.getRadpostauthByUsername(username).catch(() => []), 2500, []),
+        withTimeout(client.getRadacctByUsername(username).catch(() => []), 2500, []),
+        withTimeout(client.getRadcheckByUsername(username).catch(() => []), 2500, []),
+        withTimeout(client.getSessionInfo(username).catch(() => null), 2500, null)
       ]);
       const macBinding = (Array.isArray(radChecks) ? radChecks : []).find(
         (entry) => String(entry.attribute || '').trim().toLowerCase() === 'calling-station-id'
@@ -5427,20 +5428,38 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       }
 
       if (enriched.length === 0 && (!Array.isArray(radAcct) || radAcct.length === 0)) {
-        allLogs.push({
-          id: `missing-${user.id}`,
-          date: null,
-          username,
-          password: 'N/A',
-          mac: 'N/A',
-          calledId: 'N/A',
-          framedIp: 'N/A',
-          nasIp: 'N/A',
-          nasPort: 'N/A',
-          reply: 'N/A',
-          reason: 'No Radius post-auth or accounting records found',
-          boundMac
-        });
+        const liveSession = sessionInfo?.online ? sessionInfo : null;
+        if (liveSession) {
+          allLogs.push({
+            id: `live-${liveSession.session_id || user.id}`,
+            date: liveSession.started_at || liveSession.updated_at || new Date().toISOString(),
+            username,
+            password: '••••••••',
+            mac: findMacAddress(liveSession.mac, deviceMac),
+            calledId: 'N/A',
+            framedIp: liveSession.framed_ip || 'N/A',
+            nasIp: liveSession.nas_ip || 'N/A',
+            nasPort: liveSession.nas_port || 'N/A',
+            reply: 'Access-Accept',
+            reason: 'Active RADIUS session',
+            boundMac
+          });
+        } else {
+          allLogs.push({
+            id: `missing-${user.id}`,
+            date: null,
+            username,
+            password: 'N/A',
+            mac: 'N/A',
+            calledId: 'N/A',
+            framedIp: 'N/A',
+            nasIp: 'N/A',
+            nasPort: 'N/A',
+            reply: 'N/A',
+            reason: 'No Radius post-auth or accounting records found',
+            boundMac
+          });
+        }
       }
     }
 
@@ -6148,6 +6167,7 @@ async function disconnectRadiusSession(req, res, next) {
 
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.sendCoA(connectionUser.username, { action: 'disconnect' });
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
 
     return res.json({
       success: true,
@@ -6201,6 +6221,7 @@ async function disconnectLatestSession(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectUser(username);
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
     console.error(`Error disconnecting latest session for user ${username}:`, error);
@@ -6223,6 +6244,7 @@ async function disconnectAllSessions(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectAllSessions(username);
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
     console.error(`Error disconnecting all sessions for user ${username}:`, error);
@@ -6671,6 +6693,7 @@ async function disconnectBySessionId(req, res, next) {
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
     const result = await client.disconnectBySessionId(sessionId);
+    ACTIVE_RADIUS_SESSIONS_CACHE.delete(String(req.ispId || 'default'));
     return res.json({ success: true, ...result });
   } catch (error) {
     console.error(`Error disconnecting session ${sessionId}:`, error);
