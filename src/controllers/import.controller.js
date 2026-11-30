@@ -4921,7 +4921,7 @@ async function importUsers(req, res, next) {
         const defaultPasswordHash = await bcrypt.hash('arrownet123', 10);
 
         const existingRoles = await prisma.role.findMany({
-            where: { isDeleted: false },
+            where: { isActive: true },
             select: { id: true, name: true }
         });
         const roleMap = new Map(existingRoles.map(r => [String(r.name || '').trim().toLowerCase(), r]));

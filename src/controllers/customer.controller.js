@@ -1446,19 +1446,35 @@ async function createCustomer(req, res, next) {
         // and can be adjusted (add/remove items) before payment.
         const initialTotal = Number(subscribedPackage.initialTotalWithTax ?? subscribedPackage.price ?? 0);
         const basePkgPrice = Number(subscribedPackage.price || 0);
-        const otcList = Array.isArray(subscribedPackage.oneTimeCharges) ? subscribedPackage.oneTimeCharges : [];
-        const initialItems = [
-          {
-            itemName: subscribedPackage.packageName || 'Initial Package',
-            referenceId: subscribedPackage.referenceId || null,
-            itemPrice: parsedIsFree ? 0 : basePkgPrice
-          },
-          ...otcList.map(otc => ({
-            itemName: otc.name || 'One-Time Charge',
-            referenceId: otc.referenceId || null,
-            itemPrice: parsedIsFree ? 0 : Number(otc.amount || 0)
-          }))
-        ];
+        const pkgLinks = await tx.$queryRaw`
+          SELECT B FROM _PackageOneTimeCharges WHERE A = ${subscribedPackage.id}
+        `.catch(() => []);
+        const linkIds = (Array.isArray(pkgLinks) ? pkgLinks : []).map(r => Number(r.B)).filter(Boolean);
+        const linkedOtc = linkIds.length
+          ? await tx.oneTimeCharge.findMany({ where: { id: { in: linkIds }, isDeleted: false }, orderBy: { id: 'asc' } })
+          : [];
+        const otcMap = new Map();
+        for (const otc of [...(Array.isArray(subscribedPackage.oneTimeCharges) ? subscribedPackage.oneTimeCharges : []), ...linkedOtc]) {
+          if (otc && otc.id) otcMap.set(otc.id, otc);
+        }
+        const otcList = Array.from(otcMap.values());
+        const customPrices = subscribedPackage.addonPricesJson
+          ? (typeof subscribedPackage.addonPricesJson === 'string' ? JSON.parse(subscribedPackage.addonPricesJson) : subscribedPackage.addonPricesJson)
+          : {};
+
+        const initialItems = otcList.length > 0
+          ? otcList.map(otc => ({
+              itemName: otc.name || 'One-Time Charge',
+              referenceId: otc.referenceId || null,
+              itemPrice: parsedIsFree ? 0 : Number(customPrices[String(otc.id)] !== undefined ? customPrices[String(otc.id)] : (otc.amount || 0))
+            }))
+          : [
+              {
+                itemName: subscribedPackage.packageName || 'Initial Package',
+                referenceId: subscribedPackage.referenceId || null,
+                itemPrice: parsedIsFree ? 0 : basePkgPrice
+              }
+            ];
         const itemsSum = initialItems.reduce((s, it) => s + Number(it.itemPrice || 0), 0);
         const taxDiff = parsedIsFree ? 0 : Math.max(0, Math.round((initialTotal - itemsSum) * 100) / 100);
         if (taxDiff > 0) {
