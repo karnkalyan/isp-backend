@@ -1446,10 +1446,11 @@ async function createCustomer(req, res, next) {
         // and can be adjusted (add/remove items) before payment.
         const initialTotal = Number(subscribedPackage.initialTotalWithTax ?? subscribedPackage.price ?? 0);
         const basePkgPrice = Number(subscribedPackage.price || 0);
-        const pkgLinks = await tx.$queryRaw`
-          SELECT B FROM _PackageOneTimeCharges WHERE A = ${subscribedPackage.id}
-        `.catch(() => []);
-        const linkIds = (Array.isArray(pkgLinks) ? pkgLinks : []).map(r => Number(r.B)).filter(Boolean);
+        const dropWireUsed = req.body.dropWireMeters ? Math.max(0, parseFloat(req.body.dropWireMeters) || 0) : 0;
+        const pkgLinks = await tx.packageonetimecharges.findMany({
+          where: { A: subscribedPackage.id }
+        }).catch(() => []);
+        const linkIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
         const linkedOtc = linkIds.length
           ? await tx.oneTimeCharge.findMany({ where: { id: { in: linkIds }, isDeleted: false }, orderBy: { id: 'asc' } })
           : [];
@@ -1462,12 +1463,22 @@ async function createCustomer(req, res, next) {
           ? (typeof subscribedPackage.addonPricesJson === 'string' ? JSON.parse(subscribedPackage.addonPricesJson) : subscribedPackage.addonPricesJson)
           : {};
 
+        let extraDropWireAmount = 0;
         const initialItems = otcList.length > 0
-          ? otcList.map(otc => ({
-              itemName: otc.name || 'One-Time Charge',
-              referenceId: otc.referenceId || null,
-              itemPrice: parsedIsFree ? 0 : Number(customPrices[String(otc.id)] !== undefined ? customPrices[String(otc.id)] : (otc.amount || 0))
-            }))
+          ? otcList.map(otc => {
+              const unitRate = Number(customPrices[String(otc.id)] !== undefined ? customPrices[String(otc.id)] : (otc.amount || 0));
+              const isDropWire = String(otc.name || '').toLowerCase().includes('drop wire') || String(otc.referenceId || '').toUpperCase() === 'INT-DW';
+              const qty = isDropWire && dropWireUsed > 0 ? dropWireUsed : 1;
+              const lineTotal = parsedIsFree ? 0 : Math.round(unitRate * qty * 100) / 100;
+              if (isDropWire && dropWireUsed > 1 && !parsedIsFree) {
+                extraDropWireAmount += Math.round((lineTotal - unitRate) * 100) / 100;
+              }
+              return {
+                itemName: isDropWire && dropWireUsed > 0 ? `${otc.name} (${dropWireUsed}m x ${unitRate})` : (otc.name || 'One-Time Charge'),
+                referenceId: otc.referenceId || null,
+                itemPrice: lineTotal
+              };
+            })
           : [
               {
                 itemName: subscribedPackage.packageName || 'Initial Package',
@@ -1475,8 +1486,11 @@ async function createCustomer(req, res, next) {
                 itemPrice: parsedIsFree ? 0 : basePkgPrice
               }
             ];
+
+        // Compute TSC / VAT on top of initial items
         const itemsSum = initialItems.reduce((s, it) => s + Number(it.itemPrice || 0), 0);
-        const taxDiff = parsedIsFree ? 0 : Math.max(0, Math.round((initialTotal - itemsSum) * 100) / 100);
+        const adjustedTotal = parsedIsFree ? 0 : Math.round((initialTotal + extraDropWireAmount * 1.13) * 100) / 100;
+        const taxDiff = parsedIsFree ? 0 : Math.max(0, Math.round((adjustedTotal - itemsSum) * 100) / 100);
         if (taxDiff > 0) {
           initialItems.push({
             itemName: 'Taxes & VAT',
@@ -1492,7 +1506,7 @@ async function createCustomer(req, res, next) {
             packagePrice: { connect: { id: subscribedPackage.id } },
             packageStart: testStart,
             packageEnd: testEnd,
-            totalAmount: parsedIsFree ? 0 : (initialTotal > 0 ? initialTotal : itemsSum),
+            totalAmount: parsedIsFree ? 0 : (adjustedTotal > 0 ? adjustedTotal : itemsSum + taxDiff),
             orderDate: new Date(),
             isActive: true,
             isDeleted: false,
