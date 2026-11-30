@@ -1967,41 +1967,63 @@ async function getRealtimeNetworkStatus(prisma, customer) {
   }
 
   try {
-    const username = customer.connectionUsers?.[0]?.username;
+    const usernames = (customer.connectionUsers || [])
+      .map(cu => String(cu?.username || '').trim())
+      .filter(Boolean);
+    const username = usernames[0];
     if (username) {
+      const usernameSet = new Set(usernames.map(u => u.toLowerCase()));
       const radiusClient = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, customer.ispId).catch(() => null);
       if (radiusClient) {
-        const [sessions, postAuthLogs] = await Promise.all([
+        const [activeSessionsList, sessions, postAuthLogs] = await Promise.all([
+          radiusClient.getActiveSessions().catch(() => []),
           radiusClient.getRadacctByUsername(username).catch(() => []),
           radiusClient.getRadpostauthByUsername(username).catch(() => [])
         ]);
+        const matchedLiveSession = Array.isArray(activeSessionsList)
+          ? activeSessionsList.find(s => {
+              const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
+              const stopTime = s?.acctstoptime ?? s?.acctStopTime;
+              return usernameSet.has(sUser) && (!stopTime || stopTime === '0000-00-00 00:00:00');
+            })
+          : null;
         const hasAccessAccept = Array.isArray(postAuthLogs) && postAuthLogs.some(
           log => String(log.reply || '').trim().toLowerCase() === 'access-accept'
         );
-        const activeSession = Array.isArray(sessions) ? sessions.find(session => {
+        const activeRadacctSession = Array.isArray(sessions) ? sessions.find(session => {
           const stopTime = session.acctstoptime ?? session.acctStopTime;
           return !stopTime || stopTime === '0000-00-00 00:00:00';
         }) : null;
+        const activeSession = matchedLiveSession || activeRadacctSession;
         const isRadiusOnline = Boolean(activeSession) || (Array.isArray(sessions) && sessions.length === 0 && hasAccessAccept);
         radiusRealtimeStatus = isRadiusOnline ? 'online' : 'offline';
-        if (Array.isArray(sessions)) {
-          const sortedSessions = [...sessions].sort((a, b) => {
-            const timeA = a.acctstarttime ? new Date(a.acctstarttime).getTime() : 0;
-            const timeB = b.acctstarttime ? new Date(b.acctstarttime).getTime() : 0;
-            return timeB - timeA;
-          });
-          const latestSession = sortedSessions[0] || null;
-          const targetSession = activeSession || latestSession;
 
-          radiusAccounting = {
-            status: isRadiusOnline ? 'online' : 'offline',
-            sessionDownload: targetSession ? (Number(targetSession.acctoutputoctets || 0) + Number(targetSession.acctoutputoctets64 || 0)) : 0,
-            sessionUpload: targetSession ? (Number(targetSession.acctinputoctets || 0) + Number(targetSession.acctinputoctets64 || 0)) : 0,
-            nasIp: targetSession ? (targetSession.nasipaddress || 'N/A') : 'N/A',
-            framedIp: targetSession ? (targetSession.framedipaddress || 'N/A') : 'N/A',
-            onlineDuration: targetSession ? (Number(targetSession.acctsessiontime || 0)) : 0
-          };
-        }
+        const sortedSessions = Array.isArray(sessions)
+          ? [...sessions].sort((a, b) => {
+              const timeA = a.acctstarttime ? new Date(a.acctstarttime).getTime() : 0;
+              const timeB = b.acctstarttime ? new Date(b.acctstarttime).getTime() : 0;
+              return timeB - timeA;
+            })
+          : [];
+        const latestSession = sortedSessions[0] || null;
+        const targetSession = activeSession || latestSession;
+
+        const rawDuration = targetSession ? Number(targetSession.acctsessiontime ?? targetSession.sessionTime ?? 0) : 0;
+        const computedDuration =
+          rawDuration > 0
+            ? rawDuration
+            : targetSession?.acctstarttime
+              ? Math.max(0, Math.floor((Date.now() - new Date(targetSession.acctstarttime).getTime()) / 1000))
+              : 0;
+
+        radiusAccounting = {
+          status: isRadiusOnline ? 'online' : 'offline',
+          sessionDownload: targetSession ? (Number(targetSession.acctoutputoctets || targetSession.outputOctets || 0) + Number(targetSession.acctoutputoctets64 || 0)) : 0,
+          sessionUpload: targetSession ? (Number(targetSession.acctinputoctets || targetSession.inputOctets || 0) + Number(targetSession.acctinputoctets64 || 0)) : 0,
+          nasIp: targetSession ? (targetSession.nasipaddress || targetSession.nasIpAddress || 'N/A') : 'N/A',
+          framedIp: targetSession ? (targetSession.framedipaddress || targetSession.framedIpAddress || 'N/A') : 'N/A',
+          onlineDuration: computedDuration
+        };
       }
     } else {
       radiusRealtimeStatus = 'N/A';
