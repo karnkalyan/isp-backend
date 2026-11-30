@@ -236,19 +236,24 @@ async function getAllUsers(req, res, next) {
 
     const branchFilter = await getBranchFilter(req);
 
-    const excludeCustomers = String(req.query.excludeCustomers || '').toLowerCase() === 'true';
+    const includeCustomers = String(req.query.includeCustomers || '').toLowerCase() === 'true';
+    const isStaffOnly = String(req.query.excludeCustomers || '').toLowerCase() === 'true' || !includeCustomers;
 
     const where = {
       isDeleted: false,
       ispId: authenticatedIspId,
       ...branchFilter,
-      ...(excludeCustomers ? {
+      ...(isStaffOnly ? {
         customerId: null,
-        role: { is: { name: { notIn: ['Customer', 'customer', 'CUSTOMER', 'Subscriber', 'subscriber'] } } }
+        email: { not: { endsWith: '@customer.portal' } },
+        OR: [
+          { roleId: null },
+          { role: { is: { name: { notIn: ['Customer', 'customer', 'CUSTOMER', 'Subscriber', 'subscriber'] } } } }
+        ]
       } : {})
     };
 
-    if (excludeCustomers) {
+    if (isStaffOnly) {
       const staffUsers = await req.prisma.user.findMany({
         where,
         select: {
@@ -257,10 +262,22 @@ async function getAllUsers(req, res, next) {
           email: true,
           roleId: true,
           status: true,
+          lastLogin: true,
           profilePicture: true,
+          createdAt: true,
+          ispId: true,
+          yeastarExt: true,
+          departmentId: true,
           branchId: true,
+          department: { select: { id: true, name: true, description: true } },
           role: { select: { id: true, name: true } },
           branch: { select: { id: true, name: true, code: true } },
+          userBranches: {
+            select: {
+              branchId: true,
+              branch: { select: { id: true, name: true, code: true } }
+            }
+          },
         },
         orderBy: { name: 'asc' },
       });

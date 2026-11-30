@@ -405,9 +405,30 @@ class AsteriskController {
         });
       }
 
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const activeRes = await service.getActiveCalls();
-      const calls = activeRes.data || [];
+      // Fast path: read active calls from DB first, and cap live AMI/ARI query at 1500ms
+      const dbActiveCalls = await this.prisma.asteriskActiveCall.findMany({
+        where: { ispId, isActive: true },
+        orderBy: { startTime: 'desc' }
+      }).catch(() => []);
+
+      let calls = dbActiveCalls;
+      if (calls.length === 0) {
+        try {
+          const service = await Promise.race([
+            AsteriskService.create(ispId, this.prisma),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+          ]);
+          if (service) {
+            const activeRes = await Promise.race([
+              service.getActiveCalls(),
+              new Promise((resolve) => setTimeout(() => resolve({ data: [] }), 1500))
+            ]);
+            calls = activeRes?.data || [];
+          }
+        } catch (_) {
+          calls = [];
+        }
+      }
 
       // Filter calls relevant to this extension
       const matchingCalls = calls.filter(c =>
@@ -698,9 +719,30 @@ class AsteriskController {
     try {
       const ispId = req.ispId;
       const { number } = req.params;
-      const service = await AsteriskService.create(ispId, this.prisma);
-      const activeRes = await service.getActiveCalls();
-      const calls = activeRes.data || [];
+      // Fast path: read active calls from DB first, and cap live AMI/ARI query at 1500ms
+      const dbActiveCalls = await this.prisma.asteriskActiveCall.findMany({
+        where: { ispId, isActive: true },
+        orderBy: { startTime: 'desc' }
+      }).catch(() => []);
+
+      let calls = dbActiveCalls;
+      if (calls.length === 0) {
+        try {
+          const service = await Promise.race([
+            AsteriskService.create(ispId, this.prisma),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+          ]);
+          if (service) {
+            const activeRes = await Promise.race([
+              service.getActiveCalls(),
+              new Promise((resolve) => setTimeout(() => resolve({ data: [] }), 1500))
+            ]);
+            calls = activeRes?.data || [];
+          }
+        } catch (_) {
+          calls = [];
+        }
+      }
       const match = calls.filter(c => c.caller === number || c.called === number || c.extension === number);
 
       res.json({

@@ -47,23 +47,26 @@ async function getBranchFilter(req, fieldName = 'branchId') {
         return undefined;
     }
 
-    // Otherwise, we must filter for branch-level users. 
-    // Use req.branchId if present, fallback to selectedBranchId, then user's primary branchId
+    // Otherwise, we must filter for branch-level users (including Branch Support).
+    // Use req.branchId if present, fallback to selectedBranchId, then user's primary branchId.
     const branchIdToFilter = req.branchId || req.selectedBranchId || req.user.branchId;
 
     if (branchIdToFilter) {
-        const branch = await req.prisma.branch.findUnique({
-            where: { id: Number(branchIdToFilter) },
-            select: { parentId: true }
-        }).catch(() => null);
-
-        // If it's a top level branch (HQ/Head Office), show all branches and sub-branches by default
-        if (branch && branch.parentId === null) {
-            return undefined;
-        }
-
         const ids = await getAllSubBranchIds(req.prisma, Number(branchIdToFilter));
         return { [fieldName]: { in: ids } };
+    }
+
+    // Fallback to user's assigned userBranches if no primary/selected branchId
+    const assignedBranchIds = Array.isArray(req.user?.userBranches)
+        ? req.user.userBranches.map(ub => Number(ub.branchId)).filter(Boolean)
+        : [];
+    if (assignedBranchIds.length > 0) {
+        const allIds = new Set();
+        for (const bId of assignedBranchIds) {
+            const subIds = await getAllSubBranchIds(req.prisma, bId);
+            subIds.forEach(id => allIds.add(id));
+        }
+        return { [fieldName]: { in: Array.from(allIds) } };
     }
 
     return { [fieldName]: -1 }; // Deny access if no branch context

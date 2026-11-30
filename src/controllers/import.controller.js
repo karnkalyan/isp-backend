@@ -4907,6 +4907,23 @@ function extractImportRows(body) {
     return [];
 }
 
+function getVal(row, ...keys) {
+    if (!row || typeof row !== 'object') return undefined;
+    for (const k of keys) {
+        if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') {
+            return row[k];
+        }
+    }
+    const lowerMap = new Map(Object.keys(row).map(k => [String(k).trim().toLowerCase(), row[k]]));
+    for (const k of keys) {
+        const val = lowerMap.get(String(k).trim().toLowerCase());
+        if (val !== undefined && val !== null && String(val).trim() !== '') {
+            return val;
+        }
+    }
+    return undefined;
+}
+
 async function importUsers(req, res, next) {
     try {
         const prisma = req.prisma;
