@@ -2,6 +2,7 @@ const express = require('express');
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkPermission = require('../middlewares/checkPermission');
 const {
+  khaltiInquiry,
   initiateKhaltiPayment,
   completeKhaltiPayment,
   listKhaltiTransactions,
@@ -19,6 +20,9 @@ module.exports = (prisma) => {
   });
 
   // Web & Mobile Khalti ePayment v2 endpoints
+  router.get('/packages', isAuthenticated(prisma), khaltiInquiry);
+  router.get('/inquiry/:request_id', isAuthenticated(prisma), khaltiInquiry);
+  router.post('/inquiry', isAuthenticated(prisma), khaltiInquiry);
   router.post('/epay/initiate', isAuthenticated(prisma), initiateKhaltiPayment);
   router.post('/epay/complete', isAuthenticated(prisma), completeKhaltiPayment);
   router.post('/initiate', isAuthenticated(prisma), initiateKhaltiPayment);

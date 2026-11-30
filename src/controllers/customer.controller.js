@@ -2190,6 +2190,26 @@ async function getCustomerProfile(req, res, next) {
       return d;
     });
 
+    // Fetch all duration packages (1m, 3m, 6m, 12m, etc.) created for the customer's assigned plan
+    const { fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
+    const basePkg = customer.subscribedPkg || customer.packagePrice || null;
+    const rawAvailablePackages = basePkg
+      ? await fetchPlanPackagesForCustomer(req.prisma, customer, basePkg).catch(() => [])
+      : [];
+    const availablePackages = rawAvailablePackages.map(({ raw, ...rest }) => rest);
+
+    const enabledGatewayServices = await req.prisma.iSPService.findMany({
+      where: {
+        ispId: Number(customer.ispId),
+        isDeleted: false,
+        isActive: true,
+        isEnabled: true,
+        service: { code: { in: ['ESEWA', 'KHALTI'] } }
+      },
+      include: { service: { select: { code: true } } }
+    }).catch(() => []);
+    const enabledGatewayCodes = new Set(enabledGatewayServices.map((s) => String(s?.service?.code || '').toUpperCase()));
+
     return res.json({
       success: true,
       data: {
@@ -2198,6 +2218,11 @@ async function getCustomerProfile(req, res, next) {
         deviceSerials: serials,
         tr069Devices: enrichedTr069Devices,
         activeSubscription,
+        availablePackages,
+        paymentGateways: {
+          esewa: enabledGatewayCodes.has('ESEWA'),
+          khalti: enabledGatewayCodes.has('KHALTI')
+        },
         billingSummary: {
           outstandingAmount,
           unpaidCount: unpaidOrders.length,

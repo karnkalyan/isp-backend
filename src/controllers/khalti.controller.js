@@ -5,6 +5,7 @@ const { ServiceFactory } = require('../lib/clients/ServiceFactory');
 const { SERVICE_CODES } = require('../lib/serviceConstants');
 const { applyDynamicDropWireCharges } = require('../utils/dropWireHelper');
 const { resolveGatewayDueContext, markUnpaidCreditOrdersPaid } = require('../utils/unpaidInvoiceHelper');
+const { getAllowedPlanIdsForCustomer, fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
 
 async function getKhaltiConfig(prisma, ispId) {
   let secretKey = process.env.KHALTI_SECRET_KEY || '';
@@ -36,45 +37,71 @@ async function getKhaltiConfig(prisma, ispId) {
   return { secretKey, baseUrl, websiteUrl, isSandbox };
 }
 
-async function resolveCustomerPackageForKhalti(prisma, req, customerId, packageId) {
-  const customer = await prisma.customer.findFirst({
-    where: {
-      id: Number(customerId || req.user?.customerId),
+async function resolveCustomerPackageForKhalti(prisma, req, customerId, packageId, lookupIdentifier = null) {
+  let whereClause;
+  const resolvedId = Number(customerId || req.user?.customerId);
+  if (lookupIdentifier && !resolvedId) {
+    const clean = String(lookupIdentifier).trim();
+    const numericId = Number(clean);
+    const orConditions = [
+      { customerUniqueId: clean },
+      { connectionUsers: { some: { username: clean, isDeleted: false } } },
+      { lead: { phoneNumber: clean } },
+      { lead: { email: clean } },
+      { portalUser: { email: clean } }
+    ];
+    if (!Number.isNaN(numericId) && String(numericId) === clean) {
+      orConditions.push({ id: numericId });
+    }
+    whereClause = {
+      ispId: Number(req.ispId),
+      isDeleted: false,
+      OR: orConditions
+    };
+  } else {
+    whereClause = {
+      id: resolvedId,
       ispId: Number(req.ispId),
       isDeleted: false
+    };
+  }
+
+  const pkgSelect = {
+    id: true,
+    packageName: true,
+    price: true,
+    initialTotalWithTax: true,
+    renewAmountWithTax: true,
+    packageDuration: true,
+    referenceId: true,
+    planId: true,
+    packagePlanDetails: {
+      select: { id: true, planName: true, upgradePlanIds: true }
     },
+    oneTimeCharges: {
+      where: { isDeleted: false },
+      select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
+    }
+  };
+
+  const customer = await prisma.customer.findFirst({
+    where: whereClause,
     include: {
       lead: true,
       portalUser: { select: { email: true } },
+      connectionUsers: { where: { isDeleted: false }, select: { username: true } },
       customerSubscriptions: {
         where: { isActive: true },
         orderBy: { createdAt: 'desc' },
         take: 1
       },
-      subscribedPkg: {
-        select: {
-          id: true,
-          packageName: true,
-          price: true,
-          initialTotalWithTax: true,
-          renewAmountWithTax: true,
-          packageDuration: true,
-          referenceId: true,
-          planId: true,
-          packagePlanDetails: {
-            select: { id: true, planName: true, upgradePlanIds: true }
-          },
-          oneTimeCharges: {
-            where: { isDeleted: false },
-            select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
-          }
-        }
-      }
+      subscribedPkg: { select: pkgSelect },
+      packagePrice: { select: pkgSelect }
     }
   });
 
   if (!customer) throw Object.assign(new Error('Customer not found'), { statusCode: 404 });
-  let pkg = customer.subscribedPkg;
+  let pkg = customer.subscribedPkg || customer.packagePrice;
   if (!pkg) throw Object.assign(new Error('Customer has no subscribed package'), { statusCode: 404 });
 
   const originalPkg = pkg;
@@ -82,55 +109,43 @@ async function resolveCustomerPackageForKhalti(prisma, req, customerId, packageI
   const upgradePlanIds = Array.isArray(rawUpgradePlanIds)
     ? rawUpgradePlanIds.map(Number).filter(id => Number.isInteger(id) && id > 0 && id !== originalPkg.planId)
     : [];
+  const allowedPlanIds = getAllowedPlanIdsForCustomer(customer, originalPkg);
 
   if (packageId && Number(packageId) !== pkg.id) {
     const selected = await prisma.packagePrice.findFirst({
       where: {
         id: Number(packageId),
-        planId: { in: Array.from(new Set([originalPkg.planId, ...upgradePlanIds].filter(Boolean))) },
+        planId: { in: allowedPlanIds },
         isDeleted: false,
         isActive: true
       },
-      select: {
-        id: true,
-        packageName: true,
-        price: true,
-        initialTotalWithTax: true,
-        renewAmountWithTax: true,
-        packageDuration: true,
-        referenceId: true,
-        planId: true,
-        oneTimeCharges: {
-          where: { isDeleted: false },
-          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true }
-        }
-      }
+      select: pkgSelect
     });
     if (!selected) throw Object.assign(new Error('Selected package is invalid'), { statusCode: 400 });
     pkg = selected;
   } else if (customer.isRechargeable && upgradePlanIds.length > 0) {
     const upgraded = await prisma.packagePrice.findMany({
       where: { planId: { in: upgradePlanIds }, isDeleted: false, isActive: true },
-      select: {
-        id: true,
-        packageName: true,
-        price: true,
-        initialTotalWithTax: true,
-        renewAmountWithTax: true,
-        packageDuration: true,
-        referenceId: true,
-        planId: true,
-        oneTimeCharges: {
-          where: { isDeleted: false },
-          select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true }
-        }
-      }
+      select: pkgSelect
     });
     if (upgraded.length > 0) {
       const durNorm = String(originalPkg.packageDuration || '').trim().toLowerCase();
       pkg = upgraded.find(c => String(c.packageDuration || '').trim().toLowerCase() === durNorm) || upgraded[0];
     }
   }
+
+  const planPackages = await fetchPlanPackagesForCustomer(prisma, customer, originalPkg);
+  const packagesList = planPackages.map((p) => ({
+    id: p.id,
+    name: p.packageName,
+    plan_name: p.planName,
+    duration: p.packageDuration,
+    display: `${p.packageName} [ ${p.packageDuration} @ Rs. ${p.amount} ]`,
+    amount: p.amount,
+    initial_amount: p.initialAmount,
+    renewal_amount: p.renewalAmount,
+    is_current: p.isCurrent
+  }));
 
   const isRechargeable = Boolean(customer.isRechargeable);
   const newPkgAmt = pkg.initialTotalWithTax ?? pkg.price ?? 0;
@@ -164,12 +179,68 @@ async function resolveCustomerPackageForKhalti(prisma, req, customerId, packageI
   return {
     customer,
     pkg,
+    packages: packagesList,
     totalAmount: dueCtx.totalAmount,
     aggregatedItems: dueCtx.aggregatedItems,
     unpaidOrderIds: dueCtx.unpaidOrderIds,
     payOnlyInvoices: dueCtx.payOnlyInvoices,
     isRechargeable
   };
+}
+
+async function khaltiInquiry(req, res, next) {
+  try {
+    const lookupIdentifier =
+      req.params?.request_id ||
+      req.query?.request_id ||
+      req.query?.username ||
+      req.body?.request_id ||
+      req.body?.username ||
+      null;
+    const customerId = req.body?.customerId || req.query?.customerId || null;
+    const packageId = req.body?.packageId || req.body?.package_id || req.query?.packageId || null;
+
+    const { customer, pkg, packages, totalAmount, isRechargeable } = await resolveCustomerPackageForKhalti(
+      req.prisma,
+      req,
+      customerId,
+      packageId,
+      lookupIdentifier
+    );
+
+    const customerName = [customer.lead?.firstName, customer.lead?.middleName, customer.lead?.lastName]
+      .filter(Boolean)
+      .join(' ') || customer.customerUniqueId || `Customer #${customer.id}`;
+
+    return res.json({
+      success: true,
+      customer: {
+        id: customer.id,
+        customer_unique_id: customer.customerUniqueId,
+        customer_name: customerName,
+        username: customer.connectionUsers?.[0]?.username || customer.portalUser?.email || null,
+        phone: customer.lead?.phoneNumber || null,
+        email: customer.lead?.email || customer.portalUser?.email || null,
+        expiry_date: customer.customerSubscriptions?.[0]?.planEnd
+          ? new Date(customer.customerSubscriptions[0].planEnd).toISOString().slice(0, 10)
+          : null,
+        is_rechargeable: isRechargeable
+      },
+      current_package: {
+        id: pkg.id,
+        name: pkg.packageName,
+        plan_name: pkg.packagePlanDetails?.planName || null,
+        duration: pkg.packageDuration,
+        amount: totalAmount
+      },
+      packages
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      error: err.message || 'Failed to fetch Khalti packages'
+    });
+  }
 }
 
 async function initiateKhaltiPayment(req, res, next) {
@@ -180,7 +251,7 @@ async function initiateKhaltiPayment(req, res, next) {
       return res.status(400).json({ error: 'Khalti Secret Key is not configured for this ISP' });
     }
 
-    const { customer, pkg, totalAmount, unpaidOrderIds, payOnlyInvoices } = await resolveCustomerPackageForKhalti(req.prisma, req, customerId, packageId);
+    const { customer, pkg, packages, totalAmount, unpaidOrderIds, payOnlyInvoices } = await resolveCustomerPackageForKhalti(req.prisma, req, customerId, packageId);
     if (totalAmount < 10) {
       return res.status(400).json({ error: 'Minimum Khalti payment amount is NPR 10' });
     }
@@ -221,7 +292,8 @@ async function initiateKhaltiPayment(req, res, next) {
       expires_in: response.data?.expires_in,
       amount: totalAmount,
       purchase_order_id: purchaseOrderId,
-      package_id: pkg.id
+      package_id: pkg.id,
+      packages
     });
   } catch (err) {
     console.error('[KHALTI INITIATE ERROR]:', err.response?.data || err.message);
@@ -262,7 +334,7 @@ async function completeKhaltiPayment(req, res, next) {
       });
     }
 
-    const { customer, pkg, totalAmount, unpaidOrderIds, payOnlyInvoices } = await resolveCustomerPackageForKhalti(req.prisma, req, customerId, packageId);
+    const { customer, pkg, packages, totalAmount, unpaidOrderIds, payOnlyInvoices } = await resolveCustomerPackageForKhalti(req.prisma, req, customerId, packageId);
     const paidNpr = Number(lookup.total_amount || 0) / 100;
     if (Math.abs(paidNpr - totalAmount) > 1) {
       return res.status(400).json({ error: `Payment amount mismatch. Expected NPR ${totalAmount}, got NPR ${paidNpr}` });
@@ -553,6 +625,7 @@ async function getKhaltiApiConfig(req, res, next) {
 }
 
 module.exports = {
+  khaltiInquiry,
   initiateKhaltiPayment,
   completeKhaltiPayment,
   listKhaltiTransactions,

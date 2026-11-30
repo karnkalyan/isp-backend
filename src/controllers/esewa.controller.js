@@ -7,6 +7,7 @@ const { logAudit } = require('../utils/auditLogger');
 const { atPlanBoundary, getDeductibleRenewalBase } = require('../utils/dateHelper');
 const { applyDynamicDropWireCharges } = require('../utils/dropWireHelper');
 const { resolveGatewayDueContext, markUnpaidCreditOrdersPaid } = require('../utils/unpaidInvoiceHelper');
+const { getAllowedPlanIdsForCustomer, fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
 
 async function syncEsewaAccounting(prisma, ispId, orderId) {
   try {
@@ -881,6 +882,29 @@ const getCustomerContext = async (req, requestId, packageId = null) => {
             select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
           }
         }
+      },
+      packagePrice: {
+        select: {
+          id: true,
+          packageName: true,
+          price: true,
+          initialTotalWithTax: true,
+          renewAmountWithTax: true,
+          packagePlanDetails: {
+            select: {
+              id: true,
+              planName: true,
+              upgradePlanIds: true
+            }
+          },
+          packageDuration: true,
+          referenceId: true,
+          planId: true,
+          oneTimeCharges: {
+            where: { isDeleted: false },
+            select: { id: true, name: true, amount: true, referenceId: true, isRenewal: true, isDropWireDynamic: true, isTaxable: true }
+          }
+        }
       }
     }
   });
@@ -892,7 +916,7 @@ const getCustomerContext = async (req, requestId, packageId = null) => {
     throw error;
   }
 
-  let pkg = customer.subscribedPkg;
+  let pkg = customer.subscribedPkg || customer.packagePrice;
   if (!pkg) {
     const error = new Error("Customer has no subscribed package");
     error.code = "03"; // NO_SUBSCRIBED_PACKAGE
@@ -905,17 +929,14 @@ const getCustomerContext = async (req, requestId, packageId = null) => {
   const upgradePlanIds = Array.isArray(rawUpgradePlanIds)
     ? rawUpgradePlanIds.map(Number).filter(id => Number.isInteger(id) && id > 0 && id !== originalPkg.planId)
     : [];
-  const allowedPlanIds = Boolean(customer.isRechargeable) && upgradePlanIds.length > 0
-    ? upgradePlanIds
-    : [originalPkg.planId];
+  const allowedPlanIds = getAllowedPlanIdsForCustomer(customer, originalPkg);
 
   if (!packageId && Boolean(customer.isRechargeable) && upgradePlanIds.length > 0) {
     const upgradedCandidates = await req.prisma.PackagePrice.findMany({
       where: {
         planId: { in: upgradePlanIds },
         isDeleted: false,
-        isActive: true,
-        isOnline: true
+        isActive: true
       },
       select: {
         id: true,
@@ -938,15 +959,14 @@ const getCustomerContext = async (req, requestId, packageId = null) => {
     }
   }
 
-  // If a specific package ID is requested, load it and verify it's under the same Speed Plan
+  // If a specific package ID is requested, load it and verify it's under the customer's Speed Plan(s)
   if (packageId && Number(packageId) !== pkg.id) {
     const selectedPkg = await req.prisma.PackagePrice.findFirst({
       where: {
         id: Number(packageId),
-        planId: { in: Array.from(new Set([originalPkg.planId, ...upgradePlanIds].filter(Boolean))) },
+        planId: { in: allowedPlanIds },
         isDeleted: false,
-        isActive: true,
-        isOnline: true
+        isActive: true
       },
       select: {
         id: true,
@@ -1061,54 +1081,24 @@ const paymentInquiry = async (req, res, next) => {
     const context = await getCustomerContext(req, requestId);
     const { customer, pkg, totalAmount, fullName, allowedPlanIds } = context;
 
-    // Fetch all online-enabled packages under the target Speed Plan(s)
-    const dbPrices = await req.prisma.PackagePrice.findMany({
-      where: {
-        planId: { in: allowedPlanIds || [pkg.planId] },
-        isDeleted: false,
-        isActive: true,
-        isOnline: true
-      },
-      include: {
-        oneTimeCharges: {
-          where: { isDeleted: false }
-        }
+    // Fetch ALL active packages (1m, 3m, 6m, 12m, etc.) created under the customer's assigned Speed Plan(s)
+    const planPackages = await fetchPlanPackagesForCustomer(req.prisma, customer, customer.subscribedPkg || customer.packagePrice || pkg);
+
+    const packagesList = planPackages.map((p) => ({
+      display: `${p.packageName}. [ ${p.packageDuration} at Rs. ${p.amount} ]`,
+      value: p.amount,
+      properties: {
+        package_id: p.id,
+        package_name: p.packageName,
+        plan_name: p.planName,
+        duration: p.packageDuration,
+        package_amount: p.initialAmount,
+        recurring_amount: p.renewalAmount,
+        initial_amount: p.initialAmount,
+        renewal_amount: p.renewalAmount,
+        is_current: p.isCurrent
       }
-    });
-
-    // Ensure the current subscribed package is always included (even if it's not marked online)
-    const pricesMap = new Map();
-    pricesMap.set(pkg.id, pkg);
-    dbPrices.forEach(p => {
-      pricesMap.set(p.id, p);
-    });
-
-    const allPrices = Array.from(pricesMap.values());
-    const isRechargeable = Boolean(customer.isRechargeable);
-
-    const packagesList = allPrices.map(p => {
-      const newPackageAmount = p.initialTotalWithTax !== null && p.initialTotalWithTax !== undefined
-        ? Number(p.initialTotalWithTax)
-        : Number(p.price || 0);
-      const renewalAmount = p.renewAmountWithTax !== null && p.renewAmountWithTax !== undefined
-        ? Number(p.renewAmountWithTax)
-        : Number(p.price || 0);
-      
-      const priceToUse = isRechargeable ? renewalAmount : newPackageAmount;
-      const finalPrice = customer.isFree ? 0 : priceToUse;
-
-      return {
-        display: `${p.packageName}. [ ${p.packageDuration} at Rs. ${finalPrice} ]`,
-        value: finalPrice,
-        properties: {
-          package_id: p.id,
-          package_amount: newPackageAmount,
-          recurring_amount: renewalAmount,
-          initial_amount: newPackageAmount,
-          renewal_amount: renewalAmount
-        }
-      };
-    });
+    }));
 
     return res.status(200).json({
       amount: totalAmount,
@@ -1739,24 +1729,36 @@ const initiateEpayRenewal = async (req, res, next) => {
     const customer = await req.prisma.customer.findFirst({
       where: { id: customerId, ispId: req.ispId, isDeleted: false },
       include: {
-        subscribedPkg: { include: { oneTimeCharges: { where: { isDeleted: false, isRenewal: true } } } },
+        subscribedPkg: {
+          include: {
+            packagePlanDetails: { select: { id: true, planName: true, upgradePlanIds: true } },
+            oneTimeCharges: { where: { isDeleted: false, isRenewal: true } }
+          }
+        },
+        packagePrice: {
+          include: {
+            packagePlanDetails: { select: { id: true, planName: true, upgradePlanIds: true } },
+            oneTimeCharges: { where: { isDeleted: false, isRenewal: true } }
+          }
+        },
         customerSubscriptions: { where: { isActive: true }, orderBy: { createdAt: 'desc' }, take: 1 }
       }
     });
-    if (!customer?.subscribedPkg || !customer.customerSubscriptions[0]) {
+    const basePkg = customer?.subscribedPkg || customer?.packagePrice;
+    if (!customer || !basePkg || !customer.customerSubscriptions[0]) {
       return res.status(400).json({ error: 'Customer has no active renewable package' });
     }
 
-    let pkg = customer.subscribedPkg;
+    let pkg = basePkg;
+    const allowedPlanIds = getAllowedPlanIdsForCustomer(customer, basePkg);
     const requestedPackageId = req.body?.package_id || req.body?.packageId;
     if (requestedPackageId && Number(requestedPackageId) !== pkg.id) {
       const selectedPkg = await req.prisma.PackagePrice.findFirst({
         where: {
           id: Number(requestedPackageId),
-          planId: pkg.planId,
+          planId: { in: allowedPlanIds },
           isDeleted: false,
-          isActive: true,
-          isOnline: true
+          isActive: true
         },
         include: {
           oneTimeCharges: {
@@ -1767,7 +1769,7 @@ const initiateEpayRenewal = async (req, res, next) => {
       if (selectedPkg) {
         pkg = selectedPkg;
       } else {
-        return res.status(400).json({ error: 'Selected package is invalid or not available online' });
+        return res.status(400).json({ error: 'Selected package is invalid for your plan' });
       }
     }
 
@@ -1845,10 +1847,8 @@ const completeEpayRenewal = async (req, res, next) => {
         const dbPkg = await req.prisma.PackagePrice.findFirst({
           where: {
             id: Number(targetPackageId),
-            planId: pkg?.planId,
             isDeleted: false,
-            isActive: true,
-            isOnline: true
+            isActive: true
           },
           include: {
             oneTimeCharges: {
