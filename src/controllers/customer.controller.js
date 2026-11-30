@@ -1522,7 +1522,7 @@ async function createCustomer(req, res, next) {
         if (expiryDate) attributes.Expiration = expiryDate;
 
         let selectedNasName = null;
-        const nasModeSetting = await prisma.systemSetting.findFirst({
+        const nasModeSetting = await prisma.iSPSettings.findFirst({
           where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
         });
         const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
@@ -2243,7 +2243,7 @@ async function provisionCustomer(req, res, next) {
                   ...(data.attributes || {}),
                   Expiration: formatRadiusExpiration(testSubscription.planEnd)
                 };
-                const nasModeSetting = await prisma.systemSetting.findFirst({
+                const nasModeSetting = await prisma.iSPSettings.findFirst({
                   where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
                 });
                 const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
@@ -2273,9 +2273,9 @@ async function provisionCustomer(req, res, next) {
                 }
                 if (testSubscription?.packagePrice) {
                   const radiusGroupName =
-                    data.planCode ||
                     testSubscription.packagePrice.packagePlanDetails?.planCode ||
                     testSubscription.packagePrice.packagePlanDetails?.planName ||
+                    data.planCode ||
                     testSubscription.packagePrice.packageName;
                   if (radiusGroupName) data.groups = [radiusGroupName];
                 }
@@ -5612,7 +5612,7 @@ async function reprovisionRadius(req, res, next) {
     if (expiryDate) attributes.Expiration = expiryDate;
 
     let selectedNasName = null;
-    const nasModeSetting = await prisma.systemSetting.findFirst({
+    const nasModeSetting = await prisma.iSPSettings.findFirst({
       where: { ispId: req.ispId ? Number(req.ispId) : null, key: 'radiusNasMode' }
     });
     const isCentralizedNas = String(nasModeSetting?.value || '').toLowerCase() === 'centralized';
