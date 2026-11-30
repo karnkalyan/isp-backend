@@ -5583,18 +5583,23 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       const sortedPostAuth = [...(Array.isArray(postAuth) ? postAuth : [])].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
       const filteredPostAuth = sortedPostAuth.slice(0, 20);
 
+      // Decode FreeRADIUS SQL hex escapes (=3DXX and =XX) before parsing reply / module failure messages
+      const decodeFreeRadiusSqlEscapes = (value) => {
+        if (typeof value !== 'string' || !value) return '';
+        return value
+          .replace(/=3D([0-9A-Fa-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+          .replace(/=([0-9A-Fa-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      };
+
       const enriched = filteredPostAuth.map(log => {
         const logTime = new Date(log.authdate).getTime();
-        const rawReply = String(log.reply || '').trim();
+        const rawReply = decodeFreeRadiusSqlEscapes(String(log.reply || '')).trim();
         let normalizedReply = rawReply || 'N/A';
         let moduleFailureMessage = '';
 
         if (/^access-reject\s*:/i.test(rawReply)) {
-          const splitIdx = rawReply.indexOf(': ');
           normalizedReply = 'Access-Reject';
-          moduleFailureMessage = splitIdx !== -1
-            ? rawReply.slice(splitIdx + 2).trim()
-            : rawReply.replace(/^access-reject\s*:\s*/i, '').trim();
+          moduleFailureMessage = rawReply.replace(/^access-reject\s*:\s*/i, '').trim();
         } else if (/^access-accept\s*:/i.test(rawReply)) {
           normalizedReply = 'Access-Accept';
         }
@@ -5622,7 +5627,7 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
         const nasIp = log.nasipaddress || log.nasIpAddress || log.nas || matchedSession?.nasipaddress || matchedSession?.nasIpAddress || 'N/A';
         const nasPort = log.nasportid || log.nasPortId || matchedSession?.nasportid || matchedSession?.nasPortId || 'N/A';
 
-        const rawReason = String(
+        const rawReason = decodeFreeRadiusSqlEscapes(String(
           moduleFailureMessage ||
           log.replymessage ||
           log.reply_message ||
@@ -5631,26 +5636,29 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
           log.message ||
           log.class ||
           ''
-        ).trim();
+        )).trim();
 
         let reason = '';
         if (normalizedReply === 'Access-Accept') {
           reason = rawReason || 'Login Success';
         } else if (normalizedReply === 'Access-Reject') {
-          if (/expiration|maximum never usage/i.test(rawReason) || isRadiusExpired) {
+          const expMatch = rawReason.match(/expiration\s*:\s*(.+)/i);
+          if (expMatch && expMatch[1] && expMatch[1].trim()) {
+            reason = `Expired (${expMatch[1].trim()})`;
+          } else if (/expiration|maximum never usage/i.test(rawReason)) {
             reason = `Expired on ${formattedExpiry}`;
-          } else if (/password|pap|chap/i.test(rawReason)) {
+          } else if (/(?:^|\b)(?:pap|chap)\s*:|cleartext password does not match|password/i.test(rawReason)) {
             reason = 'Invalid PPPoE password';
           } else if (/multiple logins|simultaneous-use/i.test(rawReason)) {
             reason = 'Simultaneous-Use limit reached (already online)';
           } else if (/calling-station-id/i.test(rawReason)) {
             reason = 'MAC address mismatch';
           } else if (rawReason) {
-            reason = rawReason;
+            reason = rawReason.replace(/^access-reject\s*:\s*/i, '').trim();
+          } else if (isRadiusExpired || isSubExpired) {
+            reason = `Expired on ${formattedExpiry}`;
           } else if (isDisabledOrSuspended) {
             reason = 'Account suspended / Auth-Type Reject';
-          } else if (isSubExpired) {
-            reason = `Expired on ${formattedExpiry}`;
           } else if (boundMac && mac !== 'N/A' && boundMac.toLowerCase() !== mac.toLowerCase()) {
             reason = 'MAC address mismatch';
           } else if (customerStatusLower === 'inactive') {
@@ -5732,7 +5740,7 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
             diagReason = 'Account suspended / Auth-Type Reject';
           } else if (isExpired) {
             diagReply = 'Expired';
-            diagReason = `Plan expired on ${formattedExpiry}`;
+            diagReason = `Expired on ${formattedExpiry}`;
           }
 
           allLogs.push({
