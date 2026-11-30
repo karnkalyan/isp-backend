@@ -48,21 +48,27 @@ async function getBranchFilter(req, fieldName = 'branchId') {
     }
 
     // Otherwise, we must filter for branch-level users (including Branch Support).
-    // Use req.branchId if present, fallback to selectedBranchId, then user's primary branchId.
-    const branchIdToFilter = req.branchId || req.selectedBranchId || req.user.branchId;
+    // If a specific branch is selected (header or primary), scope to that branch + its sub-branches.
+    // Also union any assigned userBranches if no explicit header branch was selected.
+    const headerBranch = req.headers?.['x-selected-branch-id'] || req.headers?.['x-branch-id'];
+    const hasExplicitHeaderBranch = Boolean(headerBranch && String(headerBranch).toLowerCase() !== 'all' && !isNaN(parseInt(headerBranch)));
+    const branchIdToFilter = req.branchId || req.selectedBranchId || req.user?.branchId;
 
-    if (branchIdToFilter) {
-        const ids = await getAllSubBranchIds(req.prisma, Number(branchIdToFilter));
-        return { [fieldName]: { in: ids } };
+    const targetRootIds = new Set();
+    if (hasExplicitHeaderBranch && branchIdToFilter) {
+        targetRootIds.add(Number(branchIdToFilter));
+    } else {
+        if (branchIdToFilter) targetRootIds.add(Number(branchIdToFilter));
+        if (Array.isArray(req.user?.userBranches)) {
+            req.user.userBranches.forEach(ub => {
+                if (ub?.branchId) targetRootIds.add(Number(ub.branchId));
+            });
+        }
     }
 
-    // Fallback to user's assigned userBranches if no primary/selected branchId
-    const assignedBranchIds = Array.isArray(req.user?.userBranches)
-        ? req.user.userBranches.map(ub => Number(ub.branchId)).filter(Boolean)
-        : [];
-    if (assignedBranchIds.length > 0) {
+    if (targetRootIds.size > 0) {
         const allIds = new Set();
-        for (const bId of assignedBranchIds) {
+        for (const bId of targetRootIds) {
             const subIds = await getAllSubBranchIds(req.prisma, bId);
             subIds.forEach(id => allIds.add(id));
         }

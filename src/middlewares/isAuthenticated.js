@@ -70,14 +70,13 @@ module.exports = (prisma) => {
 
     // 4) Branch Validation & Isolation
     const headerBranchId = req.headers['x-selected-branch-id'] || req.headers['x-branch-id'];
-    let selectedBranchId = headerBranchId ? parseInt(headerBranchId) : user.branchId;
+    const parsedHeaderBranchId = headerBranchId && String(headerBranchId).toLowerCase() !== 'all' ? parseInt(headerBranchId) : null;
+    let selectedBranchId = !isNaN(parsedHeaderBranchId) && parsedHeaderBranchId ? parsedHeaderBranchId : user.branchId;
 
-    // Admin bypasses branch checks; others must have explicit access
+    // Only global roles bypass branch restrictions; non-global roles (e.g. Branch Support) are always branch-scoped
     const roleName = user.role?.name?.toLowerCase() || '';
-    const isGlobal = roleName === 'administrator' || roleName === 'global manager' || roleName.startsWith('global ');
-    // HQ users (branch with no parent) also see all data
-    const isHQ = user.branch && user.branch.parentId === null;
-    const isAllAccess = isGlobal || isHQ;
+    const isGlobal = roleName === 'administrator' || roleName === 'admin' || roleName === 'isp_admin' || roleName === 'global manager' || roleName.startsWith('global ');
+    const isAllAccess = isGlobal;
     let hasAccess = isAllAccess || 
                      user.branchId === selectedBranchId || 
                      user.userBranches.some(ub => ub.branchId === selectedBranchId);
@@ -112,6 +111,7 @@ module.exports = (prisma) => {
       permissions: user.role?.permissions.map(p => p.name) ?? [],
       ispId: user.ispId,
       branchId: user.branchId, // User's primary branch
+      userBranches: user.userBranches || [],
       selectedBranchId: selectedBranchId, // Current context branch
       extId: user.yeastarExt,
       customerId: user.customerId
@@ -119,7 +119,7 @@ module.exports = (prisma) => {
 
     req.ispId = user.ispId;
     req.selectedBranchId = selectedBranchId;
-    req.branchId = isAllAccess ? null : selectedBranchId; // Global/HQ roles see all, others are restricted
+    req.branchId = isAllAccess ? null : selectedBranchId; // Only global roles see all; branch roles are strictly scoped
     req.extId = user.yeastarExt;
 
     next();

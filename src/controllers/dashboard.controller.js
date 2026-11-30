@@ -405,7 +405,8 @@ async function getOperationsDashboard(req, res, next) {
     try {
         const ispId = req.ispId;
         const forceRefresh = req.query.refresh === 'true';
-        const cacheKey = `ops:${ispId}:${req.user?.branchId || 'all'}:${req.query.from || ''}:${req.query.to || ''}`;
+        const branchScopeKey = `${req.user?.role || ''}:${req.branchId || req.selectedBranchId || req.user?.branchId || 'all'}`;
+        const cacheKey = `ops:${ispId}:${branchScopeKey}:${req.query.from || ''}:${req.query.to || ''}`;
         if (!forceRefresh) {
             const cached = getCachedValue(DASHBOARD_CACHE, cacheKey);
             if (cached) return res.json({ success: true, cached: true, data: cached });
@@ -673,7 +674,8 @@ async function getFinanceDashboard(req, res, next) {
     try {
         const ispId = req.ispId;
         const forceRefresh = req.query.refresh === 'true';
-        const cacheKey = `fin:${ispId}:${req.user?.branchId || 'all'}:${req.query.from || ''}:${req.query.to || ''}:${req.query.organizationId || 'all'}`;
+        const branchScopeKey = `${req.user?.role || ''}:${req.branchId || req.selectedBranchId || req.user?.branchId || 'all'}`;
+        const cacheKey = `fin:${ispId}:${branchScopeKey}:${req.query.from || ''}:${req.query.to || ''}:${req.query.organizationId || 'all'}`;
         if (!forceRefresh) {
             const cached = getCachedValue(DASHBOARD_CACHE, cacheKey);
             if (cached) return res.json({ success: true, cached: true, data: cached });
@@ -814,7 +816,8 @@ async function getCustomerDashboard(req, res, next) {
     try {
         const ispId = req.ispId;
         const forceRefresh = req.query.refresh === 'true';
-        const cacheKey = `cust:${ispId}:${req.user?.branchId || 'all'}`;
+        const branchScopeKey = `${req.user?.role || ''}:${req.branchId || req.selectedBranchId || req.user?.branchId || 'all'}`;
+        const cacheKey = `cust:${ispId}:${branchScopeKey}`;
         if (!forceRefresh) {
             const cached = getCachedValue(DASHBOARD_CACHE, cacheKey);
             if (cached) return res.json({ success: true, cached: true, data: cached });
