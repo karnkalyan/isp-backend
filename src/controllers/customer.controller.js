@@ -3021,6 +3021,23 @@ async function listCustomers(req, res, next) {
       }
     }
 
+    let scopedOnlineCount = activeUsernameSet.size;
+    if (branchFilter && activeUsernameSet.size > 0 && !isLightQuery) {
+      scopedOnlineCount = await req.prisma.customer.count({
+        where: {
+          isDeleted: false,
+          ispId: req.ispId,
+          ...branchFilter,
+          connectionUsers: {
+            some: {
+              isDeleted: false,
+              username: { in: Array.from(activeUsernameSet) }
+            }
+          }
+        }
+      }).catch(() => 0);
+    }
+
     return res.json({
       data: transformed,
       pagination: {
@@ -3031,7 +3048,7 @@ async function listCustomers(req, res, next) {
       },
       summary: {
         ...summaryCounts,
-        online: activeUsernameSet.size
+        online: scopedOnlineCount
       }
     });
   } catch (err) {

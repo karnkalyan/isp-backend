@@ -108,21 +108,19 @@ module.exports = (prisma) => {
       } catch (_) {}
     }
 
-    const isAuthControlRoute = /^\/api\/auth\/(me|switch-user|switch-branch|logout)/i.test(req.originalUrl || req.url || '');
+    const isSwitchBranchRoute = /\/auth\/switch-branch/i.test(req.originalUrl || req.url || '');
 
     if (selectedBranchId && !hasAccess) {
-      // If switching/reverting auth or impersonating with a stale header branch from the previous user,
-      // fall back to the target user's primary branch instead of blocking with 403.
-      if (isAuthControlRoute || (isImpersonatingAdmin && parsedHeaderBranchId)) {
-        selectedBranchId = user.branchId || null;
-      } else {
-        console.error(`[Auth] Access Denied (${req.method} ${req.originalUrl}): User ${user.email} (Role: ${user.role?.name}, Primary: ${user.branchId}) tried to access branch ${selectedBranchId}. userBranches:`, user.userBranches);
+      if (isSwitchBranchRoute) {
+        console.error(`[Auth] Access Denied (${req.method} ${req.originalUrl}): User ${user.email} (Role: ${user.role?.name}, Primary: ${user.branchId}) tried to switch to branch ${selectedBranchId}. userBranches:`, user.userBranches);
         return res.status(403).json({
           error: 'Access denied: You do not have permission for this branch',
           branchId: selectedBranchId,
           primaryBranchId: user.branchId
         });
       }
+      // Stale x-selected-branch-id header from browser localStorage: safely clamp to user's own primary branch
+      selectedBranchId = user.branchId || user.userBranches?.[0]?.branchId || null;
     }
 
     // 5) Attach normalized auth context
