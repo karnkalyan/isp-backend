@@ -1974,6 +1974,8 @@ function withTimeout(promise, ms = 2500, fallback = null) {
   ]);
 }
 
+const RADIUS_FETCH_TIMEOUT = Symbol('RADIUS_FETCH_TIMEOUT');
+
 async function getCachedActiveRadiusSessions(ispId, radiusClient = null) {
   const key = String(ispId || 'default');
   const cached = ACTIVE_RADIUS_SESSIONS_CACHE.get(key);
@@ -1986,15 +1988,29 @@ async function getCachedActiveRadiusSessions(ispId, radiusClient = null) {
       const { RadiusClient } = require('../services/radiusClient');
       client = await RadiusClient.create(ispId);
     }
-    if (!client) return [];
-    const sessions = await withTimeout(client.getActiveSessions().catch(() => []), 2500, []);
-    const list = (Array.isArray(sessions) ? sessions : []).filter(s => !isStaleDisconnectedSession(s));
+    if (!client) return cached?.sessions || [];
+    const sessions = await withTimeout(
+      client.getActiveSessions().catch(() => RADIUS_FETCH_TIMEOUT),
+      10000,
+      RADIUS_FETCH_TIMEOUT
+    );
+    if (sessions === RADIUS_FETCH_TIMEOUT || !Array.isArray(sessions)) {
+      // Stale-while-revalidate fallback: keep returning previous cached sessions on timeout/error
+      if (cached && Array.isArray(cached.sessions)) {
+        return cached.sessions;
+      }
+      return [];
+    }
+    const list = sessions.filter(s => !isStaleDisconnectedSession(s));
     ACTIVE_RADIUS_SESSIONS_CACHE.set(key, {
       sessions: list,
       expiresAt: Date.now() + ACTIVE_RADIUS_SESSIONS_TTL_MS
     });
     return list;
   } catch (_) {
+    if (cached && Array.isArray(cached.sessions)) {
+      return cached.sessions;
+    }
     return [];
   }
 }
@@ -3021,22 +3037,29 @@ async function listCustomers(req, res, next) {
       }
     }
 
-    let scopedOnlineCount = activeUsernameSet.size;
-    if (branchFilter && activeUsernameSet.size > 0 && !isLightQuery) {
-      scopedOnlineCount = await req.prisma.customer.count({
+    let matchedCustomerOnline = 0;
+    if (activeUsernameSet.size > 0 && !isLightQuery) {
+      const connRows = await req.prisma.connectionUser.findMany({
         where: {
           isDeleted: false,
-          ispId: req.ispId,
-          ...branchFilter,
-          connectionUsers: {
-            some: {
-              isDeleted: false,
-              username: { in: Array.from(activeUsernameSet) }
-            }
+          customer: {
+            isDeleted: false,
+            ispId: req.ispId,
+            ...(branchFilter || {})
           }
+        },
+        select: { customerId: true, username: true }
+      }).catch(() => []);
+      const matchedCustomerIds = new Set();
+      for (const row of connRows) {
+        const uname = String(row.username || '').trim().toLowerCase();
+        if (uname && activeUsernameSet.has(uname)) {
+          matchedCustomerIds.add(row.customerId);
         }
-      }).catch(() => 0);
+      }
+      matchedCustomerOnline = matchedCustomerIds.size;
     }
+    const scopedOnlineCount = branchFilter ? matchedCustomerOnline : activeUsernameSet.size;
 
     return res.json({
       data: transformed,
@@ -3048,7 +3071,10 @@ async function listCustomers(req, res, next) {
       },
       summary: {
         ...summaryCounts,
-        online: scopedOnlineCount
+        online: scopedOnlineCount,
+        activeConnections: activeUsernameSet.size,
+        matchedCustomerOnline,
+        isBranchScoped: Boolean(branchFilter)
       }
     });
   } catch (err) {

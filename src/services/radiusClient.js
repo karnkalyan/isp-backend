@@ -681,14 +681,36 @@ class RadiusClient {
   }
 
   static #tableCache = new Map();
+  static #inFlightCache = new Map();
 
   async #getCachedTable(cacheKey, fetcher, ttlMs = 10000) {
-    const fullKey = `${this.baseUrl || ""}:${cacheKey}`;
+    const fullKey = `${this.#config?.baseUrl || this.#ispId || ""}:${cacheKey}`;
     const cached = RadiusClient.#tableCache.get(fullKey);
     if (cached && Date.now() - cached.ts < ttlMs) return cached.data;
-    const data = await fetcher();
-    if (Array.isArray(data)) RadiusClient.#tableCache.set(fullKey, { ts: Date.now(), data });
-    return data;
+
+    if (RadiusClient.#inFlightCache.has(fullKey)) {
+      return RadiusClient.#inFlightCache.get(fullKey);
+    }
+
+    const promise = (async () => {
+      try {
+        const data = await fetcher();
+        if (Array.isArray(data)) {
+          RadiusClient.#tableCache.set(fullKey, { ts: Date.now(), data });
+        }
+        return data;
+      } catch (err) {
+        if (cached && Array.isArray(cached.data)) {
+          return cached.data;
+        }
+        throw err;
+      } finally {
+        RadiusClient.#inFlightCache.delete(fullKey);
+      }
+    })();
+
+    RadiusClient.#inFlightCache.set(fullKey, promise);
+    return promise;
   }
 
   // Get radacct by username
@@ -735,14 +757,14 @@ class RadiusClient {
     }
   }
 
-  // Get active sessions (paginated to bypass RADIUS API per-request limit caps)
-  async getActiveSessions(limit = 20000) {
+  // Get active sessions (paginated to bypass RADIUS API per-request limit caps, deduplicated by lowercased username)
+  async getActiveSessions(limit = 100000) {
     try {
       return await this.#getCachedTable(
         `active_sessions:${limit}`,
         async () => {
           const pageSize = 1000;
-          const active = [];
+          const uniqueByUsername = new Map();
           const seenFirstKeys = new Set();
           let offset = 0;
           let totalFetched = 0;
@@ -772,25 +794,40 @@ class RadiusClient {
             let activeInPage = 0;
             for (const entry of page) {
               if (!entry.acctstoptime || entry.acctstoptime === '0000-00-00 00:00:00') {
-                active.push(entry);
                 activeInPage++;
+                const uname = String(entry?.username || entry?.UserName || '').trim().toLowerCase();
+                if (!uname) continue;
+                const existing = uniqueByUsername.get(uname);
+                if (!existing) {
+                  uniqueByUsername.set(uname, entry);
+                } else {
+                  const existingTime = new Date(existing.acctupdatetime || existing.acctstarttime || 0).getTime() || 0;
+                  const entryTime = new Date(entry.acctupdatetime || entry.acctstarttime || 0).getTime() || 0;
+                  const existingId = Number(existing.radacctid ?? existing.id ?? 0) || 0;
+                  const entryId = Number(entry.radacctid ?? entry.id ?? 0) || 0;
+                  if (entryTime > existingTime || (entryTime === existingTime && entryId > existingId)) {
+                    uniqueByUsername.set(uname, entry);
+                  }
+                }
               }
             }
 
             totalFetched += page.length;
             offset += page.length;
 
-            if (activeInPage === 0 && active.length > 0) {
+            if (page.length < pageSize) break;
+
+            if (activeInPage === 0 && uniqueByUsername.size > 0) {
               consecutiveZeroActivePages++;
-              if (consecutiveZeroActivePages >= 5) break;
+              if (consecutiveZeroActivePages >= 15) break;
             } else {
               consecutiveZeroActivePages = 0;
             }
           }
 
-          return active;
+          return Array.from(uniqueByUsername.values());
         },
-        10000
+        30000
       );
     } catch (error) {
       throw new Error(`Failed to get active sessions: ${error.message}`);
@@ -1327,7 +1364,15 @@ class RadiusClient {
       ]);
 
       const uniqueUsers = Array.isArray(radcheck) ?
-        new Set(radcheck.map(entry => entry.username)).size : 0;
+        new Set(radcheck.map(entry => String(entry?.username || '').trim().toLowerCase()).filter(Boolean)).size : 0;
+
+      const uniqueActiveCount = Array.isArray(activeSessions)
+        ? new Set(
+            activeSessions
+              .map(entry => String(entry?.username || entry?.UserName || '').trim().toLowerCase())
+              .filter(Boolean)
+          ).size
+        : 0;
 
       return {
         timestamp: new Date().toISOString(),
@@ -1336,7 +1381,7 @@ class RadiusClient {
           radreply: Array.isArray(radreply) ? radreply.length : 0,
           radusergroup: Array.isArray(radusergroup) ? radusergroup.length : 0,
           radacct: Array.isArray(radacct) ? radacct.length : 0,
-          activeSessions: Array.isArray(activeSessions) ? activeSessions.length : 0
+          activeSessions: uniqueActiveCount
         },
         uniqueUsers,
         summary: {
@@ -1344,7 +1389,7 @@ class RadiusClient {
           totalEntries: (Array.isArray(radcheck) ? radcheck.length : 0) +
             (Array.isArray(radreply) ? radreply.length : 0) +
             (Array.isArray(radusergroup) ? radusergroup.length : 0),
-          activeConnections: Array.isArray(activeSessions) ? activeSessions.length : 0
+          activeConnections: uniqueActiveCount
         }
       };
     } catch (error) {

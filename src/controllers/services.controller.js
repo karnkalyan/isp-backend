@@ -1833,6 +1833,54 @@ class ServiceController {
       const ispId = req.ispId;
       const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, ispId);
       const stats = await client.getSystemStats();
+
+      // Compute matched non-deleted CMS customers against live unique active RADIUS usernames
+      let matchedCustomerOnline = 0;
+      try {
+        const activeSessions = await client.getActiveSessions().catch(() => []);
+        const activeUsernameSet = new Set(
+          (Array.isArray(activeSessions) ? activeSessions : [])
+            .map(s => String(s?.username || s?.UserName || '').trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const activeConnections = activeUsernameSet.size;
+        if (stats?.counts) {
+          stats.counts.activeSessions = activeConnections;
+        }
+        if (stats?.summary) {
+          stats.summary.activeConnections = activeConnections;
+        }
+        if (activeUsernameSet.size > 0 && req.prisma) {
+          const connRows = await req.prisma.connectionUser.findMany({
+            where: {
+              isDeleted: false,
+              customer: {
+                ispId,
+                isDeleted: false
+              }
+            },
+            select: { customerId: true, username: true }
+          });
+          const matchedCustomerIds = new Set();
+          for (const row of connRows) {
+            const uname = String(row.username || '').trim().toLowerCase();
+            if (uname && activeUsernameSet.has(uname)) {
+              matchedCustomerIds.add(row.customerId);
+            }
+          }
+          matchedCustomerOnline = matchedCustomerIds.size;
+        }
+      } catch (matchErr) {
+        console.warn('[RADIUS Stats] Failed to compute matchedCustomerOnline:', matchErr.message);
+      }
+
+      if (stats && typeof stats === 'object') {
+        stats.summary = {
+          ...(stats.summary || {}),
+          matchedCustomerOnline
+        };
+      }
+
       return res.json({ success: true, data: stats });
     } catch (error) {
       console.error('Error getting Radius stats:', error);

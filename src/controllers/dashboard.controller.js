@@ -376,11 +376,13 @@ function setCachedValue(map, key, value, ttlMs = DASHBOARD_CACHE_TTL_MS) {
     return value;
 }
 
+const RADIUS_FETCH_TIMEOUT = Symbol('RADIUS_FETCH_TIMEOUT');
+
 async function getActiveRadiusUsernameSet(ispId, forceRefresh = false) {
     const cacheKey = `radius:${ispId}`;
-    if (!forceRefresh) {
-        const cached = getCachedValue(RADIUS_SESSION_CACHE, cacheKey);
-        if (cached) return cached;
+    const staleEntry = RADIUS_SESSION_CACHE.get(cacheKey);
+    if (!forceRefresh && staleEntry && Date.now() <= staleEntry.expiresAt) {
+        return staleEntry.value;
     }
     const activeUsernames = new Set();
     let sessions = [];
@@ -388,17 +390,28 @@ async function getActiveRadiusUsernameSet(ispId, forceRefresh = false) {
         const radius = await RadiusClient.create(ispId);
         if (radius) {
             const raw = await Promise.race([
-                radius.getActiveSessions(),
-                new Promise((resolve) => setTimeout(() => resolve([]), 2500))
+                radius.getActiveSessions().catch(() => RADIUS_FETCH_TIMEOUT),
+                new Promise((resolve) => setTimeout(() => resolve(RADIUS_FETCH_TIMEOUT), 10000))
             ]);
-            sessions = Array.isArray(raw) ? raw.filter(isActiveRadiusSession) : [];
+            if (raw === RADIUS_FETCH_TIMEOUT || !Array.isArray(raw)) {
+                if (staleEntry?.value) {
+                    return staleEntry.value;
+                }
+                return { activeUsernames, sessions };
+            }
+            sessions = raw.filter(isActiveRadiusSession);
             for (const s of sessions) {
                 const uname = String(s?.username || s?.UserName || '').trim().toLowerCase();
                 if (uname) activeUsernames.add(uname);
             }
+            return setCachedValue(RADIUS_SESSION_CACHE, cacheKey, { activeUsernames, sessions });
         }
-    } catch (_) {}
-    return setCachedValue(RADIUS_SESSION_CACHE, cacheKey, { activeUsernames, sessions });
+    } catch (_) {
+        if (staleEntry?.value) {
+            return staleEntry.value;
+        }
+    }
+    return staleEntry?.value || { activeUsernames, sessions };
 }
 
 async function getOperationsDashboard(req, res, next) {
@@ -651,7 +664,9 @@ async function getOperationsDashboard(req, res, next) {
                     newCustomersInRange,
                     renewedInRange,
                     onlineCustomers,
-                    onlineSessions: radiusInfo.sessions.length,
+                    matchedCustomerOnline: onlineCustomers,
+                    onlineSessions: radiusInfo.activeUsernames.size,
+                    activeConnections: radiusInfo.activeUsernames.size,
                     offlineCustomers,
                     openTickets,
                     revenueInRange
@@ -919,7 +934,17 @@ async function getCustomerDashboard(req, res, next) {
             .sort((a, b) => b.total - a.total);
 
         const payload = {
-                kpis: { total, active, trial, expired, online, offline },
+                kpis: {
+                    total,
+                    active,
+                    trial,
+                    expired,
+                    online,
+                    matchedCustomerOnline: online,
+                    onlineSessions: radiusInfo.activeUsernames.size,
+                    activeConnections: radiusInfo.activeUsernames.size,
+                    offline
+                },
                 planDistribution: Array.from(planMap.values()).sort((a, b) => b.total - a.total),
                 branchBreakdown
             };
