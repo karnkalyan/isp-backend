@@ -116,8 +116,12 @@ module.exports = (prisma) => {
       if (isAuthControlRoute || (isImpersonatingAdmin && parsedHeaderBranchId)) {
         selectedBranchId = user.branchId || null;
       } else {
-        console.error(`[Auth] Access Denied: User ${user.email} (Role: ${user.role?.name}, Primary: ${user.branchId}) tried to access branch ${selectedBranchId}. userBranches:`, user.userBranches);
-        return res.status(403).json({ error: 'Access denied: You do not have permission for this branch' });
+        console.error(`[Auth] Access Denied (${req.method} ${req.originalUrl}): User ${user.email} (Role: ${user.role?.name}, Primary: ${user.branchId}) tried to access branch ${selectedBranchId}. userBranches:`, user.userBranches);
+        return res.status(403).json({
+          error: 'Access denied: You do not have permission for this branch',
+          branchId: selectedBranchId,
+          primaryBranchId: user.branchId
+        });
       }
     }
 
