@@ -4897,6 +4897,16 @@ async function importOlts(req, res, next) {
     }
 }
 
+function extractImportRows(body) {
+    if (Array.isArray(body)) return body;
+    if (!body || typeof body !== 'object') return [];
+    if (Array.isArray(body.rows)) return body.rows;
+    if (Array.isArray(body.items)) return body.items;
+    if (Array.isArray(body.users)) return body.users;
+    if (Array.isArray(body.data)) return body.data;
+    return [];
+}
+
 async function importUsers(req, res, next) {
     try {
         const prisma = req.prisma;

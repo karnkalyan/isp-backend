@@ -357,13 +357,40 @@ function formatDayKey(date) {
     return `${y}-${m}-${day}`;
 }
 
-async function getActiveRadiusUsernameSet(ispId) {
+const DASHBOARD_CACHE = new Map();
+const RADIUS_SESSION_CACHE = new Map();
+const DASHBOARD_CACHE_TTL_MS = 60 * 1000;
+
+function getCachedValue(map, key) {
+    const entry = map.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+        map.delete(key);
+        return null;
+    }
+    return entry.value;
+}
+
+function setCachedValue(map, key, value, ttlMs = DASHBOARD_CACHE_TTL_MS) {
+    map.set(key, { value, expiresAt: Date.now() + ttlMs });
+    return value;
+}
+
+async function getActiveRadiusUsernameSet(ispId, forceRefresh = false) {
+    const cacheKey = `radius:${ispId}`;
+    if (!forceRefresh) {
+        const cached = getCachedValue(RADIUS_SESSION_CACHE, cacheKey);
+        if (cached) return cached;
+    }
     const activeUsernames = new Set();
     let sessions = [];
     try {
         const radius = await RadiusClient.create(ispId);
         if (radius) {
-            const raw = await radius.getActiveSessions();
+            const raw = await Promise.race([
+                radius.getActiveSessions(),
+                new Promise((resolve) => setTimeout(() => resolve([]), 2500))
+            ]);
             sessions = Array.isArray(raw) ? raw.filter(isActiveRadiusSession) : [];
             for (const s of sessions) {
                 const uname = String(s?.username || s?.UserName || '').trim().toLowerCase();
@@ -371,12 +398,18 @@ async function getActiveRadiusUsernameSet(ispId) {
             }
         }
     } catch (_) {}
-    return { activeUsernames, sessions };
+    return setCachedValue(RADIUS_SESSION_CACHE, cacheKey, { activeUsernames, sessions });
 }
 
 async function getOperationsDashboard(req, res, next) {
     try {
         const ispId = req.ispId;
+        const forceRefresh = req.query.refresh === 'true';
+        const cacheKey = `ops:${ispId}:${req.user?.branchId || 'all'}:${req.query.from || ''}:${req.query.to || ''}`;
+        if (!forceRefresh) {
+            const cached = getCachedValue(DASHBOARD_CACHE, cacheKey);
+            if (cached) return res.json({ success: true, cached: true, data: cached });
+        }
         const branchFilter = await getBranchFilter(req);
         const { start, end } = parseDateRange(req.query.from, req.query.to);
         const now = new Date();
@@ -604,9 +637,7 @@ async function getOperationsDashboard(req, res, next) {
             }))
             .sort((a, b) => b.total - a.total || a.organizationName.localeCompare(b.organizationName));
 
-        return res.json({
-            success: true,
-            data: {
+        const payload = {
                 range: { from: start.toISOString(), to: end.toISOString() },
                 kpis: {
                     totalCustomers,
@@ -627,7 +658,11 @@ async function getOperationsDashboard(req, res, next) {
                 last7Days: Array.from(dayMap.values()),
                 organizationReport,
                 onlinePayments
-            }
+            };
+        setCachedValue(DASHBOARD_CACHE, cacheKey, payload);
+        return res.json({
+            success: true,
+            data: payload
         });
     } catch (err) {
         return next(err);
@@ -637,6 +672,12 @@ async function getOperationsDashboard(req, res, next) {
 async function getFinanceDashboard(req, res, next) {
     try {
         const ispId = req.ispId;
+        const forceRefresh = req.query.refresh === 'true';
+        const cacheKey = `fin:${ispId}:${req.user?.branchId || 'all'}:${req.query.from || ''}:${req.query.to || ''}:${req.query.organizationId || 'all'}`;
+        if (!forceRefresh) {
+            const cached = getCachedValue(DASHBOARD_CACHE, cacheKey);
+            if (cached) return res.json({ success: true, cached: true, data: cached });
+        }
         const branchFilter = await getBranchFilter(req);
         const { start, end } = parseDateRange(req.query.from, req.query.to);
         const orgFilterId = req.query.organizationId && req.query.organizationId !== 'all' ? Number(req.query.organizationId) : null;
@@ -752,15 +793,17 @@ async function getFinanceDashboard(req, res, next) {
             ensureOrg(orgId, orgName).remainingBalance += amt;
         }
 
-        return res.json({
-            success: true,
-            data: {
+        const payload = {
                 range: { from: start.toISOString(), to: end.toISOString() },
                 kpis: { totalAmount, cashAmount, onlineAmount, otherAmount, remainingBalance },
                 orgCollection: Array.from(orgMap.values()).sort((a, b) => b.total - a.total || a.organizationName.localeCompare(b.organizationName)),
                 byPaymentMethod: Array.from(methodTotals.values()).sort((a, b) => b.amount - a.amount),
                 dailyCollection: Array.from(dailyMap.entries()).map(([date, amount]) => ({ date, amount })).sort((a, b) => a.date.localeCompare(b.date))
-            }
+            };
+        setCachedValue(DASHBOARD_CACHE, cacheKey, payload);
+        return res.json({
+            success: true,
+            data: payload
         });
     } catch (err) {
         return next(err);
@@ -770,6 +813,12 @@ async function getFinanceDashboard(req, res, next) {
 async function getCustomerDashboard(req, res, next) {
     try {
         const ispId = req.ispId;
+        const forceRefresh = req.query.refresh === 'true';
+        const cacheKey = `cust:${ispId}:${req.user?.branchId || 'all'}`;
+        if (!forceRefresh) {
+            const cached = getCachedValue(DASHBOARD_CACHE, cacheKey);
+            if (cached) return res.json({ success: true, cached: true, data: cached });
+        }
         const branchFilter = await getBranchFilter(req);
         const now = new Date();
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
@@ -866,13 +915,15 @@ async function getCustomerDashboard(req, res, next) {
             }))
             .sort((a, b) => b.total - a.total);
 
-        return res.json({
-            success: true,
-            data: {
+        const payload = {
                 kpis: { total, active, trial, expired, online, offline },
                 planDistribution: Array.from(planMap.values()).sort((a, b) => b.total - a.total),
                 branchBreakdown
-            }
+            };
+        setCachedValue(DASHBOARD_CACHE, cacheKey, payload);
+        return res.json({
+            success: true,
+            data: payload
         });
     } catch (err) {
         return next(err);
