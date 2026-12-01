@@ -12,11 +12,11 @@ const {
   isIpAllowed
 } = require('../middlewares/paymentGatewayAuth');
 const {
-  paymentInquiry,
   processPayment,
   checkStatus,
   getCustomerContext
 } = require('./externalPayment.controller');
+const { fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
 const { getRequestBaseUrl } = require('../utils/requestBaseUrl');
 
 function decodeMaybeBase64(val) {
@@ -376,26 +376,113 @@ async function getAccessToken(req, res) {
 }
 
 // =============================================================================
-// 2. PUBLIC GATEWAY API: INQUIRY
+// 2. PUBLIC GATEWAY API: INQUIRY (Clean eSewa-like response)
+//    - Auto-scoped to credential's ISP ID
+//    - No payment_modes or internal gateway metadata exposed (handled automatically by credential)
+//    - Each package returns only package_id, name, duration, and single applicable amount
+//      (renewal price if customer is rechargeable, otherwise new connection price)
 // =============================================================================
 async function inquiry(req, res) {
-  const originalJson = res.json.bind(res);
-  res.json = (payload) => {
-    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-      payload.gateway = req.gatewayCredential?.gatewaySlug || payload.gateway;
-      payload.gateway_name = req.gatewayCredential?.gatewayName || payload.gateway_name;
-      payload.payment_mode = req.gatewayCredential?.paymentMode || payload.payment_mode;
-      if (!payload.error_code) {
-        const rc = String(payload.response_code ?? '');
-        if (rc === '0' || rc === '00') payload.error_code = 'PG_0000';
-        else if (rc === '02') payload.error_code = 'PG_2002';
-        else if (rc === '03') payload.error_code = 'PG_2003';
-        else payload.error_code = 'PG_2001';
-      }
+  const prisma = req.prisma;
+  try {
+    const body = req.body || {};
+    const query = req.query || {};
+
+    let lookupType = query.lookup_type || query.type || body.lookup_type || body.lookupType || body.searchBy || 'all';
+    let lookupValue = null;
+
+    if (body.secondary_number || body.secondaryNumber || body.secondary_phone || body.secondaryPhone) {
+      lookupValue = body.secondary_number || body.secondaryNumber || body.secondary_phone || body.secondaryPhone;
+      if (lookupType === 'all') lookupType = 'secondary_number';
+    } else if (body.phone || body.phoneNumber || body.phone_number || body.mobile) {
+      lookupValue = body.phone || body.phoneNumber || body.phone_number || body.mobile;
+      if (lookupType === 'all') lookupType = 'phone';
+    } else if (body.email || body.customer_email || body.customerEmail) {
+      lookupValue = body.email || body.customer_email || body.customerEmail;
+      if (lookupType === 'all') lookupType = 'email';
+    } else if (body.subscriber_user || body.subscriberUser || body.subscriber_username) {
+      lookupValue = body.subscriber_user || body.subscriberUser || body.subscriber_username;
+      if (lookupType === 'all') lookupType = 'subscriber_user';
+    } else {
+      lookupValue =
+        req.params?.request_id ||
+        body.username ||
+        body.customer_username ||
+        body.customerUsername ||
+        body.customer_id ||
+        body.customerId ||
+        body.request_id ||
+        query.username ||
+        query.customer_id ||
+        query.request_id ||
+        query.phone ||
+        query.email;
     }
-    return originalJson(payload);
-  };
-  return paymentInquiry(req, res);
+
+    if (!lookupValue) {
+      return res.status(400).json({
+        response_code: 1,
+        error_code: 'PG_2001',
+        response_message: 'BAD_REQUEST',
+        error: 'Customer identifier (username, customer_id, phone, or email) is required'
+      });
+    }
+
+    const ctx = await getCustomerContext(prisma, req.ispId, lookupValue, null, null, lookupType);
+    const { customer, pkg, totalAmount, fullName, primaryConnectionUsername } = ctx;
+
+    // Only isOnline: true packages of customer's assigned/upgraded speed plan
+    const planPackages = await fetchPlanPackagesForCustomer(
+      prisma,
+      customer,
+      customer.subscribedPkg || customer.packagePrice || pkg
+    );
+
+    const packages = planPackages.map((p) => ({
+      package_id: p.id,
+      name: p.packageName,
+      duration: p.packageDuration,
+      amount: Number(p.amount || 0)
+    }));
+
+    const currentExpiry = customer.customerSubscriptions?.[0]?.planEnd
+      ? new Date(customer.customerSubscriptions[0].planEnd).toISOString().slice(0, 10)
+      : null;
+
+    return res.status(200).json({
+      response_code: 0,
+      error_code: 'PG_0000',
+      response_message: 'success',
+      request_id: String(lookupValue),
+      amount: Number(totalAmount || 0),
+      customer: {
+        id: customer.id,
+        customer_unique_id: customer.customerUniqueId || String(customer.id),
+        customer_name: fullName,
+        username: primaryConnectionUsername,
+        phone: customer.lead?.phoneNumber || null,
+        status: customer.status,
+        expiry_date: currentExpiry
+      },
+      current_package: {
+        package_id: pkg.id,
+        name: pkg.packageName,
+        duration: pkg.packageDuration,
+        amount: Number(totalAmount || 0)
+      },
+      packages
+    });
+  } catch (err) {
+    console.error('[paymentGateway.inquiry] Error:', err);
+    const statusCode = err.statusCode || 400;
+    const errorCode = err.code === '02' ? 'PG_2002' : err.code === '03' ? 'PG_2003' : statusCode >= 500 ? 'PG_5000' : 'PG_2001';
+    return res.status(statusCode).json({
+      response_code: 1,
+      error_code: errorCode,
+      response_message: errorCode === 'PG_2002' ? 'CUSTOMER_NOT_FOUND' : errorCode === 'PG_2003' ? 'NO_SUBSCRIBED_PACKAGE' : 'FAILED',
+      error: err.message || 'Inquiry failed'
+    });
+  }
 }
 
 // =============================================================================
