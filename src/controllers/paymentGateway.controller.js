@@ -1308,33 +1308,36 @@ function buildPostmanCollection({
   sampleCustomer
 }) {
   const slug = normalizeGatewaySlug(gatewaySlug || 'prabhupay') || 'prabhupay';
+  const gwTitle = String(gatewayName || slug).trim();
+  const modeUpper = String(paymentMode || slug).trim().toUpperCase();
   return {
     info: {
-      name: `${ispName || 'ISP'} - External Payment Gateway (${gatewayName || slug})`,
+      name: `${ispName || 'ISP'} - ${gwTitle} Payment Gateway API`,
       description: [
-        `External Online Payment Gateway API Collection using /api/paymentgateway/{{gateway}}/* (e.g. prabhupay, imepay, fonepay, connectips, khalti).`,
+        `Custom Postman Collection generated for ${gwTitle} (Gateway Slug: /${slug}).`,
+        `Endpoints: ${baseUrl || 'https://cms.arrownet.com.np'}/api/paymentgateway/${slug}/*`,
         ``,
-        `Auto ISP Resolution: The credential username automatically resolves to ISP #${ispId || 1}. No ISP ID header is required.`,
-        `Gateway Validation: The URL {{gateway}} slug must match the credential's assigned gatewaySlug (otherwise PG_1008 GATEWAY_MISMATCH).`,
+        `Auto ISP Resolution: Credential "${username || `${slug}_user`}" automatically resolves to ISP #${ispId || 1}. No ISP ID header is required.`,
+        `Gateway Validation: URL slug "${slug}" is strictly matched against this credential's assigned gateway (returns PG_1008 GATEWAY_MISMATCH if called on another gateway path).`,
         ``,
         `Standardized Error Codes (error_code):`,
         `- PG_0000: Success / Initiated / Already Completed`,
-        `- PG_1001: Invalid Credentials (username, password, or client_secret)`,
-        `- PG_1002: Credential Banned (403)`,
-        `- PG_1003: Credential Disabled (401)`,
-        `- PG_1004: Unauthorized / Missing Authorization Header (401)`,
-        `- PG_1005: Invalid or Expired Token (401)`,
-        `- PG_1006: Token Revoked (401)`,
-        `- PG_1007: IP Not Allowed (403)`,
-        `- PG_1008: Gateway Path Mismatch (403)`,
-        `- PG_2001: Bad Request / Missing Required Fields (400)`,
-        `- PG_2002: Customer Not Found in ISP (404)`,
-        `- PG_2003: No Online-Enabled Package Configured (404)`,
-        `- PG_3001: Amount Mismatch (400)`,
-        `- PG_3002: Payment Session Not Found (404)`,
-        `- PG_3003: Payment Session Expired (400)`,
-        `- PG_3004: Session Credential Mismatch (403)`,
-        `- PG_5000: Internal Server Error (500)`
+        `- PG_1001: Invalid Credentials (username, password, or client_secret) [401]`,
+        `- PG_1002: Credential Banned (tokens revoked) [403]`,
+        `- PG_1003: Credential Disabled [401]`,
+        `- PG_1004: Unauthorized / Missing Authorization Header [401]`,
+        `- PG_1005: Invalid or Expired Token [401]`,
+        `- PG_1006: Token Revoked [401]`,
+        `- PG_1007: IP Not Allowed [403]`,
+        `- PG_1008: Gateway Path Mismatch [403]`,
+        `- PG_2001: Bad Request / Missing Required Fields [400]`,
+        `- PG_2002: Customer Not Found in ISP [404]`,
+        `- PG_2003: No Online-Enabled Package Configured [404]`,
+        `- PG_3001: Amount Mismatch [400]`,
+        `- PG_3002: Payment Session Not Found [404]`,
+        `- PG_3003: Payment Session Expired [400]`,
+        `- PG_3004: Session Credential Mismatch [403]`,
+        `- PG_5000: Internal Server Error [500]`
       ].join('\n'),
       schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json'
     },
@@ -1349,13 +1352,13 @@ function buildPostmanCollection({
       { key: 'customer_username', value: sampleCustomer || 'customer_pppoe_username' },
       { key: 'package_id', value: '' },
       { key: 'amount', value: '' },
-      { key: 'payment_mode', value: paymentMode || slug.toUpperCase() },
+      { key: 'payment_mode', value: modeUpper },
       { key: 'request_id', value: '' },
-      { key: 'reference_code', value: 'TXN-TEST-0001' }
+      { key: 'reference_code', value: `${modeUpper.slice(0, 6)}-TEST-0001` }
     ],
     item: [
       {
-        name: '1. Get Access Token (Auto ISP Resolve)',
+        name: `1. ${gwTitle} - Get Access Token (Auto ISP Resolve)`,
         event: [
           {
             listen: 'test',
@@ -1398,7 +1401,7 @@ function buildPostmanCollection({
         }
       },
       {
-        name: '1b. Refresh Access Token',
+        name: `1b. ${gwTitle} - Refresh Access Token`,
         event: [
           {
             listen: 'test',
@@ -1434,7 +1437,7 @@ function buildPostmanCollection({
         }
       },
       {
-        name: '2. Customer Inquiry (Returns Online Packages)',
+        name: `2. ${gwTitle} - Customer Inquiry (Online Packages)`,
         event: [
           {
             listen: 'test',
@@ -1474,7 +1477,7 @@ function buildPostmanCollection({
         }
       },
       {
-        name: '3. Initiate Payment / Recharge Session',
+        name: `3. ${gwTitle} - Initiate Payment / Recharge Session`,
         event: [
           {
             listen: 'test',
@@ -1489,7 +1492,7 @@ function buildPostmanCollection({
                 '});',
                 'if (res.request_id) pm.collectionVariables.set("request_id", res.request_id);',
                 'if (res.amount !== undefined) pm.collectionVariables.set("amount", String(res.amount));',
-                'pm.collectionVariables.set("reference_code", "TXN-" + Date.now());'
+                `pm.collectionVariables.set("reference_code", "${modeUpper.slice(0, 6)}-" + Date.now());`
               ]
             }
           }
@@ -1520,7 +1523,7 @@ function buildPostmanCollection({
         }
       },
       {
-        name: '4. Confirm & Validate Payment (Complete Recharge / Renew)',
+        name: `4. ${gwTitle} - Confirm & Validate Payment (Recharge / Renew)`,
         event: [
           {
             listen: 'test',
@@ -1563,7 +1566,7 @@ function buildPostmanCollection({
         }
       },
       {
-        name: '5. Direct One-Step Recharge / Renew (Without Initiate)',
+        name: `5. ${gwTitle} - Direct One-Step Recharge / Renew`,
         request: {
           method: 'POST',
           header: [
@@ -1577,7 +1580,7 @@ function buildPostmanCollection({
                 username: '{{customer_username}}',
                 package_id: '{{package_id}}',
                 amount: '{{amount}}',
-                reference_code: 'DIRECT-{{$timestamp}}',
+                reference_code: `${modeUpper.slice(0, 6)}-DIRECT-{{$timestamp}}`,
                 payment_mode: '{{payment_mode}}'
               },
               null,
@@ -1592,7 +1595,7 @@ function buildPostmanCollection({
         }
       },
       {
-        name: '6. Validate / Check Transaction Status',
+        name: `6. ${gwTitle} - Validate / Check Transaction Status`,
         request: {
           method: 'POST',
           header: [
