@@ -5713,19 +5713,18 @@ function eui64ToMac(eui) {
 }
 
 function findMacAddress(...values) {
-  const macRegex = /^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$/;
+  const embeddedMacRegex = /([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/;
   for (const val of values) {
-    if (val && typeof val === 'string' && macRegex.test(val)) {
-      return val.toUpperCase();
+    if (!val || typeof val !== 'string') continue;
+    const trimmed = val.trim();
+    if (!trimmed || /^\d+$/.test(trimmed)) continue; // Ignore pure numeric VLAN IDs like "208"
+    const match = trimmed.match(embeddedMacRegex);
+    if (match) {
+      return match[0].replace(/-/g, ':').toUpperCase();
     }
-  }
-  // Try to find any value that contains a mac-like substring
-  for (const val of values) {
-    if (val && typeof val === 'string') {
-      const cleaned = val.replace(/[:-]/g, '');
-      if (cleaned.length === 12 && /^[0-9A-Fa-f]{12}$/.test(cleaned)) {
-        return cleaned.match(/.{1,2}/g).join(':').toUpperCase();
-      }
+    const cleaned = trimmed.replace(/[:.-]/g, '');
+    if (cleaned.length === 12 && /^[0-9A-Fa-f]{12}$/.test(cleaned)) {
+      return cleaned.match(/.{1,2}/g).join(':').toUpperCase();
     }
   }
   return 'N/A';
@@ -5832,6 +5831,23 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       const sortedPostAuth = [...(Array.isArray(postAuth) ? postAuth : [])].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
       const filteredPostAuth = sortedPostAuth.slice(0, 20);
 
+      // Sort radacct newest-first to resolve secondary valid MAC if matched session has a numeric VLAN ID (e.g. "208")
+      const sortedRadAcct = [...(Array.isArray(radAcct) ? radAcct : [])].sort((a, b) => {
+        const aTime = new Date(a.acctupdatetime || a.acctUpdateTime || a.acctstarttime || a.acctStartTime || 0).getTime();
+        const bTime = new Date(b.acctupdatetime || b.acctUpdateTime || b.acctstarttime || b.acctStartTime || 0).getTime();
+        return bTime - aTime;
+      });
+      const latestValidRadacctMac = (() => {
+        for (const s of sortedRadAcct) {
+          const candidate = findMacAddress(
+            s?.callingstationid || s?.callingStationId,
+            eui64ToMac(s?.framedinterfaceid || s?.framedInterfaceId)
+          );
+          if (candidate !== 'N/A') return candidate;
+        }
+        return null;
+      })();
+
       // Decode FreeRADIUS SQL hex escapes (=3DXX and =XX) before parsing reply / module failure messages
       const decodeFreeRadiusSqlEscapes = (value) => {
         if (typeof value !== 'string' || !value) return '';
@@ -5864,9 +5880,16 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
           })[0] || null;
         }
 
+        // Strict MAC priority order:
+        // 1. Primary: matched/live radacct session callingstationid (or EUI-64) / active sessionInfo MAC
+        // 2. Secondary: latest valid radacct history MAC (ignoring numeric VLAN IDs like "208")
+        // 3. PostAuth callingstationid / mac
+        // 4. Last fallback: customer device MAC in CMS database
         const mac = findMacAddress(
-          eui64ToMac(matchedSession?.framedinterfaceid || matchedSession?.framedInterfaceId),
           matchedSession?.callingstationid || matchedSession?.callingStationId,
+          eui64ToMac(matchedSession?.framedinterfaceid || matchedSession?.framedInterfaceId),
+          sessionInfo?.online ? sessionInfo?.mac : null,
+          latestValidRadacctMac,
           log.callingstationid || log.callingStationId,
           log.mac,
           deviceMac
@@ -5940,12 +5963,17 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       allLogs.push(...enriched);
 
       if (enriched.length === 0 && Array.isArray(radAcct) && radAcct.length > 0) {
-        allLogs.push(...radAcct.map((session) => ({
+        allLogs.push(...sortedRadAcct.map((session) => ({
           id: session.radacctid || session.id || `acct-${username}-${session.acctsessionid || Math.random()}`,
           date: session.acctstarttime || session.acctupdatetime || session.acctstoptime || null,
           username,
           password: 'N/A',
-          mac: findMacAddress(session.callingstationid),
+          mac: findMacAddress(
+            session.callingstationid || session.callingStationId,
+            eui64ToMac(session.framedinterfaceid || session.framedInterfaceId),
+            latestValidRadacctMac,
+            deviceMac
+          ),
           calledId: session.calledstationid || 'N/A',
           framedIp: session.framedipaddress || 'N/A',
           nasIp: session.nasipaddress || 'N/A',
@@ -5966,7 +5994,7 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
             date: liveSession.started_at || liveSession.updated_at || new Date().toISOString(),
             username,
             password: '••••••••',
-            mac: findMacAddress(liveSession.mac, deviceMac),
+            mac: findMacAddress(liveSession.mac, latestValidRadacctMac, deviceMac),
             calledId: 'N/A',
             framedIp: liveSession.framed_ip || 'N/A',
             nasIp: liveSession.nas_ip || 'N/A',
@@ -6086,6 +6114,19 @@ async function bindCustomerRadiusMac(req, res, next) {
         op: '==',
         value: macAddress
       });
+    }
+
+    if (shouldBind) {
+      const targetDevice = await req.prisma.customerDevice.findFirst({
+        where: { customerId },
+        orderBy: [{ deviceType: 'asc' }, { id: 'asc' }]
+      }).catch(() => null);
+      if (targetDevice) {
+        await req.prisma.customerDevice.update({
+          where: { id: targetDevice.id },
+          data: { macAddress, updatedAt: new Date() }
+        }).catch(() => {});
+      }
     }
     await radius.disconnectAllSessions(username).catch((disconnectError) => {
       console.warn(`[RADIUS MAC] Binding updated but disconnect failed for ${username}: ${disconnectError.message}`);
