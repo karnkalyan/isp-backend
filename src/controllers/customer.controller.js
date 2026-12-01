@@ -3324,33 +3324,111 @@ async function getCustomerById(req, res, next) {
     }
     const { isDropWireCharge: isDropWireOtc } = require('../utils/dropWireHelper');
     const customerDropWireMeters = Number(customer.dropWireMeters || 0);
-    customer.orders = (customer.orders || []).map(order => {
+    const isTaxItemName = (name = '') => {
+      const cleaned = String(name || '').trim().toLowerCase();
+      return cleaned === 'taxes & vat' || cleaned === 'tax & vat' || cleaned === 'vat' || cleaned === 'tax' || cleaned === 'taxes' || /^taxes\s*&\s*vat/i.test(cleaned);
+    };
+    let tscRateForHeal = null;
+    const mappedOrders = [];
+    for (const order of (customer.orders || [])) {
       const isTrialOrder = Number(order.totalAmount || 0) === 0;
       const isRenewalOrder = !isTrialOrder && firstOrderIdByPackage.has(order.package) && order.id !== firstOrderIdByPackage.get(order.package);
       const customPrices = order.packagePrice?.addonPricesJson
         ? (typeof order.packagePrice.addonPricesJson === 'string' ? JSON.parse(order.packagePrice.addonPricesJson) : order.packagePrice.addonPricesJson)
         : {};
-      return {
-        ...order,
+      const packageItems = isTrialOrder ? [] : (chargesByPackage.get(order.package) || order.packagePrice?.oneTimeCharges || [])
+        .filter(item => !isRenewalOrder || item.isRenewal)
+        .map(item => {
+          const unitRate = Number(customPrices[String(item.id)] !== undefined ? customPrices[String(item.id)] : (item.amount || 0));
+          const isDw = !isRenewalOrder && customerDropWireMeters > 0 && isDropWireOtc(item);
+          const qty = isDw ? customerDropWireMeters : 1;
+          const amount = Math.round(unitRate * qty * 100) / 100;
+          return {
+            ...item,
+            name: isDw ? `${item.name || 'Drop Wire'} (${customerDropWireMeters}m x ${unitRate})` : item.name,
+            qty,
+            unitPrice: unitRate,
+            amount
+          };
+        });
+
+      let hydratedOrder = order;
+      // Auto-heal legacy unpaid initial orders that only saved a single package summary row
+      // (caused by the old tx.packageonetimecharges alias bug) so order.items & order.totalAmount
+      // always match Subtotal + TSC + VAT (and Drop Wire meters) in UI, Pay Invoice, and Payment Gateways.
+      if (!order.isPaid && !isTrialOrder && !isRenewalOrder && packageItems.length > 0 && !customer.isFree) {
+        const nonTaxItems = (order.items || []).filter(it => !isTaxItemName(it.itemName));
+        const pkgItemRefs = new Set(packageItems.filter(p => p.referenceId).map(p => String(p.referenceId).trim().toUpperCase()));
+        const isLegacySinglePkgRow =
+          nonTaxItems.length === 0 ||
+          (
+            nonTaxItems.length === 1 &&
+            !(nonTaxItems[0].referenceId && pkgItemRefs.has(String(nonTaxItems[0].referenceId).trim().toUpperCase())) &&
+            (
+              (order.packagePrice?.referenceId && String(nonTaxItems[0].referenceId || '').trim().toUpperCase() === String(order.packagePrice.referenceId).trim().toUpperCase()) ||
+              (order.packagePrice?.packageName && String(nonTaxItems[0].itemName || '').trim().toLowerCase() === String(order.packagePrice.packageName).trim().toLowerCase())
+            )
+          );
+
+        if (isLegacySinglePkgRow) {
+          if (tscRateForHeal === null) {
+            const tscSetting = await req.prisma.iSPSettings.findFirst({
+              where: { ispId: req.ispId, key: 'tscPercentage' },
+              select: { value: true }
+            }).catch(() => null);
+            const parsedTsc = parseFloat(tscSetting?.value);
+            tscRateForHeal = !isNaN(parsedTsc) && parsedTsc >= 0 ? parsedTsc : 10;
+          }
+          let itemsSubtotal = 0;
+          let itemsTsc = 0;
+          let taxableAmount = 0;
+          const nextDetails = [];
+          for (const pItem of packageItems) {
+            const amt = Number(pItem.amount || 0);
+            const itemTsc = pItem.isTscApplicable === true && amt > 0 ? (amt * tscRateForHeal) / 100 : 0;
+            itemsSubtotal += amt;
+            itemsTsc += itemTsc;
+            if (pItem.isTaxable !== false) taxableAmount += amt + itemTsc;
+            nextDetails.push({
+              itemName: pItem.name || 'One-Time Charge',
+              referenceId: pItem.referenceId || null,
+              itemPrice: amt
+            });
+          }
+          const vatAmount = Math.max(0, taxableAmount) * 0.13;
+          const totalTax = Math.max(0, Math.round((itemsTsc + vatAmount) * 100) / 100);
+          const computedGrandTotal = Math.max(0, Math.round((itemsSubtotal + itemsTsc + vatAmount) * 100) / 100);
+          if (totalTax > 0) {
+            nextDetails.push({ itemName: 'Taxes & VAT', referenceId: null, itemPrice: totalTax });
+          }
+
+          try {
+            const healed = await req.prisma.$transaction(async (tx) => {
+              await tx.orderDetail.deleteMany({ where: { orderId: order.id } });
+              await tx.orderDetail.createMany({
+                data: nextDetails.map(d => ({ orderId: order.id, ...d }))
+              });
+              return await tx.customerOrderManagement.update({
+                where: { id: order.id },
+                data: { totalAmount: computedGrandTotal },
+                include: { items: { orderBy: { id: 'asc' } }, packagePrice: { include: { packagePlanDetails: true } } }
+              });
+            });
+            hydratedOrder = healed;
+          } catch (healErr) {
+            console.warn('[getCustomerById] Failed to auto-heal legacy order:', order.id, healErr.message);
+          }
+        }
+      }
+
+      mappedOrders.push({
+        ...hydratedOrder,
         isTrialOrder,
         isRenewalOrder,
-        packageItems: isTrialOrder ? [] : (chargesByPackage.get(order.package) || order.packagePrice?.oneTimeCharges || [])
-          .filter(item => !isRenewalOrder || item.isRenewal)
-          .map(item => {
-            const unitRate = Number(customPrices[String(item.id)] !== undefined ? customPrices[String(item.id)] : (item.amount || 0));
-            const isDw = !isRenewalOrder && customerDropWireMeters > 0 && isDropWireOtc(item);
-            const qty = isDw ? customerDropWireMeters : 1;
-            const amount = Math.round(unitRate * qty * 100) / 100;
-            return {
-              ...item,
-              name: isDw ? `${item.name || 'Drop Wire'} (${customerDropWireMeters}m x ${unitRate})` : item.name,
-              qty,
-              unitPrice: unitRate,
-              amount
-            };
-          })
-      };
-    });
+        packageItems
+      });
+    }
+    customer.orders = mappedOrders;
 
     // Enrich serviceDetails, inventoryItems, portalUser, and realtime network status in parallel
     const [, inventoryItems, portalUser, realtimeNet] = await Promise.all([
@@ -3603,6 +3681,10 @@ async function updateCustomer(req, res, next) {
     if (subscribedPkgId !== undefined) {
       customerUpdate.subscribedPkgId = subscribedPkgId ? Number(subscribedPkgId) : null;
       customerUpdate.assignedPkg = subscribedPkgId ? Number(subscribedPkgId) : null;
+    }
+    if (req.body.dropWireMeters !== undefined) {
+      const parsedDw = req.body.dropWireMeters === '' || req.body.dropWireMeters === null ? null : parseFloat(req.body.dropWireMeters);
+      customerUpdate.dropWireMeters = parsedDw !== null && !isNaN(parsedDw) && parsedDw >= 0 ? parsedDw : null;
     }
     if (isFree !== undefined) {
       const parsedIsFree = isFree === true || isFree === 'true';
