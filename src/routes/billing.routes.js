@@ -40,7 +40,7 @@ module.exports = (prisma) => {
     // Apply isAuthenticated globally for billing routes
     router.use(isAuthenticated(prisma));
 
-    router.post('/extend', checkAnyPermission(['billing_update', 'customer_update']), extendSubscription);
+    router.post('/extend', checkAnyPermission(['billing_update', 'customer_update', 'sub_set_expiry_date']), extendSubscription);
     router.post('/pause-play', checkAnyPermission(['billing_update', 'customer_update']), togglePause);
     router.post('/adjustments/add', checkAnyPermission(['billing_update', 'finance_adjust_amount']), addAdjustmentItem);
     router.post('/adjustments/update', checkAnyPermission(['billing_update', 'finance_adjust_amount']), updateAdjustmentItem);

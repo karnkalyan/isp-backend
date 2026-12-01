@@ -2644,3 +2644,71 @@ model WalletTransaction {
   @@index([toBranchId])
   @@map("wallet_transactions")
 }
+
+model PaymentGatewayCredential {
+  id               Int       @id @default(autoincrement())
+  ispId            Int
+  gatewayName      String    @db.VarChar(120)
+  paymentMode      String    @default("EXTERNAL") @db.VarChar(60)
+  username         String    @unique @db.VarChar(120)
+  passwordHash     String    @db.VarChar(255)
+  clientSecretHash String?   @db.VarChar(255)
+  description      String?   @db.Text
+  allowedIps       String?   @db.Text
+  isActive         Boolean   @default(true)
+  isBanned         Boolean   @default(false)
+  banReason        String?   @db.VarChar(255)
+  bannedAt         DateTime?
+  lastUsedAt       DateTime?
+  createdById      Int?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([ispId])
+  @@index([ispId, isActive, isBanned])
+  @@map("payment_gateway_credentials")
+}
+
+model PaymentGatewayToken {
+  id           Int      @id @default(autoincrement())
+  credentialId Int
+  ispId        Int
+  token        String   @unique @db.VarChar(512)
+  type         String   @default("access") @db.VarChar(20)
+  expiresAt    DateTime
+  isRevoked    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@index([credentialId, isRevoked])
+  @@index([ispId])
+  @@map("payment_gateway_tokens")
+}
+
+model PaymentGatewaySession {
+  id               Int       @id @default(autoincrement())
+  requestId        String    @unique @db.VarChar(120)
+  ispId            Int
+  credentialId     Int
+  gatewayName      String    @db.VarChar(120)
+  customerId       Int
+  customerUsername String?   @db.VarChar(120)
+  packageId        Int?
+  packageName      String?   @db.VarChar(200)
+  duration         String?   @db.VarChar(60)
+  amount           Float
+  paymentMode      String    @default("EXTERNAL") @db.VarChar(60)
+  status           String    @default("INITIATED") @db.VarChar(30)
+  referenceCode    String?   @db.VarChar(120)
+  orderId          Int?
+  subscriptionId   Int?
+  meta             String?   @db.LongText
+  expiresAt        DateTime
+  completedAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([ispId, createdAt])
+  @@index([credentialId])
+  @@index([referenceCode])
+  @@map("payment_gateway_sessions")
+}

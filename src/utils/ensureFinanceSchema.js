@@ -82,6 +82,92 @@ async function runEnsureFinanceSchema(prisma) {
   } catch (err) {
     console.warn('[FinanceSchema] Table check warning (wallet_transactions):', err.message);
   }
+
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`payment_gateway_credentials\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`ispId\` INT NOT NULL,
+        \`gatewayName\` VARCHAR(120) NOT NULL,
+        \`paymentMode\` VARCHAR(60) NOT NULL DEFAULT 'EXTERNAL',
+        \`username\` VARCHAR(120) NOT NULL,
+        \`passwordHash\` VARCHAR(255) NOT NULL,
+        \`clientSecretHash\` VARCHAR(255) NULL,
+        \`description\` TEXT NULL,
+        \`allowedIps\` TEXT NULL,
+        \`isActive\` BOOLEAN NOT NULL DEFAULT TRUE,
+        \`isBanned\` BOOLEAN NOT NULL DEFAULT FALSE,
+        \`banReason\` VARCHAR(255) NULL,
+        \`bannedAt\` DATETIME(3) NULL,
+        \`lastUsedAt\` DATETIME(3) NULL,
+        \`createdById\` INT NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        UNIQUE INDEX \`payment_gateway_credentials_username_key\` (\`username\`),
+        INDEX \`payment_gateway_credentials_ispId_idx\` (\`ispId\`),
+        INDEX \`payment_gateway_credentials_isp_status_idx\` (\`ispId\`, \`isActive\`, \`isBanned\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+  } catch (err) {
+    console.warn('[FinanceSchema] Table check warning (payment_gateway_credentials):', err.message);
+  }
+
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`payment_gateway_tokens\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`credentialId\` INT NOT NULL,
+        \`ispId\` INT NOT NULL,
+        \`token\` VARCHAR(512) NOT NULL,
+        \`type\` VARCHAR(20) NOT NULL DEFAULT 'access',
+        \`expiresAt\` DATETIME(3) NOT NULL,
+        \`isRevoked\` BOOLEAN NOT NULL DEFAULT FALSE,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        UNIQUE INDEX \`payment_gateway_tokens_token_key\` (\`token\`),
+        INDEX \`payment_gateway_tokens_cred_revoked_idx\` (\`credentialId\`, \`isRevoked\`),
+        INDEX \`payment_gateway_tokens_ispId_idx\` (\`ispId\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+  } catch (err) {
+    console.warn('[FinanceSchema] Table check warning (payment_gateway_tokens):', err.message);
+  }
+
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`payment_gateway_sessions\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`requestId\` VARCHAR(120) NOT NULL,
+        \`ispId\` INT NOT NULL,
+        \`credentialId\` INT NOT NULL,
+        \`gatewayName\` VARCHAR(120) NOT NULL,
+        \`customerId\` INT NOT NULL,
+        \`customerUsername\` VARCHAR(120) NULL,
+        \`packageId\` INT NULL,
+        \`packageName\` VARCHAR(200) NULL,
+        \`duration\` VARCHAR(60) NULL,
+        \`amount\` DOUBLE NOT NULL,
+        \`paymentMode\` VARCHAR(60) NOT NULL DEFAULT 'EXTERNAL',
+        \`status\` VARCHAR(30) NOT NULL DEFAULT 'INITIATED',
+        \`referenceCode\` VARCHAR(120) NULL,
+        \`orderId\` INT NULL,
+        \`subscriptionId\` INT NULL,
+        \`meta\` LONGTEXT NULL,
+        \`expiresAt\` DATETIME(3) NOT NULL,
+        \`completedAt\` DATETIME(3) NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        UNIQUE INDEX \`payment_gateway_sessions_requestId_key\` (\`requestId\`),
+        INDEX \`payment_gateway_sessions_isp_created_idx\` (\`ispId\`, \`createdAt\`),
+        INDEX \`payment_gateway_sessions_cred_idx\` (\`credentialId\`),
+        INDEX \`payment_gateway_sessions_ref_idx\` (\`referenceCode\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+  } catch (err) {
+    console.warn('[FinanceSchema] Table check warning (payment_gateway_sessions):', err.message);
+  }
 }
 
 function ensureFinanceSchemaOnce(prisma) {

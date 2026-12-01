@@ -95,43 +95,70 @@ async function resolveActiveFiscalYear(prisma, ispId, fiscalYearId) {
     });
 }
 
+function getMaxAllowedDiscountPercent(req) {
+    const role = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    if (['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(role)) {
+        return 100;
+    }
+    const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+    if (perms.includes('finance_discount_100_no_invoice')) return 100;
+    if (perms.includes('finance_discount_up_to_90')) return 90;
+    if (perms.includes('finance_discount_up_to_80')) return 80;
+    if (perms.includes('finance_discount_up_to_70')) return 70;
+    if (perms.includes('finance_discount_up_to_60')) return 60;
+    if (perms.includes('finance_discount_up_to_50')) return 50;
+    if (perms.includes('finance_enable_discount_in_invoice') || perms.includes('billing_update') || perms.includes('billing_create')) {
+        return 49.99;
+    }
+    return 0;
+}
+
 /**
- * Extend a customer's subscription
+ * Extend or set subscription expiration date
  */
 async function extendSubscription(req, res, next) {
     const prisma = req.prisma;
-    const { customerId, days, extendToDate, type } = req.body; // grace, compensation, admin_extension
+    const { customerId, days, extendToDate, type, extensionMode } = req.body; // type: 'grace', 'compensation', 'admin_extension', 'admin_set_expiry'
     
     try {
         console.log('[SUBSCRIPTION EXTENSION] Request received', {
             customerId: Number(customerId),
             ispId: req.ispId,
             type,
+            extensionMode: extensionMode || null,
             days: days ?? null,
             extendToDate: extendToDate || null
         });
         const role = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-        const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'global admin', 'global_admin'].includes(role);
+        const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(role);
+        const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+        const canSetExpiry = isAdmin || userPerms.includes('sub_set_expiry_date');
         const subscription = await prisma.customerSubscription.findFirst({
             where: { 
                 customerId: Number(customerId), 
                 isActive: true,
-                customer: { ispId: req.ispId, ...(req.branchId ? { branchId: req.branchId } : {}) }
+                customer: {
+                    ispId: req.ispId,
+                    ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
+                }
             },
             include: { customer: { include: { connectionUsers: true } } },
             orderBy: { createdAt: 'desc' }
         });
 
         if (!subscription) return res.status(404).json({ error: 'Active subscription not found' });
-        if (subscription.isTrial && !isAdmin) {
-            return res.status(403).json({ error: 'Only an administrator can extend a trial subscription.' });
+        if (subscription.isTrial && !isAdmin && !canSetExpiry) {
+            return res.status(403).json({ error: 'Only an administrator or authorized role can extend a trial subscription.' });
         }
 
         if (!['grace', 'compensation', 'admin_extension', 'admin_set_expiry'].includes(type)) {
             return res.status(400).json({ error: 'Invalid extension type' });
         }
-        if ((type === 'admin_extension' || type === 'admin_set_expiry') && !isAdmin) {
+        if (type === 'admin_extension' && !isAdmin) {
             return res.status(403).json({ error: 'Only an administrator can apply an admin extension' });
+        }
+        if (type === 'admin_set_expiry' && !canSetExpiry) {
+            return res.status(403).json({ error: 'You do not have the "Set Subscription Expiry Date" permission.' });
         }
         if (type === 'grace') {
             const now = new Date();
@@ -149,8 +176,8 @@ async function extendSubscription(req, res, next) {
             }
         }
 
-        // Normal staff can only extend by 3 days once and only as 'grace'
-        if (!isAdmin) {
+        // Normal staff (without set_expiry permission for admin_set_expiry) can only extend by grace/compensation within maxGraceDays
+        if (!isAdmin && !(type === 'admin_set_expiry' && canSetExpiry)) {
             const graceSetting = await prisma.iSPSettings.findFirst({ where: { ispId: req.ispId, key: 'maxStaffGraceDays' } });
             const maxGraceDays = Math.max(1, Number(graceSetting?.value || 3));
             if (type === 'compensation') {
@@ -181,6 +208,9 @@ async function extendSubscription(req, res, next) {
         }
 
         const extensionDays = Math.ceil((newPlanEnd - referenceDate) / (1000 * 60 * 60 * 24));
+        const resolvedSetExpiryMode = String(extensionMode || 'non_deductible').trim().toLowerCase();
+        const isSetExpiryDeductible = type === 'admin_set_expiry' && resolvedSetExpiryMode === 'deductible';
+        const isSetExpiryNonDeductible = type === 'admin_set_expiry' && !isSetExpiryDeductible;
 
         await prisma.$transaction(async (tx) => {
             await tx.customerSubscription.update({
@@ -189,8 +219,14 @@ async function extendSubscription(req, res, next) {
                     planEnd: newPlanEnd,
                     extensionCount: { increment: 1 },
                     graceDaysBalance: type === 'grace' ? { increment: extensionDays } : undefined,
-                    compensationDays: type === 'compensation' ? { increment: extensionDays } : undefined,
-                    adminExtensionDays: type === 'admin_extension' ? { increment: extensionDays } : undefined
+                    compensationDays:
+                        type === 'compensation' || (isSetExpiryNonDeductible && extensionDays > 0)
+                            ? { increment: extensionDays }
+                            : undefined,
+                    adminExtensionDays:
+                        type === 'admin_extension' || (isSetExpiryDeductible && extensionDays > 0)
+                            ? { increment: extensionDays }
+                            : undefined
                 }
             });
 
@@ -559,6 +595,17 @@ async function applyDiscount(req, res, next) {
             return res.status(400).json({ error: 'Calculated discount must be greater than 0' });
         }
 
+        const effectiveDiscountPct = baseAmount > 0 ? Math.round((discountAmount / baseAmount) * 10000) / 100 : 0;
+        const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
+        if (effectiveDiscountPct > maxAllowedDiscountPct) {
+            return res.status(403).json({
+                error:
+                    maxAllowedDiscountPct <= 0
+                        ? 'Your role does not have permission to apply discounts.'
+                        : `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(maxAllowedDiscountPct)}%). Please request a role with higher discount permission.`
+            });
+        }
+
         const orderCustomer = await prisma.customer.findUnique({
             where: { id: order.customerId },
             include: { branch: true }
@@ -651,11 +698,22 @@ async function toggleOrderOnlineApproval(req, res, next) {
  *  - Active invoice ranges on the sub-branch OR on its parent organization (e.g. Org range 100-150) are validated.
  *  - If no active range exists and invoiceNumberRequired is false, invoice number is not required.
  */
-async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYear, invoiceId, isCredit = false, checkPaidOnlyDuplicate = false }) {
+async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYear, invoiceId, isCredit = false, checkPaidOnlyDuplicate = false, skipInvoiceRequirement = false }) {
     const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
     await ensureFinanceSchemaOnce(prisma);
 
     const hasInvoiceId = invoiceId !== undefined && invoiceId !== null && String(invoiceId).trim() !== '';
+    if (skipInvoiceRequirement && !hasInvoiceId) {
+        return {
+            ok: true,
+            hasInvoiceId: false,
+            invoiceId: null,
+            invoiceNumber: null,
+            matchedRange: null,
+            isInvoiceRequired: false,
+            activeRanges: []
+        };
+    }
     const rawInvoiceStr = hasInvoiceId ? String(invoiceId).trim() : '';
     const invNum = hasInvoiceId ? Number(rawInvoiceStr) : null;
     if (hasInvoiceId && (isNaN(invNum) || !isFinite(invNum))) {
@@ -970,23 +1028,6 @@ async function renewSubscription(req, res, next) {
         const fiscalYear = await resolveActiveFiscalYear(prisma, req.ispId, fiscalYearId);
         if (!fiscalYear) return res.status(400).json({ error: 'Select the fiscal year that is active for the current date' });
 
-        const paymentMethod = (!isCredit && paymentMethodId) ? await prisma.billingPaymentMethod.findFirst({
-            where: { id: Number(paymentMethodId), ispId: req.ispId, isEnabled: true }
-        }) : null;
-        if (!isCredit && !paymentMethod) return res.status(400).json({ error: 'Select an enabled payment method' });
-
-        const invValidation = await validateCustomerInvoiceNumber(prisma, {
-            ispId: req.ispId,
-            customer,
-            fiscalYear,
-            invoiceId,
-            isCredit,
-            checkPaidOnlyDuplicate: false
-        });
-        if (!invValidation.ok) {
-            return res.status(400).json({ error: invValidation.error });
-        }
-
         const newPackageAmount = pkgPrice.initialTotalWithTax !== null && pkgPrice.initialTotalWithTax !== undefined
             ? Number(pkgPrice.initialTotalWithTax)
             : Number(pkgPrice.price || 0);
@@ -1017,7 +1058,42 @@ async function renewSubscription(req, res, next) {
             }
         }
 
+        // Enforce role discount cap permissions (50% - 90% and 100% special permission)
+        if (!customer.isFree && discountAmount > 0 && baseAmount > 0) {
+            const effectiveDiscountPct = Math.round((discountAmount / baseAmount) * 10000) / 100;
+            const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
+            if (effectiveDiscountPct > maxAllowedDiscountPct) {
+                return res.status(403).json({
+                    error:
+                        maxAllowedDiscountPct <= 0
+                            ? 'Your role does not have permission to apply discounts.'
+                            : `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(maxAllowedDiscountPct)}%). Please ask an administrator to grant higher discount permission.`
+                });
+            }
+        }
+
         const expectedAmount = Math.max(0, Math.round((baseAmount - discountAmount) * 100) / 100);
+        const isZeroCharge = Boolean(customer.isFree) || (baseAmount > 0 && expectedAmount === 0);
+
+        const paymentMethod = (!isCredit && paymentMethodId) ? await prisma.billingPaymentMethod.findFirst({
+            where: { id: Number(paymentMethodId), ispId: req.ispId, isEnabled: true }
+        }) : null;
+        if (!isCredit && !isZeroCharge && !paymentMethod) {
+            return res.status(400).json({ error: 'Select an enabled payment method' });
+        }
+
+        const invValidation = await validateCustomerInvoiceNumber(prisma, {
+            ispId: req.ispId,
+            customer,
+            fiscalYear,
+            invoiceId: isZeroCharge ? null : invoiceId,
+            isCredit,
+            checkPaidOnlyDuplicate: false,
+            skipInvoiceRequirement: isZeroCharge
+        });
+        if (!invValidation.ok) {
+            return res.status(400).json({ error: invValidation.error });
+        }
 
         // Amount validation
         if (amount !== undefined && amount !== null) {
@@ -1122,10 +1198,10 @@ async function renewSubscription(req, res, next) {
                     totalAmount: amount !== undefined ? Number(amount) : expectedAmount,
                     isPaid: !isCredit,
                     isActive: true,
-                    invoiceId: !isCredit && invoiceId ? String(invoiceId) : null,
-                    paymentId: isCredit ? 'CREDIT' : paymentMethod.code,
+                    invoiceId: !isCredit && !isZeroCharge && invoiceId ? String(invoiceId) : null,
+                    paymentId: isCredit ? 'CREDIT' : (paymentMethod ? paymentMethod.code : (customer.isFree ? 'FREE' : 'DISCOUNT_100')),
                     fiscalYearId: fiscalYear.id,
-                    paymentMethodId: isCredit ? null : paymentMethod.id,
+                    paymentMethodId: isCredit ? null : (paymentMethod ? paymentMethod.id : null),
                     updatedAt: new Date(),
                     items: {
                         create: orderItems.map(i => ({

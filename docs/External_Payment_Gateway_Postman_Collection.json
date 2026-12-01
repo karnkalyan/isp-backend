@@ -1,0 +1,353 @@
+{
+  "info": {
+    "name": "External Online Payment Gateway API (Unified Multi-Credential)",
+    "description": "Ready-to-import Postman v2.1 Collection for testing the Unified Multi-Credential External Payment Gateway API (/api/paymentgateway/*).\n\nAll external payment gateways use the SAME URLs. The credential username (created in Portal -> Settings -> Payment Gateways) automatically maps to the creator's ISP ID.\n\nQuick Test Steps:\n1. Set collection variables: base_url, username, password, customer_username.\n2. Run '1. Get Access Token' -> auto-saves {{access_token}} and {{refresh_token}}.\n3. Run '2. Customer Inquiry' -> returns customer details & all isOnline packages, auto-saves {{package_id}} and {{amount}}.\n4. Run '3. Initiate Payment / Recharge Session' -> auto-saves {{request_id}} and {{reference_code}}.\n5. Run '4. Confirm & Validate Payment' -> completes recharge/renewal and syncs RADIUS + accounting.\n6. Run '6. Validate / Check Transaction Status' -> verifies completed transaction.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "https://cms.arrownet.com.np"
+    },
+    {
+      "key": "username",
+      "value": "REPLACE_WITH_GATEWAY_USERNAME"
+    },
+    {
+      "key": "password",
+      "value": "REPLACE_WITH_GATEWAY_PASSWORD"
+    },
+    {
+      "key": "client_secret",
+      "value": ""
+    },
+    {
+      "key": "access_token",
+      "value": ""
+    },
+    {
+      "key": "refresh_token",
+      "value": ""
+    },
+    {
+      "key": "customer_username",
+      "value": "REPLACE_WITH_CUSTOMER_PPPOE_USERNAME"
+    },
+    {
+      "key": "package_id",
+      "value": ""
+    },
+    {
+      "key": "amount",
+      "value": ""
+    },
+    {
+      "key": "payment_mode",
+      "value": "EXTERNAL"
+    },
+    {
+      "key": "request_id",
+      "value": ""
+    },
+    {
+      "key": "reference_code",
+      "value": "TXN-TEST-0001"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Get Access Token (Auto ISP Resolve)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const res = pm.response.json();",
+              "pm.test('Access token issued (200)', function () {",
+              "  pm.response.to.have.status(200);",
+              "  pm.expect(res.access_token).to.be.a('string');",
+              "});",
+              "if (res.access_token) pm.collectionVariables.set('access_token', res.access_token);",
+              "if (res.refresh_token) pm.collectionVariables.set('refresh_token', res.refresh_token);",
+              "if (res.payment_mode) pm.collectionVariables.set('payment_mode', res.payment_mode);"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"grant_type\": \"password\",\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/paymentgateway/access-token",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "paymentgateway",
+            "access-token"
+          ]
+        }
+      }
+    },
+    {
+      "name": "1b. Refresh Access Token",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const res = pm.response.json();",
+              "if (res.access_token) pm.collectionVariables.set('access_token', res.access_token);",
+              "if (res.refresh_token) pm.collectionVariables.set('refresh_token', res.refresh_token);"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"grant_type\": \"refresh_token\",\n  \"refresh_token\": \"{{refresh_token}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/paymentgateway/access-token",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "paymentgateway",
+            "access-token"
+          ]
+        }
+      }
+    },
+    {
+      "name": "2. Customer Inquiry (Returns Online Packages for Auto-Resolved ISP)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const res = pm.response.json();",
+              "pm.test('Customer inquiry succeeded', function () {",
+              "  pm.response.to.have.status(200);",
+              "});",
+              "const pkgs = res.available_packages || res.packages || (res.properties && res.properties.available_packages) || [];",
+              "if (pkgs.length > 0) {",
+              "  pm.collectionVariables.set('package_id', String(pkgs[0].package_id || pkgs[0].id || ''));",
+              "  pm.collectionVariables.set('amount', String(pkgs[0].price || pkgs[0].amount || res.amount || ''));",
+              "} else if (res.amount !== undefined) {",
+              "  pm.collectionVariables.set('amount', String(res.amount));",
+              "}"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{access_token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"username\": \"{{customer_username}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/paymentgateway/inquiry",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "paymentgateway",
+            "inquiry"
+          ]
+        }
+      }
+    },
+    {
+      "name": "3. Initiate Payment / Recharge Session",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const res = pm.response.json();",
+              "pm.test('Payment session initiated (201)', function () {",
+              "  pm.response.to.have.status(201);",
+              "  pm.expect(res.request_id).to.be.a('string');",
+              "});",
+              "if (res.request_id) pm.collectionVariables.set('request_id', res.request_id);",
+              "if (res.amount !== undefined) pm.collectionVariables.set('amount', String(res.amount));",
+              "pm.collectionVariables.set('reference_code', 'TXN-' + Date.now());"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{access_token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"username\": \"{{customer_username}}\",\n  \"package_id\": \"{{package_id}}\",\n  \"payment_mode\": \"{{payment_mode}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/paymentgateway/initiate",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "paymentgateway",
+            "initiate"
+          ]
+        }
+      }
+    },
+    {
+      "name": "4. Confirm & Validate Payment (Execute Recharge / Renew)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const res = pm.response.json();",
+              "pm.test('Payment confirmed & subscription renewed', function () {",
+              "  pm.response.to.have.status(200);",
+              "  pm.expect(Number(res.response_code)).to.eql(0);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{access_token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"request_id\": \"{{request_id}}\",\n  \"reference_code\": \"{{reference_code}}\",\n  \"amount\": \"{{amount}}\",\n  \"payment_mode\": \"{{payment_mode}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/paymentgateway/confirm",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "paymentgateway",
+            "confirm"
+          ]
+        }
+      }
+    },
+    {
+      "name": "5. Direct One-Step Recharge / Renew (Without Initiate)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{access_token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"username\": \"{{customer_username}}\",\n  \"package_id\": \"{{package_id}}\",\n  \"amount\": \"{{amount}}\",\n  \"reference_code\": \"DIRECT-{{$timestamp}}\",\n  \"payment_mode\": \"{{payment_mode}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/paymentgateway/recharge",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "paymentgateway",
+            "recharge"
+          ]
+        }
+      }
+    },
+    {
+      "name": "6. Validate / Check Transaction Status",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{access_token}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"request_id\": \"{{request_id}}\",\n  \"reference_code\": \"{{reference_code}}\"\n}"
+        },
+        "url": {
+          "raw": "{{base_url}}/api/paymentgateway/validate",
+          "host": [
+            "{{base_url}}"
+          ],
+          "path": [
+            "api",
+            "paymentgateway",
+            "validate"
+          ]
+        }
+      }
+    }
+  ]
+}

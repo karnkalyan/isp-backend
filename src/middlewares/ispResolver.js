@@ -55,6 +55,17 @@ function ispResolver(prisma) {
                 return next();
               }
 
+              try {
+                const pgRows = await prisma.$queryRawUnsafe(
+                  'SELECT ispId FROM `payment_gateway_credentials` WHERE username = ? LIMIT 1',
+                  cleanUser
+                );
+                if (pgRows?.[0]?.ispId) {
+                  req.ispId = Number(pgRows[0].ispId);
+                  return next();
+                }
+              } catch (_) {}
+
               if (prisma?.externalPaymentConfiguration) {
                 const config = await prisma.externalPaymentConfiguration.findFirst({
                   where: { username: cleanUser, isActive: true },
@@ -81,6 +92,18 @@ function ispResolver(prisma) {
           req.ispId = Number(match[1]);
           return next();
         }
+
+        // Check database for multi-credential external payment gateway user
+        try {
+          const pgRows = await prisma.$queryRawUnsafe(
+            'SELECT ispId FROM `payment_gateway_credentials` WHERE username = ? LIMIT 1',
+            cleanUser
+          );
+          if (pgRows?.[0]?.ispId) {
+            req.ispId = Number(pgRows[0].ispId);
+            return next();
+          }
+        } catch (_) {}
 
         // Check database for external payment configuration
         if (prisma?.externalPaymentConfiguration) {
