@@ -368,6 +368,19 @@ function isTaxLineItem(name = '') {
     return cleaned === 'taxes & vat' || cleaned === 'tax & vat' || cleaned === 'vat' || cleaned === 'tax' || cleaned === 'taxes' || /^taxes\s*&\s*vat/i.test(cleaned);
 }
 
+function isCancelAuditLineItem(item) {
+    if (!item) return false;
+    return String(item.referenceId || '').trim().toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(item.itemName || '').trim());
+}
+
+function isNonTaxableAdjustmentItem(item, matchedCharge, hasPackageCharges) {
+    const ref = String(item?.referenceId || '').trim().toUpperCase();
+    if (ref === 'ADJUSTMENT') return true;
+    // Extra manual adjustment added to a package invoice (no matching package charge and no package referenceId) should NOT be taxed
+    if (hasPackageCharges && !matchedCharge && !ref && Number(item?.itemPrice || 0) > 0) return true;
+    return false;
+}
+
 async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
     const orderRecord = await tx.customerOrderManagement.findUnique({
         where: { id: orderId },
@@ -408,7 +421,8 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
             }
         }
 
-        const nonTaxItems = allItems.filter((item) => !isTaxLineItem(item.itemName));
+        const nonTaxItems = allItems.filter((item) => !isTaxLineItem(item.itemName) && !isCancelAuditLineItem(item));
+        const hasPackageCharges = chargeByRef.size > 0 || chargeByName.size > 0;
         let itemsSubtotal = 0;
         let tscAmount = 0;
         let taxableBase = 0;
@@ -423,10 +437,13 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
                 || chargeByName.get(nameKey)
                 || Array.from(chargeByName.values()).find(c => nameKey.startsWith(String(c.name || '').trim().toLowerCase()));
 
-            const isTaxable = matchedCharge ? matchedCharge.isTaxable !== false : true;
-            const isTscApplicable = matchedCharge
-                ? matchedCharge.isTscApplicable === true
-                : (price > 0 && /internet/i.test(String(item.itemName || '')));
+            const nonTaxableAdj = isNonTaxableAdjustmentItem(item, matchedCharge, hasPackageCharges);
+            const isTaxable = nonTaxableAdj ? false : (matchedCharge ? matchedCharge.isTaxable !== false : true);
+            const isTscApplicable = nonTaxableAdj
+                ? false
+                : (matchedCharge
+                    ? matchedCharge.isTscApplicable === true
+                    : (price > 0 && /internet/i.test(String(item.itemName || ''))));
 
             const itemTsc = isTscApplicable && price > 0 ? price * (tscRate / 100) : 0;
             tscAmount += itemTsc;
@@ -828,13 +845,18 @@ async function addAdjustmentItem(req, res, next) {
         }
 
         if (order.isPaid) return res.status(400).json({ error: 'Cannot add adjustment to a paid invoice.' });
+        if (!order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED') {
+            return res.status(400).json({ error: 'Cannot adjust a cancelled invoice.' });
+        }
 
+        const parsedPrice = Math.round(parseFloat(itemPrice) * 100) / 100;
         const updatedOrder = await prisma.$transaction(async (tx) => {
             await tx.orderDetail.create({
                 data: {
                     orderId: order.id,
                     itemName,
-                    itemPrice: Math.round(parseFloat(itemPrice) * 100) / 100
+                    referenceId: isTaxLineItem(itemName) ? null : (parsedPrice < 0 ? 'DISCOUNT' : 'ADJUSTMENT'),
+                    itemPrice: parsedPrice
                 }
             });
 
@@ -844,6 +866,225 @@ async function addAdjustmentItem(req, res, next) {
         });
 
         res.json(updatedOrder);
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Cancel an invoice (paid or unpaid) with special permission `finance_cancel_invoice`:
+ * - Marks the order cancelled (`isActive: false`, `isPaid: false`, `paymentId: 'CANCELLED'`)
+ * - Optionally releases the invoice number (`releaseInvoiceNumber: true`) so the branch can reuse it on next recharge
+ * - Reverses the customer's subscription expiry date back to the previous expiry date & syncs RADIUS
+ */
+async function cancelInvoice(req, res, next) {
+    const prisma = req.prisma;
+    const orderId = Number(req.params.orderId || req.body.orderId);
+    const { reason, releaseInvoiceNumber = true } = req.body || {};
+
+    if (!orderId || isNaN(orderId)) {
+        return res.status(400).json({ error: 'Valid orderId is required' });
+    }
+
+    try {
+        const branchFilter = req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {};
+        const order = await prisma.customerOrderManagement.findFirst({
+            where: {
+                id: orderId,
+                isDeleted: false,
+                customer: {
+                    ispId: req.ispId,
+                    ...branchFilter
+                }
+            },
+            include: {
+                customer: {
+                    include: {
+                        connectionUsers: { where: { isDeleted: false } }
+                    }
+                },
+                subscription: true,
+                items: true
+            }
+        });
+
+        if (!order) return res.status(404).json({ error: 'Invoice not found or access denied' });
+        if (!order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED') {
+            return res.status(400).json({ error: 'This invoice is already cancelled' });
+        }
+
+        const shouldReleaseInvoice = releaseInvoiceNumber === true || releaseInvoiceNumber === 'true';
+        const originalInvoiceId = order.invoiceId ? String(order.invoiceId).trim() : null;
+        const originalFiscalYearId = order.fiscalYearId || null;
+        const cleanReason = String(reason || '').trim() || 'Cancelled by administrator';
+
+        const result = await prisma.$transaction(async (tx) => {
+            const invoiceStatusTag = originalInvoiceId
+                ? (shouldReleaseInvoice ? `Invoice #${originalInvoiceId} freed for reuse` : `Invoice #${originalInvoiceId} voided`)
+                : 'No invoice number';
+            const cancelNote = `CANCELLED: ${cleanReason} (${invoiceStatusTag})`;
+
+            // 1. Mark order cancelled; clear invoiceId if releasing for branch reuse
+            const cancelledOrder = await tx.customerOrderManagement.update({
+                where: { id: order.id },
+                data: {
+                    isActive: false,
+                    isPaid: false,
+                    approvedForOnlinePayment: false,
+                    paymentId: 'CANCELLED',
+                    ...(shouldReleaseInvoice ? { invoiceId: null } : {}),
+                    updatedAt: new Date()
+                }
+            });
+
+            await tx.orderDetail.create({
+                data: {
+                    orderId: order.id,
+                    itemName: cancelNote,
+                    referenceId: 'CANCELLED',
+                    itemPrice: 0
+                }
+            });
+
+            // 2. If invoice number was released and was the latest issued in BranchInvoiceRange, roll `current` back by 1
+            if (shouldReleaseInvoice && originalInvoiceId && originalFiscalYearId) {
+                const invNum = Number(originalInvoiceId);
+                if (!isNaN(invNum) && isFinite(invNum)) {
+                    const candidateBranchIds = Array.from(
+                        new Set([order.customer?.subBranchId, order.customer?.branchId].filter(Boolean).map(Number))
+                    );
+                    if (candidateBranchIds.length > 0) {
+                        const range = await tx.branchInvoiceRange.findFirst({
+                            where: {
+                                branchId: { in: candidateBranchIds },
+                                fiscalYearId: Number(originalFiscalYearId),
+                                isActive: true,
+                                rangeStart: { lte: invNum },
+                                rangeEnd: { gte: invNum }
+                            }
+                        });
+                        if (range && Number(range.current) === invNum + 1) {
+                            await tx.branchInvoiceRange.update({
+                                where: { id: range.id },
+                                data: { current: invNum, updatedAt: new Date() }
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. Reverse subscription expiration date back to previous state
+            const allSubs = await tx.customerSubscription.findMany({
+                where: { customerId: order.customerId },
+                orderBy: [{ id: 'desc' }]
+            });
+            const otherActiveOrders = await tx.customerOrderManagement.findMany({
+                where: {
+                    customerId: order.customerId,
+                    id: { not: order.id },
+                    isActive: true,
+                    isDeleted: false
+                },
+                orderBy: [{ id: 'desc' }]
+            });
+            const otherPaidOrdersCount = otherActiveOrders.filter(o => o.isPaid).length;
+
+            let previousExpiryBeforeCancel = order.subscription?.planEnd || order.packageEnd || null;
+            let revertedExpiryDate = null;
+
+            const orderSub = allSubs.find(s => s.id === order.subscriptionId) || null;
+            const prevSub = allSubs.find(s => s.id !== order.subscriptionId) || null;
+
+            if (orderSub && prevSub) {
+                // Case A: Renewal/recharge created a new CustomerSubscription row -> deactivate it and reactivate previous subscription
+                if (orderSub.isActive) {
+                    await tx.customerSubscription.update({
+                        where: { id: orderSub.id },
+                        data: { isActive: false, isInvoicing: false }
+                    });
+                    await tx.customerSubscription.update({
+                        where: { id: prevSub.id },
+                        data: { isActive: true }
+                    });
+                    revertedExpiryDate = prevSub.planEnd;
+
+                    const customerUpdateData = {
+                        ...(prevSub.package ? { subscribedPkgId: prevSub.package, assignedPkg: prevSub.package } : {}),
+                        ...(otherPaidOrdersCount === 0 && prevSub.isTrial ? { isRechargeable: false } : {})
+                    };
+                    if (Object.keys(customerUpdateData).length > 0) {
+                        await tx.customer.update({
+                            where: { id: order.customerId },
+                            data: customerUpdateData
+                        });
+                    }
+                }
+            } else if (orderSub) {
+                // Case B: Single subscription row was extended in-place (e.g. via payOrder)
+                const prevActiveOrder = otherActiveOrders[0] || null;
+                if (prevActiveOrder && prevActiveOrder.packageEnd) {
+                    await tx.customerSubscription.update({
+                        where: { id: orderSub.id },
+                        data: {
+                            planStart: prevActiveOrder.packageStart,
+                            planEnd: prevActiveOrder.packageEnd,
+                            ...(prevActiveOrder.package ? { package: prevActiveOrder.package } : {})
+                        }
+                    });
+                    revertedExpiryDate = prevActiveOrder.packageEnd;
+                } else if (order.isPaid && order.packageStart) {
+                    await tx.customerSubscription.update({
+                        where: { id: orderSub.id },
+                        data: {
+                            planEnd: order.packageStart,
+                            isTrial: otherPaidOrdersCount === 0 ? true : orderSub.isTrial
+                        }
+                    });
+                    revertedExpiryDate = order.packageStart;
+                    if (otherPaidOrdersCount === 0) {
+                        await tx.customer.update({
+                            where: { id: order.customerId },
+                            data: { isRechargeable: false }
+                        });
+                    }
+                }
+            }
+
+            await logAudit(tx, req.user?.id, 'INVOICE_CANCELLED', {
+                orderId: order.id,
+                customerId: order.customerId,
+                originalInvoiceId,
+                releaseInvoiceNumber: shouldReleaseInvoice,
+                reason: cleanReason,
+                previousExpiryBeforeCancel,
+                revertedExpiryDate
+            }, req);
+
+            return {
+                cancelledOrder,
+                originalInvoiceId,
+                releasedInvoiceNumber: shouldReleaseInvoice ? originalInvoiceId : null,
+                revertedExpiryDate,
+                cancelNote
+            };
+        });
+
+        // 4. Sync reversed expiry date to RADIUS if changed
+        if (result.revertedExpiryDate) {
+            const pppUsers = (order.customer?.connectionUsers || []).map(cu => cu.username).filter(Boolean);
+            if (pppUsers.length > 0) {
+                await syncRadiusExpirationAndDisconnect(req.ispId, pppUsers, result.revertedExpiryDate, 'invoice cancellation expiry reversal');
+            }
+        }
+
+        res.json({
+            success: true,
+            orderId: order.id,
+            originalInvoiceId: result.originalInvoiceId,
+            releasedInvoiceNumber: result.releasedInvoiceNumber,
+            revertedExpiryDate: result.revertedExpiryDate,
+            cancelNote: result.cancelNote
+        });
     } catch (err) {
         next(err);
     }
@@ -1851,12 +2092,17 @@ async function listInvoices(req, res, next) {
 
         if (status === 'paid') {
             where.isPaid = true;
+            where.isActive = true;
         } else if (status === 'pending') {
             where.isPaid = false;
+            where.isActive = true;
             where.packageEnd = { gte: new Date() };
         } else if (status === 'overdue') {
             where.isPaid = false;
+            where.isActive = true;
             where.packageEnd = { lt: new Date() };
+        } else if (status === 'cancelled') {
+            where.OR = [{ isActive: false }, { paymentId: 'CANCELLED' }];
         }
 
         if (search) {
@@ -2014,9 +2260,13 @@ async function listInvoices(req, res, next) {
                     };
                 });
 
+            const isCancelled = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
+            const cancelDetail = (order.items || []).find(it => isCancelAuditLineItem(it));
+
             return {
                 id: order.id,
                 invoiceId: order.invoiceId || `INV-${order.id.toString().padStart(4, '0')}`,
+                rawInvoiceId: order.invoiceId || null,
                 customer: customerName,
                 customerEmail: order.customer?.lead?.email || '',
                 customerPhone: order.customer?.lead?.phoneNumber || '',
@@ -2028,14 +2278,16 @@ async function listInvoices(req, res, next) {
                 packageStart: formatADDate(order.packageStart),
                 packageEnd: formatADDate(order.packageEnd),
                 amount: order.totalAmount,
-                status: order.isPaid ? 'paid' : (new Date(order.packageEnd) < new Date() ? 'overdue' : 'pending'),
+                status: isCancelled ? 'cancelled' : (order.isPaid ? 'paid' : (new Date(order.packageEnd) < new Date() ? 'overdue' : 'pending')),
+                isCancelled,
+                cancelNote: cancelDetail?.itemName || null,
                 packageName: order.packagePrice?.packageName || 'Package Renewal',
                 planName: order.packagePrice?.packagePlanDetails?.planName || 'Package Plan',
                 downSpeed: order.packagePrice?.packagePlanDetails?.downSpeed || null,
                 upSpeed: order.packagePrice?.packagePlanDetails?.upSpeed || null,
                 packageDuration: order.packagePrice?.packageDuration || '',
                 isTscApplicable: order.packagePrice?.isTscApplicable || false,
-                paymentMethod: order.isPaid ? (paymentMethodById.get(order.paymentMethodId)?.name || order.paymentId || 'Payment') : null,
+                paymentMethod: isCancelled ? 'Cancelled' : (order.isPaid ? (paymentMethodById.get(order.paymentMethodId)?.name || order.paymentId || 'Payment') : null),
                 paymentMethodId: order.paymentMethodId || null,
                 paymentTransactionCode: esewaPayment ? (esewaPayment.eSewaTransactionCode || esewaPayment.referenceCode) : null,
                 paymentReferenceCode: esewaPayment ? esewaPayment.referenceCode : null,
@@ -2695,6 +2947,7 @@ module.exports = {
     toggleOrderOnlineApproval,
     recalculateOrder,
     updateCustomerDropWire,
+    cancelInvoice,
     applyDiscount,
     payOrder,
     renewSubscription,

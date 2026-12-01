@@ -370,6 +370,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'finance_disable_remove_invoice_rows', menuName: 'special_finance', legacy: [] },
   { name: 'finance_adjust_amount', menuName: 'special_finance', legacy: ['billing_update'] },
   { name: 'finance_approve_for_gateway', menuName: 'special_finance', legacy: ['billing_update'] },
+  { name: 'finance_cancel_invoice', menuName: 'special_finance', legacy: [] },
   { name: 'finance_add_payouts', menuName: 'special_finance', legacy: ['billing_update'] },
   { name: 'finance_approve_payouts', menuName: 'special_finance', legacy: ['billing_update'] },
   { name: 'finance_delete_payouts', menuName: 'special_finance', legacy: ['billing_delete'] },

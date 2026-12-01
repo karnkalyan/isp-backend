@@ -3284,7 +3284,7 @@ async function getCustomerById(req, res, next) {
         branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
         subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
         orders: {
-          where: { isActive: true, isDeleted: false },
+          where: { isDeleted: false },
           include: { items: true, packagePrice: { include: { packagePlanDetails: true } } },
           orderBy: { orderDate: 'desc' }
         },
@@ -3318,7 +3318,8 @@ async function getCustomerById(req, res, next) {
     }
     const firstOrderIdByPackage = new Map();
     for (const order of customer.orders || []) {
-      if (!order.package || Number(order.totalAmount || 0) <= 0) continue;
+      const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
+      if (isCancelledOrder || !order.package || Number(order.totalAmount || 0) <= 0) continue;
       const current = firstOrderIdByPackage.get(order.package);
       if (current === undefined || order.id < current) firstOrderIdByPackage.set(order.package, order.id);
     }
@@ -3331,8 +3332,10 @@ async function getCustomerById(req, res, next) {
     let tscRateForHeal = null;
     const mappedOrders = [];
     for (const order of (customer.orders || [])) {
-      const isTrialOrder = Number(order.totalAmount || 0) === 0;
-      const isRenewalOrder = !isTrialOrder && firstOrderIdByPackage.has(order.package) && order.id !== firstOrderIdByPackage.get(order.package);
+      const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
+      const cancelDetailItem = (order.items || []).find(it => String(it.referenceId || '').toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(it.itemName || '')));
+      const isTrialOrder = !isCancelledOrder && Number(order.totalAmount || 0) === 0;
+      const isRenewalOrder = !isCancelledOrder && !isTrialOrder && firstOrderIdByPackage.has(order.package) && order.id !== firstOrderIdByPackage.get(order.package);
       const customPrices = order.packagePrice?.addonPricesJson
         ? (typeof order.packagePrice.addonPricesJson === 'string' ? JSON.parse(order.packagePrice.addonPricesJson) : order.packagePrice.addonPricesJson)
         : {};
@@ -3357,7 +3360,7 @@ async function getCustomerById(req, res, next) {
       // (a) only saved a single legacy package summary row, OR
       // (b) saved package items without Taxes & VAT (causing totalAmount mismatch like 12656.25 vs 18613.25), OR
       // (c) point to an older package after the customer's subscribedPkgId was changed before payment.
-      if (!order.isPaid && !isTrialOrder && !isRenewalOrder && !customer.isFree) {
+      if (!isCancelledOrder && !order.isPaid && !isTrialOrder && !isRenewalOrder && !customer.isFree) {
         const nonTaxItems = (order.items || []).filter(it => !isTaxItemName(it.itemName));
         const hasTaxRow = (order.items || []).some(it => isTaxItemName(it.itemName));
         const hasManualDiscount = nonTaxItems.some(it => Number(it.itemPrice || 0) < 0);
@@ -3469,6 +3472,8 @@ async function getCustomerById(req, res, next) {
 
       mappedOrders.push({
         ...hydratedOrder,
+        isCancelled: isCancelledOrder,
+        cancelNote: cancelDetailItem?.itemName || null,
         isTrialOrder,
         isRenewalOrder,
         packageItems
@@ -3590,7 +3595,7 @@ async function getCustomerByPhoneNumber(req, res, next) {
           orderBy: { createdAt: 'desc' }
         },
         orders: {
-          where: { isActive: true, isDeleted: false },
+          where: { isDeleted: false },
           include: { items: true, packagePrice: { include: { packagePlanDetails: true } } },
           orderBy: { orderDate: 'desc' }
         },
