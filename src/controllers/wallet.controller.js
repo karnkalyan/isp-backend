@@ -1,0 +1,669 @@
+const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+const { logAudit } = require('../utils/auditLogger');
+
+const DEFAULT_WALLET_PAYMENT_METHODS = [
+  { code: 'CASH', name: 'Cash' },
+  { code: 'BANK_TRANSFER', name: 'Bank Transfer' },
+  { code: 'CHEQUE', name: 'Cheque' },
+  { code: 'ESEWA', name: 'eSewa' },
+  { code: 'KHALTI', name: 'Khalti' },
+  { code: 'CONNECTIPS', name: 'connectIPS' },
+  { code: 'FONEPAY', name: 'Fonepay' },
+  { code: 'INTERNAL_TRANSFER', name: 'Internal Wallet Transfer' }
+];
+
+function isAdminOrFinanceGlobal(req) {
+  const role = String(req.user?.role || '').toLowerCase();
+  const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+  if (
+    role === 'administrator' ||
+    role === 'admin' ||
+    role === 'super admin' ||
+    role === 'superadmin' ||
+    role === 'isp_admin' ||
+    role === 'isp admin' ||
+    role === 'global manager' ||
+    role.startsWith('global ')
+  ) {
+    return true;
+  }
+  return (
+    perms.includes('nav_finance_company_wallet') ||
+    perms.includes('finance_add_payouts') ||
+    perms.includes('billing_update')
+  ) && !req.branchId;
+}
+
+function roundMoney(val) {
+  return Math.round(Number(val || 0) * 100) / 100;
+}
+
+async function getUserBranchScopeIds(prisma, req) {
+  if (!req.branchId) return null; // Global access
+  const ispId = Number(req.ispId);
+  const directIds = new Set();
+  if (req.user?.branchId) directIds.add(Number(req.user.branchId));
+  if (req.selectedBranchId) directIds.add(Number(req.selectedBranchId));
+  if (Array.isArray(req.user?.userBranches)) {
+    req.user.userBranches.forEach((ub) => {
+      if (ub?.branchId) directIds.add(Number(ub.branchId));
+    });
+  }
+  const allBranches = await prisma.branch.findMany({
+    where: { ispId, isDeleted: false },
+    select: { id: true, parentId: true }
+  });
+  const allowed = new Set(directIds);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const b of allBranches) {
+      if (b.parentId && allowed.has(b.parentId) && !allowed.has(b.id)) {
+        allowed.add(b.id);
+        changed = true;
+      }
+    }
+  }
+  return allowed;
+}
+
+/**
+ * GET /wallet/summary
+ * Returns Company Main Account balance, Organization wallets, Sub-Branch wallets, and payment methods.
+ */
+async function getWalletSummary(req, res, next) {
+  const prisma = req.prisma;
+  const ispId = Number(req.ispId);
+
+  try {
+    await ensureFinanceSchemaOnce(prisma);
+    const isGlobal = !req.branchId;
+    const allowedBranchIds = await getUserBranchScopeIds(prisma, req);
+
+    const [ispRows, branchRows, paymentMethodRows, aggRows] = await Promise.all([
+      prisma.$queryRawUnsafe(
+        'SELECT id, companyName, walletBalance FROM `ISP` WHERE id = ? LIMIT 1',
+        ispId
+      ),
+      prisma.$queryRawUnsafe(
+        'SELECT id, name, code, parentId, walletBalance, isActive, invoiceNumberRequired FROM `branches` WHERE ispId = ? AND isDeleted = 0 ORDER BY name ASC',
+        ispId
+      ),
+      prisma.billingPaymentMethod.findMany({
+        where: { ispId, isEnabled: true },
+        select: { id: true, code: true, name: true },
+        orderBy: { name: 'asc' }
+      }).catch(() => []),
+      prisma.$queryRawUnsafe(
+        `SELECT transactionType, COALESCE(SUM(amount), 0) AS totalAmount, COUNT(*) AS txCount
+         FROM \`wallet_transactions\`
+         WHERE ispId = ?
+         GROUP BY transactionType`,
+        ispId
+      ).catch(() => [])
+    ]);
+
+    const company = ispRows?.[0] || { id: ispId, companyName: 'Company', walletBalance: 0 };
+    const allBranches = (Array.isArray(branchRows) ? branchRows : []).map((b) => ({
+      id: Number(b.id),
+      name: b.name,
+      code: b.code,
+      parentId: b.parentId ? Number(b.parentId) : null,
+      walletBalance: roundMoney(b.walletBalance),
+      isActive: Boolean(b.isActive),
+      invoiceNumberRequired: b.invoiceNumberRequired !== 0 && b.invoiceNumberRequired !== false
+    }));
+
+    const branchById = new Map(allBranches.map((b) => [b.id, b]));
+    const visibleBranches = allowedBranchIds
+      ? allBranches.filter((b) => allowedBranchIds.has(b.id))
+      : allBranches;
+
+    const organizations = visibleBranches
+      .filter((b) => !b.parentId)
+      .map((org) => {
+        const subBranches = visibleBranches.filter((b) => b.parentId === org.id);
+        const subBranchesBalance = roundMoney(subBranches.reduce((s, sb) => s + sb.walletBalance, 0));
+        return {
+          ...org,
+          subBranchCount: subBranches.length,
+          subBranchesBalance,
+          subBranches
+        };
+      });
+
+    const subBranches = visibleBranches
+      .filter((b) => Boolean(b.parentId))
+      .map((sb) => {
+        const parent = branchById.get(sb.parentId);
+        return {
+          ...sb,
+          parentName: parent?.name || `Organization #${sb.parentId}`,
+          parentBalance: roundMoney(parent?.walletBalance || 0)
+        };
+      });
+
+    const statsByType = {};
+    for (const row of Array.isArray(aggRows) ? aggRows : []) {
+      statsByType[row.transactionType] = {
+        totalAmount: roundMoney(row.totalAmount),
+        count: Number(row.txCount || 0)
+      };
+    }
+
+    const totalOrganizationBalance = roundMoney(organizations.reduce((s, o) => s + o.walletBalance, 0));
+    const totalSubBranchBalance = roundMoney(subBranches.reduce((s, b) => s + b.walletBalance, 0));
+
+    // Merge ISP configured payment methods with standard wallet transfer methods
+    const methodMap = new Map();
+    DEFAULT_WALLET_PAYMENT_METHODS.forEach((m) => methodMap.set(m.code, m));
+    paymentMethodRows.forEach((m) => {
+      const code = String(m.code || '').toUpperCase();
+      if (code) methodMap.set(code, { code, name: m.name });
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        isGlobal,
+        canManageCompanyWallet: isAdminOrFinanceGlobal(req),
+        company: isGlobal
+          ? {
+              id: Number(company.id),
+              name: company.companyName,
+              walletBalance: roundMoney(company.walletBalance)
+            }
+          : null,
+        totals: {
+          companyBalance: isGlobal ? roundMoney(company.walletBalance) : null,
+          totalOrganizationBalance,
+          totalSubBranchBalance,
+          totalCompanyDeposited: isGlobal ? (statsByType.COMPANY_DEPOSIT?.totalAmount || 0) : null,
+          totalAllocatedToOrgs: isGlobal ? (statsByType.COMPANY_TO_ORG?.totalAmount || 0) : null,
+          totalTransferredToBranches: statsByType.ORG_TO_BRANCH?.totalAmount || 0
+        },
+        organizations,
+        subBranches,
+        paymentMethods: Array.from(methodMap.values())
+      }
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
+ * POST /wallet/company/deposit
+ * Add capital to the Company Main Account (Admin / Finance global users only).
+ */
+async function depositCompanyWallet(req, res, next) {
+  const prisma = req.prisma;
+  const ispId = Number(req.ispId);
+  const { amount, paymentMethod = 'BANK_TRANSFER', referenceNumber = null, notes = null } = req.body || {};
+
+  try {
+    await ensureFinanceSchemaOnce(prisma);
+    if (!isAdminOrFinanceGlobal(req)) {
+      return res.status(403).json({ error: 'Only Company Admin or Finance users can add funds to the Company Main Account.' });
+    }
+
+    const parsedAmount = roundMoney(amount);
+    if (isNaN(parsedAmount) || parsedAmount <= 0) {
+      return res.status(400).json({ error: 'Deposit amount must be greater than 0.' });
+    }
+
+    const methodCode = String(paymentMethod || 'BANK_TRANSFER').trim().toUpperCase().slice(0, 60);
+    const refStr = referenceNumber ? String(referenceNumber).trim().slice(0, 120) : null;
+    const notesStr = notes ? String(notes).trim() : null;
+    const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const ispRows = await tx.$queryRawUnsafe(
+        'SELECT id, companyName, walletBalance FROM `ISP` WHERE id = ? FOR UPDATE',
+        ispId
+      );
+      const isp = ispRows?.[0];
+      if (!isp) throw Object.assign(new Error('Company ISP record not found'), { statusCode: 404 });
+
+      const balanceBefore = roundMoney(isp.walletBalance);
+      const balanceAfter = roundMoney(balanceBefore + parsedAmount);
+
+      await tx.$executeRawUnsafe(
+        'UPDATE `ISP` SET walletBalance = ? WHERE id = ?',
+        balanceAfter,
+        ispId
+      );
+
+      await tx.$executeRawUnsafe(
+        `INSERT INTO \`wallet_transactions\`
+          (ispId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
+         VALUES (?, 'COMPANY_DEPOSIT', 'EXTERNAL', NULL, 'COMPANY', NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NOW(3))`,
+        ispId,
+        parsedAmount,
+        methodCode,
+        refStr,
+        notesStr,
+        balanceBefore,
+        balanceAfter,
+        req.user?.id || null,
+        performerName
+      );
+
+      return { companyName: isp.companyName, balanceBefore, balanceAfter, amount: parsedAmount };
+    });
+
+    await logAudit(prisma, req.user?.id, 'WALLET_COMPANY_DEPOSIT', {
+      amount: parsedAmount,
+      paymentMethod: methodCode,
+      referenceNumber: refStr,
+      notes: notesStr,
+      balanceAfter: result.balanceAfter
+    }, req).catch(() => {});
+
+    return res.status(201).json({
+      success: true,
+      message: `Added NPR ${parsedAmount.toLocaleString()} to Company Main Account.`,
+      data: result
+    });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    return next(err);
+  }
+}
+
+/**
+ * POST /wallet/transfer/organization
+ * Allocate funds from Company Main Account -> Parent Organization.
+ * Strictly validates that Company Main Account has sufficient balance and deducts from it.
+ */
+async function transferCompanyToOrganization(req, res, next) {
+  const prisma = req.prisma;
+  const ispId = Number(req.ispId);
+  const { organizationId, amount, paymentMethod = 'INTERNAL_TRANSFER', referenceNumber = null, notes = null } = req.body || {};
+
+  try {
+    await ensureFinanceSchemaOnce(prisma);
+    if (!isAdminOrFinanceGlobal(req)) {
+      return res.status(403).json({ error: 'Only Company Admin or Finance users can allocate funds to Organizations.' });
+    }
+
+    const orgId = Number(organizationId);
+    const parsedAmount = roundMoney(amount);
+    if (isNaN(orgId) || orgId <= 0) {
+      return res.status(400).json({ error: 'Valid target Organization is required.' });
+    }
+    if (isNaN(parsedAmount) || parsedAmount <= 0) {
+      return res.status(400).json({ error: 'Transfer amount must be greater than 0.' });
+    }
+
+    const methodCode = String(paymentMethod || 'INTERNAL_TRANSFER').trim().toUpperCase().slice(0, 60);
+    const refStr = referenceNumber ? String(referenceNumber).trim().slice(0, 120) : null;
+    const notesStr = notes ? String(notes).trim() : null;
+    const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const ispRows = await tx.$queryRawUnsafe(
+        'SELECT id, companyName, walletBalance FROM `ISP` WHERE id = ? FOR UPDATE',
+        ispId
+      );
+      const isp = ispRows?.[0];
+      if (!isp) throw Object.assign(new Error('Company account not found'), { statusCode: 404 });
+
+      const orgRows = await tx.$queryRawUnsafe(
+        'SELECT id, name, parentId, walletBalance FROM `branches` WHERE id = ? AND ispId = ? AND isDeleted = 0 FOR UPDATE',
+        orgId,
+        ispId
+      );
+      const org = orgRows?.[0];
+      if (!org) throw Object.assign(new Error('Target organization not found'), { statusCode: 404 });
+      if (org.parentId) {
+        throw Object.assign(
+          new Error(`"${org.name}" is a sub-branch, not a parent Organization. Use Branch Transfer to fund sub-branches from their parent organization.`),
+          { statusCode: 400 }
+        );
+      }
+
+      const companyBefore = roundMoney(isp.walletBalance);
+      if (companyBefore < parsedAmount) {
+        throw Object.assign(
+          new Error(`Insufficient Company Main Account balance. Available: NPR ${companyBefore.toLocaleString()}, Requested: NPR ${parsedAmount.toLocaleString()}.`),
+          { statusCode: 400 }
+        );
+      }
+
+      const companyAfter = roundMoney(companyBefore - parsedAmount);
+      const orgBefore = roundMoney(org.walletBalance);
+      const orgAfter = roundMoney(orgBefore + parsedAmount);
+
+      await tx.$executeRawUnsafe('UPDATE `ISP` SET walletBalance = ? WHERE id = ?', companyAfter, ispId);
+      await tx.$executeRawUnsafe('UPDATE `branches` SET walletBalance = ? WHERE id = ?', orgAfter, orgId);
+
+      await tx.$executeRawUnsafe(
+        `INSERT INTO \`wallet_transactions\`
+          (ispId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
+         VALUES (?, 'COMPANY_TO_ORG', 'COMPANY', NULL, 'ORGANIZATION', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))`,
+        ispId,
+        orgId,
+        parsedAmount,
+        methodCode,
+        refStr,
+        notesStr,
+        companyBefore,
+        companyAfter,
+        orgBefore,
+        orgAfter,
+        req.user?.id || null,
+        performerName
+      );
+
+      return {
+        organizationId: orgId,
+        organizationName: org.name,
+        amount: parsedAmount,
+        companyBalanceBefore: companyBefore,
+        companyBalanceAfter: companyAfter,
+        organizationBalanceBefore: orgBefore,
+        organizationBalanceAfter: orgAfter
+      };
+    });
+
+    await logAudit(prisma, req.user?.id, 'WALLET_COMPANY_TO_ORG', {
+      organizationId: orgId,
+      organizationName: result.organizationName,
+      amount: parsedAmount,
+      paymentMethod: methodCode,
+      referenceNumber: refStr,
+      notes: notesStr
+    }, req).catch(() => {});
+
+    return res.status(201).json({
+      success: true,
+      message: `Allocated NPR ${parsedAmount.toLocaleString()} from Company Main Account to ${result.organizationName}.`,
+      data: result
+    });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    return next(err);
+  }
+}
+
+/**
+ * POST /wallet/transfer/branch
+ * Transfer funds from Parent Organization -> Sub-Branch.
+ * Can be called by the Parent Organization user OR directly by Admin / Account Finance user.
+ * ALWAYS validates & deducts from the sub-branch's PARENT Organization wallet (NEVER from Company Main Account).
+ */
+async function transferOrganizationToBranch(req, res, next) {
+  const prisma = req.prisma;
+  const ispId = Number(req.ispId);
+  const { branchId, amount, paymentMethod = 'INTERNAL_TRANSFER', referenceNumber = null, notes = null } = req.body || {};
+
+  try {
+    await ensureFinanceSchemaOnce(prisma);
+
+    const targetBranchId = Number(branchId);
+    const parsedAmount = roundMoney(amount);
+    if (isNaN(targetBranchId) || targetBranchId <= 0) {
+      return res.status(400).json({ error: 'Valid target sub-branch is required.' });
+    }
+    if (isNaN(parsedAmount) || parsedAmount <= 0) {
+      return res.status(400).json({ error: 'Transfer amount must be greater than 0.' });
+    }
+
+    const allowedBranchIds = await getUserBranchScopeIds(prisma, req);
+    if (allowedBranchIds && !allowedBranchIds.has(targetBranchId)) {
+      return res.status(403).json({ error: 'You do not have permission to transfer funds to this branch.' });
+    }
+
+    const methodCode = String(paymentMethod || 'INTERNAL_TRANSFER').trim().toUpperCase().slice(0, 60);
+    const refStr = referenceNumber ? String(referenceNumber).trim().slice(0, 120) : null;
+    const notesStr = notes ? String(notes).trim() : null;
+    const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const subRows = await tx.$queryRawUnsafe(
+        'SELECT id, name, parentId, walletBalance FROM `branches` WHERE id = ? AND ispId = ? AND isDeleted = 0 FOR UPDATE',
+        targetBranchId,
+        ispId
+      );
+      const subBranch = subRows?.[0];
+      if (!subBranch) throw Object.assign(new Error('Target branch not found'), { statusCode: 404 });
+      if (!subBranch.parentId) {
+        throw Object.assign(
+          new Error(`"${subBranch.name}" is a top-level Organization. Allocate funds to it from the Company Main Account instead.`),
+          { statusCode: 400 }
+        );
+      }
+
+      const parentOrgId = Number(subBranch.parentId);
+      if (allowedBranchIds && !allowedBranchIds.has(parentOrgId)) {
+        throw Object.assign(
+          new Error('You must belong to the parent organization (or be a Global Admin/Finance user) to transfer funds to this sub-branch.'),
+          { statusCode: 403 }
+        );
+      }
+
+      const parentRows = await tx.$queryRawUnsafe(
+        'SELECT id, name, walletBalance FROM `branches` WHERE id = ? AND ispId = ? AND isDeleted = 0 FOR UPDATE',
+        parentOrgId,
+        ispId
+      );
+      const parentOrg = parentRows?.[0];
+      if (!parentOrg) throw Object.assign(new Error('Parent organization not found'), { statusCode: 404 });
+
+      // STRICT RULE: Validate against parent organization balance (NOT company main account!)
+      const parentBefore = roundMoney(parentOrg.walletBalance);
+      if (parentBefore < parsedAmount) {
+        throw Object.assign(
+          new Error(`Insufficient balance in parent organization "${parentOrg.name}". Available: NPR ${parentBefore.toLocaleString()}, Requested: NPR ${parsedAmount.toLocaleString()}.`),
+          { statusCode: 400 }
+        );
+      }
+
+      const parentAfter = roundMoney(parentBefore - parsedAmount);
+      const subBefore = roundMoney(subBranch.walletBalance);
+      const subAfter = roundMoney(subBefore + parsedAmount);
+
+      await tx.$executeRawUnsafe('UPDATE `branches` SET walletBalance = ? WHERE id = ?', parentAfter, parentOrgId);
+      await tx.$executeRawUnsafe('UPDATE `branches` SET walletBalance = ? WHERE id = ?', subAfter, targetBranchId);
+
+      await tx.$executeRawUnsafe(
+        `INSERT INTO \`wallet_transactions\`
+          (ispId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
+         VALUES (?, 'ORG_TO_BRANCH', 'ORGANIZATION', ?, 'BRANCH', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))`,
+        ispId,
+        parentOrgId,
+        targetBranchId,
+        parsedAmount,
+        methodCode,
+        refStr,
+        notesStr,
+        parentBefore,
+        parentAfter,
+        subBefore,
+        subAfter,
+        req.user?.id || null,
+        performerName
+      );
+
+      return {
+        parentOrganizationId: parentOrgId,
+        parentOrganizationName: parentOrg.name,
+        branchId: targetBranchId,
+        branchName: subBranch.name,
+        amount: parsedAmount,
+        parentBalanceBefore: parentBefore,
+        parentBalanceAfter: parentAfter,
+        branchBalanceBefore: subBefore,
+        branchBalanceAfter: subAfter
+      };
+    });
+
+    await logAudit(prisma, req.user?.id, 'WALLET_ORG_TO_BRANCH', {
+      parentOrganizationId: result.parentOrganizationId,
+      parentOrganizationName: result.parentOrganizationName,
+      branchId: targetBranchId,
+      branchName: result.branchName,
+      amount: parsedAmount,
+      paymentMethod: methodCode,
+      referenceNumber: refStr,
+      notes: notesStr
+    }, req).catch(() => {});
+
+    return res.status(201).json({
+      success: true,
+      message: `Transferred NPR ${parsedAmount.toLocaleString()} from ${result.parentOrganizationName} to ${result.branchName}.`,
+      data: result
+    });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    return next(err);
+  }
+}
+
+/**
+ * GET /wallet/transactions
+ * Filterable, paginated ledger of all wallet deposits and transfers.
+ */
+async function listWalletTransactions(req, res, next) {
+  const prisma = req.prisma;
+  const ispId = Number(req.ispId);
+
+  try {
+    await ensureFinanceSchemaOnce(prisma);
+    const allowedBranchIds = await getUserBranchScopeIds(prisma, req);
+    const type = String(req.query.type || 'all').trim().toUpperCase();
+    const paymentMethod = String(req.query.paymentMethod || 'all').trim().toUpperCase();
+    const branchIdFilter = req.query.branchId && req.query.branchId !== 'all' ? Number(req.query.branchId) : null;
+    const orgIdFilter = req.query.organizationId && req.query.organizationId !== 'all' ? Number(req.query.organizationId) : null;
+    const search = String(req.query.search || '').trim().toLowerCase();
+    const fromDate = req.query.from ? new Date(req.query.from) : null;
+    const toDate = req.query.to ? new Date(req.query.to) : null;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(200, Math.max(10, parseInt(req.query.limit, 10) || 25));
+
+    const [branches, rawTx] = await Promise.all([
+      prisma.branch.findMany({
+        where: { ispId, isDeleted: false },
+        select: { id: true, name: true, code: true, parentId: true }
+      }),
+      prisma.$queryRawUnsafe(
+        'SELECT * FROM `wallet_transactions` WHERE ispId = ? ORDER BY createdAt DESC, id DESC LIMIT 2000',
+        ispId
+      )
+    ]);
+
+    const branchById = new Map(branches.map((b) => [b.id, b]));
+    const childIdsByOrg = new Map();
+    for (const b of branches) {
+      if (b.parentId) {
+        if (!childIdsByOrg.has(b.parentId)) childIdsByOrg.set(b.parentId, new Set());
+        childIdsByOrg.get(b.parentId).add(b.id);
+      }
+    }
+
+    const enriched = (Array.isArray(rawTx) ? rawTx : []).map((tx) => {
+      const fromBranch = tx.fromBranchId ? branchById.get(Number(tx.fromBranchId)) : null;
+      const toBranch = tx.toBranchId ? branchById.get(Number(tx.toBranchId)) : null;
+      return {
+        id: Number(tx.id),
+        transactionType: tx.transactionType,
+        fromEntityType: tx.fromEntityType,
+        fromBranchId: tx.fromBranchId ? Number(tx.fromBranchId) : null,
+        fromLabel:
+          tx.fromEntityType === 'COMPANY'
+            ? 'Company Main Account'
+            : tx.fromEntityType === 'EXTERNAL'
+              ? 'External / Capital Deposit'
+              : (fromBranch?.name || `Branch #${tx.fromBranchId}`),
+        toEntityType: tx.toEntityType,
+        toBranchId: tx.toBranchId ? Number(tx.toBranchId) : null,
+        toLabel:
+          tx.toEntityType === 'COMPANY'
+            ? 'Company Main Account'
+            : (toBranch?.name || `Branch #${tx.toBranchId}`),
+        amount: roundMoney(tx.amount),
+        paymentMethod: tx.paymentMethod,
+        referenceNumber: tx.referenceNumber || null,
+        notes: tx.notes || null,
+        fromBalanceBefore: tx.fromBalanceBefore !== null && tx.fromBalanceBefore !== undefined ? roundMoney(tx.fromBalanceBefore) : null,
+        fromBalanceAfter: tx.fromBalanceAfter !== null && tx.fromBalanceAfter !== undefined ? roundMoney(tx.fromBalanceAfter) : null,
+        toBalanceBefore: tx.toBalanceBefore !== null && tx.toBalanceBefore !== undefined ? roundMoney(tx.toBalanceBefore) : null,
+        toBalanceAfter: tx.toBalanceAfter !== null && tx.toBalanceAfter !== undefined ? roundMoney(tx.toBalanceAfter) : null,
+        performedById: tx.performedById ? Number(tx.performedById) : null,
+        performedByName: tx.performedByName || 'System',
+        createdAt: tx.createdAt
+      };
+    });
+
+    const filtered = enriched.filter((tx) => {
+      if (allowedBranchIds) {
+        const touchesAllowed =
+          (tx.fromBranchId && allowedBranchIds.has(tx.fromBranchId)) ||
+          (tx.toBranchId && allowedBranchIds.has(tx.toBranchId));
+        if (!touchesAllowed) return false;
+      }
+      if (type !== 'ALL' && tx.transactionType !== type) return false;
+      if (paymentMethod !== 'ALL' && String(tx.paymentMethod || '').toUpperCase() !== paymentMethod) return false;
+
+      if (orgIdFilter && !isNaN(orgIdFilter)) {
+        const orgAndChildren = new Set([orgIdFilter, ...(childIdsByOrg.get(orgIdFilter) || [])]);
+        const matchOrg =
+          (tx.fromBranchId && orgAndChildren.has(tx.fromBranchId)) ||
+          (tx.toBranchId && orgAndChildren.has(tx.toBranchId));
+        if (!matchOrg) return false;
+      }
+
+      if (branchIdFilter && !isNaN(branchIdFilter)) {
+        if (tx.fromBranchId !== branchIdFilter && tx.toBranchId !== branchIdFilter) return false;
+      }
+
+      if (fromDate && !isNaN(fromDate.getTime())) {
+        const start = new Date(fromDate);
+        start.setHours(0, 0, 0, 0);
+        if (new Date(tx.createdAt) < start) return false;
+      }
+      if (toDate && !isNaN(toDate.getTime())) {
+        const end = new Date(toDate);
+        end.setHours(23, 59, 59, 999);
+        if (new Date(tx.createdAt) > end) return false;
+      }
+
+      if (search) {
+        const hay = `${tx.id} ${tx.transactionType} ${tx.fromLabel} ${tx.toLabel} ${tx.paymentMethod} ${tx.referenceNumber || ''} ${tx.notes || ''} ${tx.performedByName || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const items = filtered.slice((safePage - 1) * limit, safePage * limit);
+    const totalVolume = roundMoney(filtered.reduce((s, t) => s + t.amount, 0));
+
+    return res.json({
+      success: true,
+      data: {
+        transactions: items,
+        totalVolume,
+        pagination: {
+          page: safePage,
+          limit,
+          total,
+          totalPages
+        }
+      }
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+module.exports = {
+  getWalletSummary,
+  depositCompanyWallet,
+  transferCompanyToOrganization,
+  transferOrganizationToBranch,
+  listWalletTransactions
+};

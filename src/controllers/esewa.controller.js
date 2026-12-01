@@ -936,7 +936,8 @@ const getCustomerContext = async (req, requestId, packageId = null) => {
       where: {
         planId: { in: upgradePlanIds },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,
@@ -959,14 +960,15 @@ const getCustomerContext = async (req, requestId, packageId = null) => {
     }
   }
 
-  // If a specific package ID is requested, load it and verify it's under the customer's Speed Plan(s)
+  // If a specific package ID is requested, load it and verify it's under the customer's Speed Plan(s) and online-enabled
   if (packageId && Number(packageId) !== pkg.id) {
     const selectedPkg = await req.prisma.PackagePrice.findFirst({
       where: {
         id: Number(packageId),
         planId: { in: allowedPlanIds },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,
@@ -1758,7 +1760,8 @@ const initiateEpayRenewal = async (req, res, next) => {
           id: Number(requestedPackageId),
           planId: { in: allowedPlanIds },
           isDeleted: false,
-          isActive: true
+          isActive: true,
+          isOnline: true
         },
         include: {
           oneTimeCharges: {

@@ -644,6 +644,130 @@ async function toggleOrderOnlineApproval(req, res, next) {
 }
 
 /**
+ * Resolve effective invoice-number requirement and validate against active branch / parent-organization ranges.
+ * Inheritance rules:
+ *  - If parent organization has invoiceNumberRequired = true, all its sub-branches require an invoice number.
+ *  - If parent organization has invoiceNumberRequired = false, a sub-branch can still individually enable it.
+ *  - Active invoice ranges on the sub-branch OR on its parent organization (e.g. Org range 100-150) are validated.
+ *  - If no active range exists and invoiceNumberRequired is false, invoice number is not required.
+ */
+async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYear, invoiceId, isCredit = false, checkPaidOnlyDuplicate = false }) {
+    const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+    await ensureFinanceSchemaOnce(prisma);
+
+    const hasInvoiceId = invoiceId !== undefined && invoiceId !== null && String(invoiceId).trim() !== '';
+    const rawInvoiceStr = hasInvoiceId ? String(invoiceId).trim() : '';
+    const invNum = hasInvoiceId ? Number(rawInvoiceStr) : null;
+    if (hasInvoiceId && (isNaN(invNum) || !isFinite(invNum))) {
+        return { ok: false, error: 'Invoice number must be numeric' };
+    }
+
+    const effectiveBranchId = customer.subBranchId || customer.branchId || null;
+    const branch = effectiveBranchId
+        ? await prisma.branch.findFirst({
+              where: { id: Number(effectiveBranchId), ispId, isDeleted: false },
+              select: {
+                  id: true,
+                  name: true,
+                  parentId: true,
+                  receiptRequired: true,
+                  invoiceNumberRequired: true,
+                  parent: {
+                      select: {
+                          id: true,
+                          name: true,
+                          receiptRequired: true,
+                          invoiceNumberRequired: true
+                      }
+                  }
+              }
+          })
+        : null;
+
+    const parentBranch = branch?.parent || null;
+    const candidateBranchIds = Array.from(
+        new Set([customer.subBranchId, customer.branchId, parentBranch?.id].filter(Boolean).map(Number))
+    );
+
+    const activeRanges = candidateBranchIds.length > 0
+        ? await prisma.branchInvoiceRange.findMany({
+              where: {
+                  branchId: { in: candidateBranchIds },
+                  fiscalYearId: fiscalYear.id,
+                  isActive: true
+              },
+              orderBy: { id: 'desc' }
+          })
+        : [];
+
+    // Determine whether invoice number is required for this branch / parent hierarchy
+    let isInvoiceRequired = false;
+    if (!isCredit && branch) {
+        if (parentBranch) {
+            const parentReq = parentBranch.invoiceNumberRequired === true || parentBranch.receiptRequired === true;
+            const subReq = branch.invoiceNumberRequired === true || branch.receiptRequired === true;
+            isInvoiceRequired = parentReq || subReq;
+        } else {
+            isInvoiceRequired = branch.invoiceNumberRequired === true || branch.receiptRequired === true;
+        }
+    }
+
+    // If an active range exists and invoice is required, or invoiceNumberRequired is true -> require invoiceId
+    if (!isCredit && isInvoiceRequired && !hasInvoiceId) {
+        if (activeRanges.length > 0) {
+            const rangeSummary = activeRanges.map(r => `${r.rangeStart}-${r.rangeEnd}`).join(', ');
+            return {
+                ok: false,
+                error: `Invoice number is required for ${branch?.name || 'this branch'} (Active range: ${rangeSummary})`
+            };
+        }
+        return {
+            ok: false,
+            error: `Invoice/receipt number is required for ${branch?.name || 'this branch'}`
+        };
+    }
+
+    let matchedRange = null;
+    if (hasInvoiceId) {
+        const duplicateWhere = {
+            invoiceId: rawInvoiceStr,
+            fiscalYearId: fiscalYear.id,
+            isDeleted: false,
+            customer: { ispId },
+            ...(checkPaidOnlyDuplicate ? { isPaid: true } : {})
+        };
+        const existingInvoice = await prisma.customerOrderManagement.findFirst({ where: duplicateWhere });
+        if (existingInvoice) {
+            return { ok: false, error: 'Invoice number is already used/duplicate in this fiscal year' };
+        }
+
+        if (activeRanges.length > 0) {
+            const subRanges = activeRanges.filter(r => Number(r.branchId) === Number(effectiveBranchId));
+            const parentRanges = activeRanges.filter(r => parentBranch && Number(r.branchId) === Number(parentBranch.id));
+            const orderedRanges = [...subRanges, ...parentRanges, ...activeRanges];
+            matchedRange = orderedRanges.find(r => invNum >= r.rangeStart && invNum <= r.rangeEnd) || null;
+            if (!matchedRange) {
+                const rangeSummary = activeRanges.map(r => `${r.rangeStart}-${r.rangeEnd}`).join(', ');
+                return {
+                    ok: false,
+                    error: `Invoice number ${rawInvoiceStr} is outside the active range (${rangeSummary}) for this organization/branch and fiscal year`
+                };
+            }
+        }
+    }
+
+    return {
+        ok: true,
+        hasInvoiceId,
+        invoiceId: hasInvoiceId ? rawInvoiceStr : null,
+        invoiceNumber: invNum,
+        matchedRange,
+        isInvoiceRequired,
+        activeRanges
+    };
+}
+
+/**
  * Pay an arbitrary order with invoice ID validation
  */
 async function payOrder(req, res, next) {
@@ -664,9 +788,9 @@ async function payOrder(req, res, next) {
                 id: order.customerId, 
                 ispId: req.ispId, 
                 isDeleted: false,
-                ...(req.branchId ? { branchId: req.branchId } : {})
+                ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
             },
-            select: { id: true, branchId: true }
+            select: { id: true, branchId: true, subBranchId: true }
         });
 
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
@@ -678,10 +802,6 @@ async function payOrder(req, res, next) {
             return res.status(400).json({ error: `Incorrect payment amount. Expected: ${order.totalAmount}, Received: ${amount}` });
         }
 
-        const hasInvoiceId = invoiceId !== undefined && invoiceId !== null && String(invoiceId).trim() !== '';
-        const invIdNumeric = hasInvoiceId ? Number(invoiceId) : null;
-        if (hasInvoiceId && isNaN(invIdNumeric)) return res.status(400).json({ error: 'Invoice ID must be numeric' });
-
         const fiscalYear = await resolveActiveFiscalYear(prisma, req.ispId, fiscalYearId);
         if (!fiscalYear) return res.status(400).json({ error: 'Select the fiscal year that is active for the current date' });
 
@@ -689,33 +809,24 @@ async function payOrder(req, res, next) {
             ? await prisma.billingPaymentMethod.findUnique({ where: { id: Number(paymentMethodId) } })
             : null;
 
-        // Enforce global uniqueness of the invoice ID within the same ISP and fiscal year
-        const existingInvoice = await prisma.customerOrderManagement.findFirst({
-            where: {
-                invoiceId: hasInvoiceId ? invoiceId.toString() : '__NONE__',
-                isPaid: true,
-                fiscalYearId: fiscalYear.id,
-                customer: {
-                    ispId: req.ispId
-                }
-            }
+        const invValidation = await validateCustomerInvoiceNumber(prisma, {
+            ispId: req.ispId,
+            customer,
+            fiscalYear,
+            invoiceId,
+            isCredit: false,
+            checkPaidOnlyDuplicate: true
         });
-        if (hasInvoiceId && existingInvoice) {
-            return res.status(400).json({ error: 'Invoice number is already used/duplicate in this fiscal year' });
+        if (!invValidation.ok) {
+            return res.status(400).json({ error: invValidation.error });
         }
+        const hasInvoiceId = invValidation.hasInvoiceId;
 
-        // Check branch invoice range for this fiscal year
-        if (hasInvoiceId && customer.branchId) {
-            const ranges = await prisma.branchInvoiceRange.findMany({
-                where: { branchId: customer.branchId, fiscalYearId: fiscalYear.id, isActive: true }
-            });
-
-            if (ranges.length > 0) {
-                const isValid = ranges.some(r => invIdNumeric >= r.rangeStart && invIdNumeric <= r.rangeEnd);
-                if (!isValid) {
-                    return res.status(400).json({ error: 'Invoice ID is outside the assigned ranges for this branch and fiscal year' });
-                }
-            }
+        if (invValidation.matchedRange && invValidation.invoiceNumber >= invValidation.matchedRange.current) {
+            await prisma.branchInvoiceRange.update({
+                where: { id: invValidation.matchedRange.id },
+                data: { current: invValidation.invoiceNumber + 1, updatedAt: new Date() }
+            }).catch(() => {});
         }
 
         const updatedOrder = await prisma.customerOrderManagement.update({
@@ -828,13 +939,16 @@ async function renewSubscription(req, res, next) {
         }) : null;
         if (!isCredit && !paymentMethod) return res.status(400).json({ error: 'Select an enabled payment method' });
 
-        const policyBranchId = customer.subBranchId || customer.branchId;
-        const branchPolicy = policyBranchId ? await prisma.branch.findFirst({
-            where: { id: Number(policyBranchId), ispId: req.ispId, isDeleted: false },
-            select: { receiptRequired: true }
-        }) : null;
-        if (!isCredit && branchPolicy?.receiptRequired && !invoiceId) {
-            return res.status(400).json({ error: 'Invoice/receipt number is required for this branch' });
+        const invValidation = await validateCustomerInvoiceNumber(prisma, {
+            ispId: req.ispId,
+            customer,
+            fiscalYear,
+            invoiceId,
+            isCredit,
+            checkPaidOnlyDuplicate: false
+        });
+        if (!invValidation.ok) {
+            return res.status(400).json({ error: invValidation.error });
         }
 
         const newPackageAmount = pkgPrice.initialTotalWithTax !== null && pkgPrice.initialTotalWithTax !== undefined
@@ -876,43 +990,7 @@ async function renewSubscription(req, res, next) {
             }
         }
 
-        let invoiceRange = null;
-        if (invoiceId) {
-            const invoiceNumber = Number(invoiceId);
-            if (isNaN(invoiceNumber)) return res.status(400).json({ error: 'Invoice number must be numeric' });
-
-            // Invoice numbers repeat across fiscal years, but never within one.
-            const existingInvoice = await prisma.customerOrderManagement.findFirst({
-                where: {
-                    invoiceId: invoiceId.toString(),
-                    fiscalYearId: fiscalYear.id,
-                    isDeleted: false,
-                    customer: {
-                        ispId: req.ispId
-                    }
-                }
-            });
-            if (existingInvoice) {
-                return res.status(400).json({ error: 'Invoice number is already used/duplicate in this ISP' });
-            }
-
-            if (policyBranchId) {
-                const activeRange = await prisma.branchInvoiceRange.findFirst({
-                    where: {
-                        branchId: Number(policyBranchId),
-                        fiscalYearId: fiscalYear.id,
-                        isActive: true,
-                        rangeStart: { lte: invoiceNumber },
-                        rangeEnd: { gte: invoiceNumber }
-                    }
-                });
-
-                if (!activeRange) {
-                    return res.status(400).json({ error: 'Invoice number is outside the active range for this branch' });
-                }
-                invoiceRange = activeRange;
-            }
-        }
+        let invoiceRange = invValidation.matchedRange;
         
         const renewalWindow = await getRenewalWindow(prisma, req.ispId, subscription);
         const planStart = renewalWindow.planStart;

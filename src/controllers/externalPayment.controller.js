@@ -364,7 +364,8 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
       where: {
         planId: { in: upgradePlanIds },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,
@@ -387,14 +388,15 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     }
   }
 
-  // If specific packageId or packageName requested, resolve matching package under same plan
+  // If specific packageId or packageName requested, resolve matching online-enabled package under same plan
   if (packageId && Number(packageId) !== pkg.id) {
     const selectedPkg = await prisma.packagePrice.findFirst({
       where: {
         id: Number(packageId),
         planId: { in: Array.from(new Set([originalPkg.planId, ...upgradePlanIds].filter(Boolean))) },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,
@@ -423,7 +425,8 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
         planId: { in: allowedPlanIds },
         packageName: { contains: cleanPkgName },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,
@@ -451,7 +454,8 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
       where: {
         planId: { in: allowedPlanIds },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: {
         id: true,

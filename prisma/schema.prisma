@@ -37,6 +37,8 @@ model Branch {
   invoicePrefix            String?
   infraShareDeviceRequired Boolean @default(false)
   receiptRequired          Boolean @default(false)
+  invoiceNumberRequired    Boolean @default(true)
+  walletBalance            Float   @default(0)
   smsEnabled               Boolean @default(true)
   smsUseParentProvider     Boolean @default(true)
   smsProviderCode          String?
@@ -104,6 +106,7 @@ model ISP {
   ipv6Blocks        String?
   upstreamProviders String?
   logoUrl           String?
+  walletBalance     Float    @default(0)
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
@@ -149,6 +152,7 @@ model ISP {
   notices              Notice[]
   notifications        Notification[]
   branchRequests       BranchRequest[]
+  walletTransactions   WalletTransaction[]
 }
 
 // ==================== USER MODEL ====================
@@ -2610,4 +2614,33 @@ model UserPushToken {
   @@index([userId])
   @@index([ispId])
   @@map("user_push_tokens")
+}
+
+model WalletTransaction {
+  id                Int      @id @default(autoincrement())
+  ispId             Int
+  transactionType   String   @db.VarChar(50)
+  fromEntityType    String   @db.VarChar(30)
+  fromBranchId      Int?
+  toEntityType      String   @db.VarChar(30)
+  toBranchId        Int?
+  amount            Float
+  paymentMethod     String   @default("CASH") @db.VarChar(60)
+  referenceNumber   String?  @db.VarChar(120)
+  notes             String?  @db.Text
+  fromBalanceBefore Float?
+  fromBalanceAfter  Float?
+  toBalanceBefore   Float?
+  toBalanceAfter    Float?
+  performedById     Int?
+  performedByName   String?  @db.VarChar(150)
+  createdAt         DateTime @default(now())
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "wallet_tx_isp_fkey")
+
+  @@index([ispId, createdAt])
+  @@index([ispId, transactionType])
+  @@index([fromBranchId])
+  @@index([toBranchId])
+  @@map("wallet_transactions")
 }

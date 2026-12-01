@@ -275,6 +275,10 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'nav_finance_recharge', menuName: 'sidebar_finance', legacy: ['billing_read_self', 'billing_read'] },
   { name: 'nav_finance_renewal', menuName: 'sidebar_finance', legacy: ['billing_read_self', 'billing_read'] },
   { name: 'nav_finance_requests', menuName: 'sidebar_finance', legacy: ['billing_read'], apiDeps: ['billing_read'] },
+  { name: 'nav_finance_company_wallet', menuName: 'sidebar_finance', legacy: ['billing_update'] },
+  { name: 'nav_finance_org_wallet', menuName: 'sidebar_finance', legacy: ['billing_update'] },
+  { name: 'nav_finance_branch_wallet', menuName: 'sidebar_finance', legacy: ['billing_update', 'billing_read'] },
+  { name: 'nav_finance_wallet_transactions', menuName: 'sidebar_finance', legacy: ['billing_read'] },
 
   // Operations & Support
   { name: 'tasks_manage', menuName: 'sidebar_operations', legacy: ['tasks_read', 'tasks_read_self'] },

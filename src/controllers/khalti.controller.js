@@ -117,15 +117,16 @@ async function resolveCustomerPackageForKhalti(prisma, req, customerId, packageI
         id: Number(packageId),
         planId: { in: allowedPlanIds },
         isDeleted: false,
-        isActive: true
+        isActive: true,
+        isOnline: true
       },
       select: pkgSelect
     });
-    if (!selected) throw Object.assign(new Error('Selected package is invalid'), { statusCode: 400 });
+    if (!selected) throw Object.assign(new Error('Selected package is invalid or not online-enabled'), { statusCode: 400 });
     pkg = selected;
   } else if (customer.isRechargeable && upgradePlanIds.length > 0) {
     const upgraded = await prisma.packagePrice.findMany({
-      where: { planId: { in: upgradePlanIds }, isDeleted: false, isActive: true },
+      where: { planId: { in: upgradePlanIds }, isDeleted: false, isActive: true, isOnline: true },
       select: pkgSelect
     });
     if (upgraded.length > 0) {

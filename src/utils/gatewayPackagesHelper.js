@@ -78,7 +78,8 @@ async function fetchPlanPackagesForCustomer(prisma, customer, basePkg) {
   const whereClause = {
     planId: { in: allowedPlanIds.length > 0 ? allowedPlanIds : [Number(basePkg.planId)] },
     isDeleted: false,
-    isActive: true
+    isActive: true,
+    isOnline: true
   };
 
   if (customer?.ispId) {
@@ -99,11 +100,13 @@ async function fetchPlanPackagesForCustomer(prisma, customer, basePkg) {
   });
 
   const pricesMap = new Map();
-  // Always ensure the customer's currently assigned/subscribed package is included
-  pricesMap.set(basePkg.id, basePkg);
+  // Include basePkg only if it is online-enabled; all other packages come from isOnline: true query
+  if (basePkg.isOnline === true && !basePkg.isDeleted && basePkg.isActive !== false) {
+    pricesMap.set(basePkg.id, basePkg);
+  }
 
   for (const p of dbPrices) {
-    // Skip trial-only packages unless it is the customer's own current package
+    // Skip trial-only packages unless it is the customer's own online-enabled current package
     if (p.isTrial && p.id !== basePkg.id) continue;
     pricesMap.set(p.id, p);
   }
