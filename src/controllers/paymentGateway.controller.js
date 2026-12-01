@@ -428,7 +428,7 @@ async function inquiry(req, res) {
       });
     }
 
-    const ctx = await getCustomerContext(prisma, req.ispId, lookupValue, null, null, lookupType);
+    const ctx = await getCustomerContext(req, lookupValue, null, null, null, lookupType);
     const { customer, pkg, totalAmount, fullName, primaryConnectionUsername } = ctx;
 
     // Only isOnline: true packages of customer's assigned/upgraded speed plan
@@ -524,7 +524,7 @@ async function initiatePayment(req, res) {
       .toUpperCase();
     const gatewaySlug = req.gatewayCredential?.gatewaySlug || 'external';
 
-    const ctx = await getCustomerContext(prisma, req.ispId, lookupValue, packageId, duration, lookupType);
+    const ctx = await getCustomerContext(req, lookupValue, packageId, duration, body.package_name || null, lookupType);
     const expectedAmount = Math.round(Number(ctx.totalAmount || 0) * 100) / 100;
 
     if (requestedAmount !== null && !isNaN(requestedAmount)) {
