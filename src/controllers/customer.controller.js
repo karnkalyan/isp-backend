@@ -2705,6 +2705,7 @@ async function listCustomers(req, res, next) {
       packageId,
       planId,
       planIds,
+      duration,
       poolNames,
       connectionType,
       onlineStatus,
@@ -2843,6 +2844,17 @@ async function listCustomers(req, res, next) {
           });
         }
       }
+    }
+
+    if (duration && duration !== 'all') {
+      const cleanDuration = String(duration).trim();
+      andConditions.push({
+        OR: [
+          { subscribedPkg: { packageDuration: cleanDuration } },
+          { packagePrice: { packageDuration: cleanDuration } },
+          { customerSubscriptions: { some: { isActive: true, packagePrice: { packageDuration: cleanDuration } } } }
+        ]
+      });
     }
 
     if (poolNames && poolNames !== 'all') {
@@ -3329,12 +3341,13 @@ async function getCustomerById(req, res, next) {
       charges.push(charge);
       chargesByPackage.set(link.A, charges);
     }
-    const firstOrderIdByPackage = new Map();
+    let firstNonTrialOrderId = null;
     for (const order of customer.orders || []) {
       const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
       if (isCancelledOrder || !order.package || Number(order.totalAmount || 0) <= 0) continue;
-      const current = firstOrderIdByPackage.get(order.package);
-      if (current === undefined || order.id < current) firstOrderIdByPackage.set(order.package, order.id);
+      if (firstNonTrialOrderId === null || order.id < firstNonTrialOrderId) {
+        firstNonTrialOrderId = order.id;
+      }
     }
     const { isDropWireCharge: isDropWireOtc } = require('../utils/dropWireHelper');
     const customerDropWireMeters = Number(customer.dropWireMeters || 0);
@@ -3348,7 +3361,7 @@ async function getCustomerById(req, res, next) {
       const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
       const cancelDetailItem = (order.items || []).find(it => String(it.referenceId || '').toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(it.itemName || '')));
       const isTrialOrder = !isCancelledOrder && Number(order.totalAmount || 0) === 0;
-      const isRenewalOrder = !isCancelledOrder && !isTrialOrder && firstOrderIdByPackage.has(order.package) && order.id !== firstOrderIdByPackage.get(order.package);
+      const isRenewalOrder = !isCancelledOrder && !isTrialOrder && firstNonTrialOrderId !== null && order.id !== firstNonTrialOrderId;
       const customPrices = order.packagePrice?.addonPricesJson
         ? (typeof order.packagePrice.addonPricesJson === 'string' ? JSON.parse(order.packagePrice.addonPricesJson) : order.packagePrice.addonPricesJson)
         : {};
@@ -7338,6 +7351,44 @@ async function disconnectBySessionId(req, res, next) {
 // ----------------------------------------------------------------------
 // Exports
 // ----------------------------------------------------------------------
+async function checkUsernameAvailability(req, res, next) {
+  try {
+    const raw = String(req.query.username || '').trim();
+    const type = String(req.query.type || 'radius').trim().toLowerCase();
+    if (!raw) {
+      return res.json({ available: false, reason: 'Username is required' });
+    }
+    if (type === 'portal') {
+      const normalized = normalizeCustomerLoginUsername(raw);
+      if (!normalized) {
+        return res.json({ available: false, reason: 'Invalid portal username' });
+      }
+      const loginEmail = toCustomerLoginEmail(normalized);
+      const existingPortal = await req.prisma.user.findUnique({
+        where: { email: loginEmail },
+        select: { id: true }
+      });
+      return res.json({
+        available: !existingPortal,
+        username: normalized,
+        reason: existingPortal ? 'Portal login username already exists' : 'Available'
+      });
+    }
+
+    const existingConn = await req.prisma.connectionUser.findFirst({
+      where: { username: raw, isDeleted: false },
+      select: { id: true }
+    });
+    return res.json({
+      available: !existingConn,
+      username: raw,
+      reason: existingConn ? 'RADIUS / PPPoE username already exists' : 'Available'
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   findCustomerForAuthenticatedUser,
   createCustomer,
@@ -7383,5 +7434,6 @@ module.exports = {
   disconnectBranchSessions,
   disconnectPoolSessions,
   disconnectFilteredCustomerSessions,
-  disconnectBySessionId
+  disconnectBySessionId,
+  checkUsernameAvailability
 };

@@ -14,6 +14,7 @@ const { RadiusClient } = require('../services/radiusClient');
 const { getBranchFilter } = require('../utils/branchHelper');
 const { syncOrderToAccounting, fetchAccountingInvoices } = require('../services/accountingInvoice.service');
 const { applyDynamicDropWireCharges, isDropWireCharge } = require('../utils/dropWireHelper');
+const { logAudit } = require('../utils/auditLogger');
 
 async function syncPaidOrderAccounting(prisma, ispId, orderId) {
     try {
@@ -467,12 +468,14 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
         const nonTaxItems = allItems.filter((item) => !isTaxLineItem(item.itemName) && !isCancelAuditLineItem(item));
         const hasPackageCharges = chargeByRef.size > 0 || chargeByName.size > 0;
         let itemsSubtotal = 0;
+        let grossPositiveNonTax = 0;
         let tscAmount = 0;
         let taxableBase = 0;
 
         for (const item of nonTaxItems) {
             const price = Number(item.itemPrice || 0);
             itemsSubtotal += price;
+            if (price > 0) grossPositiveNonTax += price;
 
             const refKey = item.referenceId ? String(item.referenceId).trim().toUpperCase() : '';
             const nameKey = String(item.itemName || '').trim().toLowerCase();
@@ -496,7 +499,16 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
         }
 
         const roundedSubtotal = Math.max(0, Math.round(itemsSubtotal * 100) / 100);
-        const vatAmount = Math.max(0, taxableBase) * 0.13;
+        // When discounts bring subtotal to 0 (e.g. 100% discount), all taxes (TSC & VAT) must also be 0.
+        // When a partial discount reduces subtotal below grossPositiveNonTax, scale TSC proportionally.
+        if (roundedSubtotal <= 0) {
+            tscAmount = 0;
+            taxableBase = 0;
+        } else if (grossPositiveNonTax > 0 && roundedSubtotal < grossPositiveNonTax) {
+            const scaleRatio = roundedSubtotal / grossPositiveNonTax;
+            tscAmount = Math.round(tscAmount * scaleRatio * 100) / 100;
+        }
+        const vatAmount = roundedSubtotal > 0 ? Math.max(0, taxableBase) * 0.13 : 0;
         const recalculatedTax = roundedSubtotal > 0
             ? Math.max(0, Math.round((tscAmount + vatAmount) * 100) / 100)
             : 0;
@@ -1226,10 +1238,11 @@ async function applyDiscount(req, res, next) {
                 targetItemName = ` (${targetItem.itemName})`;
             }
         } else {
-            const positiveSum = order.items
-                .filter(i => Number(i.itemPrice) > 0)
+            // Exclude synthetic Taxes & VAT rows so 100% discount matches pre-tax items subtotal cleanly
+            const positiveNonTaxSum = order.items
+                .filter(i => !isTaxLineItem(i.itemName) && !isCancelAuditLineItem(i) && Number(i.itemPrice) > 0)
                 .reduce((sum, i) => sum + Number(i.itemPrice), 0);
-            if (positiveSum > 0) baseAmount = positiveSum;
+            if (positiveNonTaxSum > 0) baseAmount = positiveNonTaxSum;
         }
 
         let discountAmount = 0;
@@ -1280,11 +1293,37 @@ async function applyDiscount(req, res, next) {
                 data: {
                     orderId: order.id,
                     itemName: discountLabel,
+                    referenceId: 'DISCOUNT',
                     itemPrice: -discountAmount
                 }
             });
 
-            return await recalculateOrderTaxesAndTotal(tx, order.id, req.ispId);
+            const recalc = await recalculateOrderTaxesAndTotal(tx, order.id, req.ispId);
+            if (Number(recalc.totalAmount || 0) <= 0) {
+                const settled = await tx.customerOrderManagement.update({
+                    where: { id: order.id },
+                    data: {
+                        totalAmount: 0,
+                        isPaid: true,
+                        approvedForOnlinePayment: false,
+                        paymentId: 'DISCOUNT_100',
+                        updatedAt: new Date()
+                    },
+                    include: { items: { orderBy: { id: 'asc' } } }
+                });
+                if (order.subscriptionId) {
+                    await tx.customerSubscription.update({
+                        where: { id: order.subscriptionId },
+                        data: { isActive: true, updatedAt: new Date() }
+                    }).catch(() => {});
+                }
+                await tx.customer.update({
+                    where: { id: order.customerId },
+                    data: { status: 'active', onboardStatus: 'fully_onboarded', isRechargeable: true }
+                }).catch(() => {});
+                return settled;
+            }
+            return recalc;
         });
 
         res.json(updatedOrder);
@@ -1426,14 +1465,8 @@ async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYe
     }
 
     // If an active range exists and invoice is required, or invoiceNumberRequired is true -> require invoiceId
+    // Do NOT expose numeric range bounds in error messages shown to branch users.
     if (!isCredit && isInvoiceRequired && !hasInvoiceId) {
-        if (activeRanges.length > 0) {
-            const rangeSummary = activeRanges.map(r => `${r.rangeStart}-${r.rangeEnd}`).join(', ');
-            return {
-                ok: false,
-                error: `Invoice number is required for ${branch?.name || 'this branch'} (Active range: ${rangeSummary})`
-            };
-        }
         return {
             ok: false,
             error: `Invoice/receipt number is required for ${branch?.name || 'this branch'}`
@@ -1466,10 +1499,9 @@ async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYe
             const orderedRanges = [...subRanges, ...parentRanges, ...activeRanges];
             matchedRange = orderedRanges.find(r => invNum >= r.rangeStart && invNum <= r.rangeEnd) || null;
             if (!matchedRange) {
-                const rangeSummary = activeRanges.map(r => `${r.rangeStart}-${r.rangeEnd}`).join(', ');
                 return {
                     ok: false,
-                    error: `Invoice number ${rawInvoiceStr} is outside the active range (${rangeSummary}) for this organization/branch and fiscal year`
+                    error: `Invoice number ${rawInvoiceStr} is outside the allocated invoice range for this organization/branch and fiscal year`
                 };
             }
         }
@@ -1549,7 +1581,8 @@ async function payOrder(req, res, next) {
 
         const {
             ensureWalletSchemaBeforeTx,
-            validateAndDeductWalletForRecharge
+            validateAndDeductWalletForRecharge,
+            hasCreditOrderWalletDeduction
         } = require('../utils/walletHelper');
         await ensureWalletSchemaBeforeTx(prisma);
 
@@ -1560,16 +1593,19 @@ async function payOrder(req, res, next) {
         const payMethodCode = paymentMethodRecord ? paymentMethodRecord.code : (paymentMethod || 'CASH');
 
         const { updatedOrder, subscription, walletDeduction } = await prisma.$transaction(async (tx) => {
-            const walletDeduction = await validateAndDeductWalletForRecharge(tx, {
-                ispId: req.ispId,
-                customer,
-                amount: Number(order.totalAmount || 0),
-                paymentMethod: payMethodCode,
-                referenceNumber: hasInvoiceId ? invoiceId.toString() : (order.invoiceId || `ORD-${order.id}`),
-                notes: `Invoice #${order.id} payment for ${customerFullName}${customer.customerUniqueId ? ` (${customer.customerUniqueId})` : ''}`,
-                performedById: req.user?.id || null,
-                performedByName: performerName
-            });
+            const alreadyDeductedOnCredit = await hasCreditOrderWalletDeduction(tx, { ispId: req.ispId, orderId: order.id });
+            const walletDeduction = (alreadyDeductedOnCredit || Number(order.totalAmount || 0) <= 0)
+                ? { skipped: true, reason: alreadyDeductedOnCredit ? 'ALREADY_DEDUCTED_ON_CREDIT' : 'ZERO_AMOUNT', amount: 0 }
+                : await validateAndDeductWalletForRecharge(tx, {
+                    ispId: req.ispId,
+                    customer,
+                    amount: Number(order.totalAmount || 0),
+                    paymentMethod: payMethodCode,
+                    referenceNumber: hasInvoiceId ? invoiceId.toString() : (order.invoiceId || `ORD-${order.id}`),
+                    notes: `Invoice #${order.id} payment for ${customerFullName}${customer.customerUniqueId ? ` (${customer.customerUniqueId})` : ''}`,
+                    performedById: req.user?.id || null,
+                    performedByName: performerName
+                });
 
             if (invValidation.matchedRange && invValidation.invoiceNumber >= invValidation.matchedRange.current) {
                 await tx.branchInvoiceRange.update({
@@ -1772,9 +1808,17 @@ async function renewSubscription(req, res, next) {
 
         const {
             ensureWalletSchemaBeforeTx,
-            validateAndDeductWalletForRecharge
+            validateAndDeductWalletForRecharge,
+            getBranchCreditPolicy
         } = require('../utils/walletHelper');
         await ensureWalletSchemaBeforeTx(prisma);
+
+        const branchPolicy = await getBranchCreditPolicy(prisma, { ispId: req.ispId, customer });
+        if (isCredit && !isZeroCharge && !branchPolicy.allowCredit) {
+            return res.status(403).json({
+                error: `Credit / unpaid recharge is disabled for ${branchPolicy.branchName || 'this branch'}. Please select Cash or another paid payment mode.`
+            });
+        }
 
         const finalChargeAmount = amount !== undefined ? Number(amount) : expectedAmount;
         const customerFullName = customer.lead
@@ -1784,20 +1828,6 @@ async function renewSubscription(req, res, next) {
         const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
 
         const { created: newSub, createdOrderId, walletDeduction } = await prisma.$transaction(async (tx) => {
-            let walletDeduction = null;
-            if (!isCredit && !customer.isFree && finalChargeAmount > 0) {
-                walletDeduction = await validateAndDeductWalletForRecharge(tx, {
-                    ispId: req.ispId,
-                    customer,
-                    amount: finalChargeAmount,
-                    paymentMethod: paymentMethod?.code || 'CASH',
-                    referenceNumber: invoiceId ? String(invoiceId) : `RENEW-${customer.id}`,
-                    notes: `Recharge (${planTitle}) for ${customerFullName}${customer.customerUniqueId ? ` (${customer.customerUniqueId})` : ''}`,
-                    performedById: req.user?.id || null,
-                    performedByName: performerName
-                });
-            }
-
             // End old sub
             await tx.customerSubscription.update({
                 where: { id: subscription.id },
@@ -1845,16 +1875,18 @@ async function renewSubscription(req, res, next) {
                 });
             }
             if (discountAmount > 0) {
+                const grossNonTax = orderItems.reduce((sum, item) => sum + Math.max(0, Number(item.itemPrice || 0)), 0);
+                const itemDiscount = isZeroCharge ? grossNonTax : discountAmount;
                 orderItems.push({
                     itemName: discountLabel,
                     referenceId: 'DISCOUNT',
-                    itemPrice: -discountAmount
+                    itemPrice: -itemDiscount
                 });
             }
-            const finalOrderTotal = amount !== undefined ? Number(amount) : expectedAmount;
+            const finalOrderTotal = isZeroCharge ? 0 : finalChargeAmount;
             const nonTaxSum = orderItems.reduce((sum, item) => sum + Number(item.itemPrice || 0), 0);
-            const taxRemainder = Math.max(0, Math.round((finalOrderTotal - nonTaxSum) * 100) / 100);
-            if (!customer.isFree && taxRemainder > 0) {
+            const taxRemainder = isZeroCharge ? 0 : Math.max(0, Math.round((finalOrderTotal - nonTaxSum) * 100) / 100);
+            if (!customer.isFree && !isZeroCharge && taxRemainder > 0) {
                 orderItems.push({
                     itemName: 'Taxes & VAT',
                     referenceId: null,
@@ -1870,13 +1902,13 @@ async function renewSubscription(req, res, next) {
                     orderDate: new Date(),
                     packageStart: planStart,
                     packageEnd: planEnd,
-                    totalAmount: amount !== undefined ? Number(amount) : expectedAmount,
-                    isPaid: !isCredit,
+                    totalAmount: finalOrderTotal,
+                    isPaid: !isCredit || isZeroCharge,
                     isActive: true,
                     invoiceId: !isCredit && !isZeroCharge && invoiceId ? String(invoiceId) : null,
-                    paymentId: isCredit ? 'CREDIT' : (paymentMethod ? paymentMethod.code : (customer.isFree ? 'FREE' : 'DISCOUNT_100')),
+                    paymentId: isZeroCharge ? (customer.isFree ? 'FREE' : 'DISCOUNT_100') : (isCredit ? 'CREDIT' : (paymentMethod ? paymentMethod.code : 'CASH')),
                     fiscalYearId: fiscalYear.id,
-                    paymentMethodId: isCredit ? null : (paymentMethod ? paymentMethod.id : null),
+                    paymentMethodId: isCredit || isZeroCharge ? null : (paymentMethod ? paymentMethod.id : null),
                     updatedAt: new Date(),
                     items: {
                         create: orderItems.map(i => ({
@@ -1887,6 +1919,23 @@ async function renewSubscription(req, res, next) {
                     }
                 }
             });
+
+            let walletDeduction = null;
+            const shouldDeductWallet = !isZeroCharge && !customer.isFree && finalOrderTotal > 0 && (!isCredit || branchPolicy.deductBalanceOnCredit);
+            if (shouldDeductWallet) {
+                walletDeduction = await validateAndDeductWalletForRecharge(tx, {
+                    ispId: req.ispId,
+                    customer,
+                    amount: finalOrderTotal,
+                    paymentMethod: isCredit ? 'CREDIT' : (paymentMethod?.code || 'CASH'),
+                    referenceNumber: isCredit
+                        ? `CREDIT-ORD-${createdOrder.id}`
+                        : (invoiceId ? String(invoiceId) : `RENEW-${customer.id}`),
+                    notes: `${isCredit ? 'Credit ' : ''}Recharge (${planTitle}) for ${customerFullName}${customer.customerUniqueId ? ` (${customer.customerUniqueId})` : ''}`,
+                    performedById: req.user?.id || null,
+                    performedByName: performerName
+                });
+            }
             if (invoiceRange && invoiceId) {
                 await tx.branchInvoiceRange.update({
                     where: { id: invoiceRange.id },
@@ -2238,22 +2287,21 @@ async function listInvoices(req, res, next) {
         // subsequent invoices only include add-ons explicitly marked for renewal.
         // Resolve this from order history instead of the customer's current
         // isRechargeable flag, which no longer describes historical invoices.
-        const orderPackagePairs = orders
-            .filter(order => order.package)
-            .map(order => ({ customerId: order.customerId, package: order.package }));
-        const firstOrders = orderPackagePairs.length
+        const orderCustomerIds = [...new Set(orders.map(order => order.customerId).filter(Boolean))];
+        const firstCustomerOrders = orderCustomerIds.length
             ? await prisma.customerOrderManagement.groupBy({
-                by: ['customerId', 'package'],
+                by: ['customerId'],
                 where: {
                     isDeleted: false,
+                    isActive: true,
                     totalAmount: { gt: 0 },
-                    OR: orderPackagePairs
+                    customerId: { in: orderCustomerIds }
                 },
                 _min: { id: true }
             })
             : [];
-        const firstOrderIdByPackage = new Map(
-            firstOrders.map(row => [`${row.customerId}:${row.package}`, row._min.id])
+        const firstOrderIdByCustomer = new Map(
+            firstCustomerOrders.map(row => [row.customerId, row._min.id])
         );
 
         const orderIdsStr = orders.map(order => String(order.id));
@@ -2282,7 +2330,7 @@ async function listInvoices(req, res, next) {
                 ? [order.customer.street, order.customer.district, order.customer.state].filter(Boolean).join(', ')
                 : '';
 
-            const firstOrderId = firstOrderIdByPackage.get(`${order.customerId}:${order.package}`);
+            const firstOrderId = firstOrderIdByCustomer.get(order.customerId);
             const isTrialInvoice = Number(order.totalAmount || 0) === 0;
             const isRenewalInvoice = !isTrialInvoice && Boolean(firstOrderId && order.id !== firstOrderId);
             const configuredAddons = legacyChargesByPackage.get(order.package)
@@ -2849,9 +2897,17 @@ async function createCustomInvoice(req, res, next) {
 
         const {
             ensureWalletSchemaBeforeTx,
-            validateAndDeductWalletForRecharge
+            validateAndDeductWalletForRecharge,
+            getBranchCreditPolicy
         } = require('../utils/walletHelper');
         await ensureWalletSchemaBeforeTx(prisma);
+
+        const branchPolicy = await getBranchCreditPolicy(prisma, { ispId: req.ispId, customer });
+        if (isCredit && !isZeroCharge && !branchPolicy.allowCredit) {
+            return res.status(403).json({
+                error: `Credit / unpaid invoice is disabled for ${branchPolicy.branchName || 'this branch'}. Please select Cash or another paid payment mode.`
+            });
+        }
 
         const customerFullName = customer.lead
             ? `${customer.lead.firstName || ''} ${customer.lead.lastName || ''}`.trim()
@@ -2868,20 +2924,6 @@ async function createCustomInvoice(req, res, next) {
         ];
 
         const { order, createdSub, walletDeduction } = await prisma.$transaction(async (tx) => {
-            let walletDeduction = null;
-            if (!isCredit && !isZeroCharge && totalAmount > 0) {
-                walletDeduction = await validateAndDeductWalletForRecharge(tx, {
-                    ispId: req.ispId,
-                    customer,
-                    amount: totalAmount,
-                    paymentMethod: paymentMethod?.code || 'CASH',
-                    referenceNumber: invoiceId ? String(invoiceId).trim() : `INV-CUST-${customer.id}`,
-                    notes: `${pkgPrice ? `Plan (${pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName}) + ` : ''}Custom invoice for ${customerFullName}`,
-                    performedById: req.user?.id || null,
-                    performedByName: performerName
-                });
-            }
-
             let createdSub = null;
             if (pkgPrice) {
                 if (existingSub) {
@@ -2945,13 +2987,13 @@ async function createCustomInvoice(req, res, next) {
                     ...(planStart ? { packageStart: planStart } : {}),
                     ...(planEnd ? { packageEnd: planEnd } : {}),
                     totalAmount,
-                    isPaid: !isCredit,
-                    approvedForOnlinePayment: isCredit ? true : false,
+                    isPaid: !isCredit || isZeroCharge,
+                    approvedForOnlinePayment: isCredit && !isZeroCharge ? true : false,
                     isActive: true,
                     invoiceId: !isCredit && !isZeroCharge && invoiceId ? String(invoiceId).trim() : null,
-                    paymentId: isCredit ? 'CREDIT' : (paymentMethod ? paymentMethod.code : 'FREE'),
+                    paymentId: isZeroCharge ? 'FREE' : (isCredit ? 'CREDIT' : (paymentMethod ? paymentMethod.code : 'CASH')),
                     fiscalYearId: fiscalYear.id,
-                    paymentMethodId: isCredit ? null : (paymentMethod ? paymentMethod.id : null),
+                    paymentMethodId: !isCredit && paymentMethod ? paymentMethod.id : null,
                     updatedAt: new Date(),
                     items: {
                         create: allOrderItems
@@ -2959,6 +3001,23 @@ async function createCustomInvoice(req, res, next) {
                 },
                 include: { items: true }
             });
+
+            let walletDeduction = null;
+            const shouldDeductWallet = !isZeroCharge && totalAmount > 0 && (!isCredit || branchPolicy.deductBalanceOnCredit);
+            if (shouldDeductWallet) {
+                walletDeduction = await validateAndDeductWalletForRecharge(tx, {
+                    ispId: req.ispId,
+                    customer,
+                    amount: totalAmount,
+                    paymentMethod: isCredit ? 'CREDIT' : (paymentMethod?.code || 'CASH'),
+                    referenceNumber: isCredit
+                        ? `CREDIT-ORD-${order.id}`
+                        : (invoiceId ? String(invoiceId).trim() : `INV-CUST-${customer.id}`),
+                    notes: `${isCredit ? 'Credit ' : ''}${pkgPrice ? `Plan (${pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName}) + ` : ''}Custom invoice for ${customerFullName}`,
+                    performedById: req.user?.id || null,
+                    performedByName: performerName
+                });
+            }
 
             return { order, createdSub, walletDeduction };
         });

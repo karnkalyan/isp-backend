@@ -44,7 +44,8 @@ const {
   disconnectBranchSessions,
   disconnectPoolSessions,
   disconnectFilteredCustomerSessions,
-  disconnectBySessionId
+  disconnectBySessionId,
+  checkUsernameAvailability
 } = require('../controllers/customer.controller');
 
 const isAuthenticated = require('../middlewares/isAuthenticated');
@@ -122,6 +123,7 @@ module.exports = (prisma) => {
   router.patch('/:id/provisioning-status', checkPermission('customer_provision_services'), updateCustomerProvisioningStatus);
 
   router.get('/', checkAnyPermission(['customer_read', 'customers_list', 'tasks_read_self', 'tasks_update']), listCustomers);
+  router.get('/check-username', checkAnyPermission(['customer_create', 'customers_create', 'customer_read', 'customers_list']), checkUsernameAvailability);
   router.get('/summary', checkAnyPermission(['customer_read', 'customers_list']), getCustomerStatusSummary); // New endpoint
   router.post('/by-phone',
     checkAnyPermission(['customer_read', 'customers_list']),

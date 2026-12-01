@@ -171,8 +171,45 @@ async function ensureWalletSchemaBeforeTx(prisma) {
   await ensureFinanceSchemaOnce(prisma);
 }
 
+async function getBranchCreditPolicy(prismaOrTx, { ispId, customer }) {
+  await ensureFinanceSchemaOnce(prismaOrTx);
+  const effectiveBranchId = customer?.subBranchId
+    ? Number(customer.subBranchId)
+    : (customer?.branchId ? Number(customer.branchId) : null);
+  if (!effectiveBranchId) {
+    return { allowCredit: true, deductBalanceOnCredit: true, branchName: null };
+  }
+  const rows = await prismaOrTx.$queryRawUnsafe(
+    'SELECT id, name, allowCredit, deductBalanceOnCredit FROM `branches` WHERE id = ? AND ispId = ? AND isDeleted = 0 LIMIT 1',
+    effectiveBranchId,
+    Number(ispId)
+  ).catch(() => []);
+  const row = rows?.[0];
+  if (!row) {
+    return { allowCredit: true, deductBalanceOnCredit: true, branchName: null };
+  }
+  return {
+    allowCredit: row.allowCredit !== 0 && row.allowCredit !== false,
+    deductBalanceOnCredit: row.deductBalanceOnCredit !== 0 && row.deductBalanceOnCredit !== false,
+    branchName: row.name || null
+  };
+}
+
+async function hasCreditOrderWalletDeduction(tx, { ispId, orderId }) {
+  if (!orderId) return false;
+  const rows = await tx.$queryRawUnsafe(
+    'SELECT id FROM `wallet_transactions` WHERE ispId = ? AND transactionType = ? AND referenceNumber = ? LIMIT 1',
+    Number(ispId),
+    'RECHARGE_DEDUCT',
+    `CREDIT-ORD-${Number(orderId)}`
+  ).catch(() => []);
+  return Array.isArray(rows) && rows.length > 0;
+}
+
 module.exports = {
   roundMoney,
   validateAndDeductWalletForRecharge,
-  ensureWalletSchemaBeforeTx
+  ensureWalletSchemaBeforeTx,
+  getBranchCreditPolicy,
+  hasCreditOrderWalletDeduction
 };
