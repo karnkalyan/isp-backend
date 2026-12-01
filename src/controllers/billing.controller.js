@@ -1404,11 +1404,17 @@ async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYe
             fiscalYearId: fiscalYear.id,
             isDeleted: false,
             customer: { ispId },
-            ...(checkPaidOnlyDuplicate ? { isPaid: true } : {})
+            ...(checkPaidOnlyDuplicate ? { OR: [{ isPaid: true }, { paymentId: 'CANCELLED' }, { isActive: false }] } : {})
         };
         const existingInvoice = await prisma.customerOrderManagement.findFirst({ where: duplicateWhere });
         if (existingInvoice) {
-            return { ok: false, error: 'Invoice number is already used/duplicate in this fiscal year' };
+            const isVoided = !existingInvoice.isActive || String(existingInvoice.paymentId || '').toUpperCase() === 'CANCELLED';
+            return {
+                ok: false,
+                error: isVoided
+                    ? `Invoice number ${rawInvoiceStr} was cancelled/voided (not freed) in this fiscal year and cannot be reused`
+                    : 'Invoice number is already used/duplicate in this fiscal year'
+            };
         }
 
         if (activeRanges.length > 0) {
