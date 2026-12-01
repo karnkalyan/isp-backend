@@ -54,6 +54,13 @@ async function runEnsureFinanceSchema(prisma) {
   await ensureColumnExists(
     prisma,
     'branches',
+    'allowTrialToActive',
+    'ALTER TABLE `branches` ADD COLUMN `allowTrialToActive` BOOLEAN NOT NULL DEFAULT TRUE'
+  );
+
+  await ensureColumnExists(
+    prisma,
+    'branches',
     'walletBalance',
     'ALTER TABLE `branches` ADD COLUMN `walletBalance` DOUBLE NOT NULL DEFAULT 0'
   );

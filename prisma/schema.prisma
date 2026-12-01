@@ -40,6 +40,7 @@ model Branch {
   invoiceNumberRequired    Boolean @default(true)
   allowCredit              Boolean @default(true)
   deductBalanceOnCredit    Boolean @default(true)
+  allowTrialToActive       Boolean @default(true)
   walletBalance            Float   @default(0)
   smsEnabled               Boolean @default(true)
   smsUseParentProvider     Boolean @default(true)

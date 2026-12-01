@@ -1527,6 +1527,44 @@ async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYe
     };
 }
 
+async function assertCanConvertTrialToActive(prisma, { req, customer, subscription = null }) {
+    const isTrialCustomer = !customer?.isRechargeable || Boolean(subscription?.isTrial);
+    if (!isTrialCustomer) return { ok: true };
+
+    const roleName = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
+    const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleName);
+    if (isAdmin && !req.branchId) {
+        return { ok: true };
+    }
+
+    const masterSetting = await prisma.iSPSettings.findFirst({
+        where: { ispId: req.ispId, key: 'allowBranchesConvertTrialToActive' },
+        select: { value: true }
+    }).catch(() => null);
+    if (masterSetting && String(masterSetting.value).toLowerCase() === 'false') {
+        return {
+            ok: false,
+            status: 403,
+            error: 'Converting trial subscribers to active by branches is disabled in System Settings. Only an administrator can recharge trial customers.'
+        };
+    }
+
+    const { getBranchCreditPolicy } = require('../utils/walletHelper');
+    const branchCustomer = req.branchId
+        ? { ...customer, branchId: req.branchId, subBranchId: null }
+        : customer;
+    const branchPolicy = await getBranchCreditPolicy(prisma, { ispId: req.ispId, customer: branchCustomer });
+    if (!branchPolicy.allowTrialToActive) {
+        return {
+            ok: false,
+            status: 403,
+            error: `${branchPolicy.branchName || 'This branch'} is not allowed to convert trial subscribers to active. Enable "Allow Trial to Active" in Branch Actions or contact an administrator.`
+        };
+    }
+
+    return { ok: true };
+}
+
 /**
  * Pay an arbitrary order with invoice ID validation
  */
@@ -1554,12 +1592,21 @@ async function payOrder(req, res, next) {
                 id: true,
                 branchId: true,
                 subBranchId: true,
+                isRechargeable: true,
                 customerUniqueId: true,
                 lead: { select: { firstName: true, lastName: true } }
             }
         });
 
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+        const orderSub = order.subscriptionId
+            ? await prisma.customerSubscription.findUnique({ where: { id: order.subscriptionId }, select: { isTrial: true } })
+            : null;
+        const trialCheck = await assertCanConvertTrialToActive(prisma, { req, customer, subscription: orderSub });
+        if (!trialCheck.ok) {
+            return res.status(trialCheck.status || 403).json({ error: trialCheck.error });
+        }
 
         if (amount === undefined || amount === null) {
             return res.status(400).json({ error: 'Payment amount is required for validation' });
@@ -1722,6 +1769,18 @@ async function renewSubscription(req, res, next) {
         });
 
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+        if (packagePriceId) {
+            const existingTrialSub = await prisma.customerSubscription.findFirst({
+                where: { customerId: customer.id, isActive: true },
+                orderBy: { createdAt: 'desc' },
+                select: { isTrial: true }
+            });
+            const trialCheck = await assertCanConvertTrialToActive(prisma, { req, customer, subscription: existingTrialSub });
+            if (!trialCheck.ok) {
+                return res.status(trialCheck.status || 403).json({ error: trialCheck.error });
+            }
+        }
 
         const packageBranchId = customer.subBranchId || customer.branchId;
         if (packageBranchId) {
@@ -2772,6 +2831,18 @@ async function createCustomInvoice(req, res, next) {
             }
         });
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+        if (packagePriceId) {
+            const existingTrialSub = await prisma.customerSubscription.findFirst({
+                where: { customerId: customer.id, isActive: true },
+                orderBy: { createdAt: 'desc' },
+                select: { isTrial: true }
+            });
+            const trialCheck = await assertCanConvertTrialToActive(prisma, { req, customer, subscription: existingTrialSub });
+            if (!trialCheck.ok) {
+                return res.status(trialCheck.status || 403).json({ error: trialCheck.error });
+            }
+        }
 
         let pkgPrice = null;
         let packageLineItems = [];

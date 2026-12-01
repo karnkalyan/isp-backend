@@ -177,20 +177,21 @@ async function getBranchCreditPolicy(prismaOrTx, { ispId, customer }) {
     ? Number(customer.subBranchId)
     : (customer?.branchId ? Number(customer.branchId) : null);
   if (!effectiveBranchId) {
-    return { allowCredit: true, deductBalanceOnCredit: true, branchName: null };
+    return { allowCredit: true, deductBalanceOnCredit: true, allowTrialToActive: true, branchName: null };
   }
   const rows = await prismaOrTx.$queryRawUnsafe(
-    'SELECT id, name, allowCredit, deductBalanceOnCredit FROM `branches` WHERE id = ? AND ispId = ? AND isDeleted = 0 LIMIT 1',
+    'SELECT id, name, allowCredit, deductBalanceOnCredit, allowTrialToActive FROM `branches` WHERE id = ? AND ispId = ? AND isDeleted = 0 LIMIT 1',
     effectiveBranchId,
     Number(ispId)
   ).catch(() => []);
   const row = rows?.[0];
   if (!row) {
-    return { allowCredit: true, deductBalanceOnCredit: true, branchName: null };
+    return { allowCredit: true, deductBalanceOnCredit: true, allowTrialToActive: true, branchName: null };
   }
   return {
     allowCredit: row.allowCredit !== 0 && row.allowCredit !== false,
     deductBalanceOnCredit: row.deductBalanceOnCredit !== 0 && row.deductBalanceOnCredit !== false,
+    allowTrialToActive: row.allowTrialToActive !== 0 && row.allowTrialToActive !== false,
     branchName: row.name || null
   };
 }
