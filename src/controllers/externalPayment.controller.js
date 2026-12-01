@@ -230,7 +230,7 @@ function buildCustomerLookupConditions(lookupValue, lookupType = 'all') {
   return conditions;
 }
 
-const getCustomerContext = async (req, lookupValue, packageId = null, desiredDuration = null, desiredPackageName = null, lookupType = 'all') => {
+const getCustomerContext = async (req, lookupValue, packageId = null, desiredDuration = null, desiredPackageName = null, lookupType = 'all', requestedInvoiceId = null) => {
   if (!lookupValue) {
     const error = new Error("Customer identifier (username / email / subscriber user / phone / secondary number / customer ID) is required");
     error.code = "01";
@@ -534,11 +534,15 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     subscription: customer.customerSubscriptions?.[0],
     packagePrice,
     aggregatedItems: baseAggregatedItems,
-    requestedPackageId: packageId
+    requestedPackageId: packageId,
+    requestedInvoiceId
   });
   const totalAmount = dueCtx.totalAmount;
   const aggregatedItems = dueCtx.aggregatedItems;
   const unpaidOrderIds = dueCtx.unpaidOrderIds;
+  const unpaidOrders = dueCtx.unpaidOrders || [];
+  const unpaidInvoices = dueCtx.unpaidInvoices || [];
+  const unpaidPackages = dueCtx.unpaidPackages || [];
   const payOnlyInvoices = dueCtx.payOnlyInvoices;
 
   const fullName = [customer.lead?.firstName, customer.lead?.middleName, customer.lead?.lastName]
@@ -561,6 +565,9 @@ const getCustomerContext = async (req, lookupValue, packageId = null, desiredDur
     subscriberUsername,
     allowedPlanIds,
     unpaidOrderIds,
+    unpaidOrders,
+    unpaidInvoices,
+    unpaidPackages,
     payOnlyInvoices
   };
 };
@@ -615,39 +622,51 @@ const paymentInquiry = async (req, res) => {
 
   try {
     const context = await getCustomerContext(req, requestId, null, null, null, effectiveLookupType);
-    const { customer, pkg, totalAmount, fullName, primaryConnectionUsername, subscriberUsername, allowedPlanIds } = context;
+    const {
+      customer,
+      pkg,
+      totalAmount,
+      fullName,
+      primaryConnectionUsername,
+      subscriberUsername,
+      payOnlyInvoices,
+      unpaidInvoices,
+      unpaidPackages
+    } = context;
 
-    // Fetch ALL active packages (1m, 3m, 6m, 12m, etc.) created under the customer's assigned Speed Plan(s)
-    const planPackages = await fetchPlanPackagesForCustomer(prisma, customer, customer.subscribedPkg || customer.packagePrice || pkg);
     const isRechargeable = Boolean(customer.isRechargeable);
 
-    const packagesList = planPackages.map((p) => ({
-      id: p.id,
-      name: p.packageName,
-      plan_name: p.planName,
-      duration: p.packageDuration,
-      display: `${p.packageName} [ ${p.packageDuration} @ Rs. ${p.amount} ]`,
-      amount: p.amount,
-      initial_amount: p.initialAmount,
-      renewal_amount: p.renewalAmount,
-      is_current: p.isCurrent
-    }));
-
-    // Get available payment methods (dynamic + standard fallback)
-    const paymentMethods = await prisma.billingPaymentMethod.findMany({
-      where: { ispId: Number(req.ispId || 1), isEnabled: true },
-      select: { code: true, name: true, isDefault: true }
-    });
-
-    let availableModes = paymentMethods.map(m => ({ code: m.code, name: m.name, default: m.isDefault }));
-    if (availableModes.length === 0) {
-      availableModes = DEFAULT_PAYMENT_MODES.map(m => ({ code: m.code, name: m.name, default: m.default }));
+    // If customer has unpaid invoice(s), show ONLY the unpaid invoice(s) to pay first!
+    let packagesList;
+    if (payOnlyInvoices && unpaidPackages.length > 0) {
+      packagesList = unpaidPackages.map((u) => ({
+        id: u.invoice_id || u.package_id || null,
+        invoice_id: u.invoice_id || null,
+        name: u.name,
+        duration: u.duration,
+        display: `${u.name} [ Rs. ${u.amount} ]`,
+        amount: u.amount,
+        is_unpaid_invoice: true
+      }));
+    } else {
+      const planPackages = await fetchPlanPackagesForCustomer(prisma, customer, customer.subscribedPkg || customer.packagePrice || pkg);
+      packagesList = planPackages.map((p) => ({
+        id: p.id,
+        name: p.packageName,
+        plan_name: p.planName,
+        duration: p.packageDuration,
+        display: `${p.packageName} [ ${p.packageDuration} @ Rs. ${p.amount} ]`,
+        amount: p.amount,
+        is_current: p.isCurrent
+      }));
     }
 
     return res.status(200).json({
       response_code: 0,
       response_message: "success",
       request_id: String(requestId),
+      payment_type: payOnlyInvoices ? "UNPAID_INVOICE" : "PACKAGE_RENEWAL",
+      amount: totalAmount,
       customer: {
         id: customer.id,
         customer_unique_id: customer.customerUniqueId,
@@ -663,14 +682,17 @@ const paymentInquiry = async (req, res) => {
           : null,
         is_rechargeable: isRechargeable
       },
-      current_package: {
-        id: pkg.id,
-        name: pkg.packageName,
-        duration: pkg.packageDuration,
-        amount: totalAmount
-      },
-      packages: packagesList,
-      payment_modes: availableModes
+      ...(payOnlyInvoices
+        ? { unpaid_invoices: unpaidInvoices }
+        : {
+            current_package: {
+              id: pkg.id,
+              name: pkg.packageName,
+              duration: pkg.packageDuration,
+              amount: totalAmount
+            }
+          }),
+      packages: packagesList
     });
 
   } catch (err) {
@@ -790,8 +812,9 @@ const processPayment = async (req, res) => {
       });
     }
 
-    // 1. Get Customer Context (resolving customer, target package, duration, pricing)
-    const context = await getCustomerContext(req, lookupValue, packageId, duration, packageName, effectiveLookupType);
+    // 1. Get Customer Context (resolving customer, target package, duration, pricing, and unpaid invoices first)
+    const requestedInvoiceId = req.body.invoice_id || req.body.invoiceId || null;
+    const context = await getCustomerContext(req, lookupValue, packageId, duration, packageName, effectiveLookupType, requestedInvoiceId);
     const {
       customer, pkg, totalAmount, aggregatedItems,
       fullName, otcItems, primaryConnectionUsername
@@ -980,31 +1003,40 @@ const processPayment = async (req, res) => {
         data: { isActive: true }
       });
 
-      // D. Create Customer Order Management Record
-      const newOrder = await tx.customerOrderManagement.create({
-        data: {
-          customer: { connect: { id: customer.id } },
-          subscription: { connect: { id: updatedSubscription.id } },
-          packagePrice: { connect: { id: pkg.id } },
-          packageStart: updatedSubscription.planStart,
-          packageEnd: updatedSubscription.planEnd,
-          totalAmount: finalAmount,
-          orderDate: new Date(),
-          isActive: true,
-          isDeleted: false,
-          isPaid: true,
-          paymentId: `EXTERNAL_${paymentMode}`,
-          paymentMethodId: billingMethod?.id || null,
-          items: {
-            create: orderItemsData.map(it => ({
-              itemName: it.itemName,
-              referenceId: it.referenceId,
-              itemPrice: it.itemPrice
-            }))
-          }
-        },
-        include: { items: true }
-      });
+      // D. Settle existing unpaid invoice(s) without creating duplicate order, OR create new renewal order
+      let newOrder;
+      if (context.payOnlyInvoices && Array.isArray(context.unpaidOrderIds) && context.unpaidOrderIds.length > 0) {
+        newOrder = await tx.customerOrderManagement.findFirst({
+          where: { id: Number(context.unpaidOrderIds[0]) },
+          include: { items: true }
+        });
+      }
+      if (!newOrder) {
+        newOrder = await tx.customerOrderManagement.create({
+          data: {
+            customer: { connect: { id: customer.id } },
+            subscription: { connect: { id: updatedSubscription.id } },
+            packagePrice: { connect: { id: pkg.id } },
+            packageStart: updatedSubscription.planStart,
+            packageEnd: updatedSubscription.planEnd,
+            totalAmount: finalAmount,
+            orderDate: new Date(),
+            isActive: true,
+            isDeleted: false,
+            isPaid: true,
+            paymentId: `EXTERNAL_${paymentMode}`,
+            paymentMethodId: billingMethod?.id || null,
+            items: {
+              create: orderItemsData.map(it => ({
+                itemName: it.itemName,
+                referenceId: it.referenceId,
+                itemPrice: it.itemPrice
+              }))
+            }
+          },
+          include: { items: true }
+        });
+      }
 
       const referenceCode = generateExternalReferenceCode(newOrder.id);
 

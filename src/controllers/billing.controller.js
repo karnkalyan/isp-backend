@@ -1989,6 +1989,7 @@ async function createCustomInvoice(req, res, next) {
     try {
         const {
             customerId,
+            packageId = null,
             items = [],
             invoiceType = 'cash',
             paymentMethodId,
@@ -1997,8 +1998,9 @@ async function createCustomInvoice(req, res, next) {
         } = req.body || {};
 
         if (!customerId) return res.status(400).json({ error: 'customerId is required' });
-        if (!Array.isArray(items) || items.length === 0) {
-            return res.status(400).json({ error: 'At least one invoice item is required' });
+        const hasPackageId = packageId !== null && packageId !== undefined && String(packageId).trim() !== '';
+        if (!hasPackageId && (!Array.isArray(items) || items.length === 0)) {
+            return res.status(400).json({ error: 'Select an internet plan/package or add at least one invoice item' });
         }
 
         const customer = await prisma.customer.findFirst({
@@ -2006,27 +2008,79 @@ async function createCustomInvoice(req, res, next) {
                 id: Number(customerId),
                 ispId: req.ispId,
                 isDeleted: false,
-                ...(req.branchId ? { branchId: req.branchId } : {})
+                ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
             },
-            select: { id: true, branchId: true, subBranchId: true }
+            include: {
+                lead: { select: { firstName: true, lastName: true } }
+            }
         });
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+        let pkgPrice = null;
+        let packageLineItems = [];
+        let packageTotalWithTax = 0;
+
+        if (hasPackageId) {
+            pkgPrice = await prisma.packagePrice.findUnique({
+                where: { id: Number(packageId) },
+                include: {
+                    packagePlanDetails: { select: { id: true, planName: true } },
+                    oneTimeCharges: { where: { isDeleted: false } }
+                }
+            });
+            if (!pkgPrice || pkgPrice.isDeleted || !pkgPrice.isActive || pkgPrice.ispId !== req.ispId) {
+                return res.status(404).json({ error: 'Selected internet package not found' });
+            }
+
+            const packageBranchId = customer.subBranchId || customer.branchId;
+            if (packageBranchId) {
+                const assigned = await prisma.packagePlanBranch.findUnique({
+                    where: { packagePlanId_branchId: { packagePlanId: pkgPrice.planId, branchId: Number(packageBranchId) } }
+                });
+                if (!assigned) {
+                    return res.status(400).json({ error: 'Selected internet plan is not assigned to this customer branch' });
+                }
+            }
+
+            const newPkgAmt =
+                pkgPrice.initialTotalWithTax !== null && pkgPrice.initialTotalWithTax !== undefined
+                    ? Number(pkgPrice.initialTotalWithTax)
+                    : Number(pkgPrice.price || 0);
+            const renewPkgAmt =
+                pkgPrice.renewAmountWithTax !== null && pkgPrice.renewAmountWithTax !== undefined
+                    ? Number(pkgPrice.renewAmountWithTax)
+                    : Number(pkgPrice.price || 0);
+            packageTotalWithTax = customer.isFree ? 0 : (customer.isRechargeable ? renewPkgAmt : newPkgAmt);
+
+            const relevantCharges = customer.isFree
+                ? []
+                : (pkgPrice.oneTimeCharges || []).filter((c) => (customer.isRechargeable ? c.isRenewal === true : true));
+            const chargeItems = relevantCharges.map((item) => ({
+                itemName: item.name || 'Package Charge',
+                referenceId: item.referenceId || null,
+                itemPrice: Math.round(Number(item.amount || 0) * 100) / 100
+            }));
+            const chargeSum = chargeItems.reduce((s, i) => s + i.itemPrice, 0);
+            const basePrice = customer.isFree ? 0 : Number(pkgPrice.price || 0);
+            const remainder = Math.max(0, Math.round((basePrice - chargeSum) * 100) / 100);
+            const pkgLabel = `${pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName}${pkgPrice.packageDuration ? ` (${pkgPrice.packageDuration})` : ''}`;
+
+            if (remainder > 0 || chargeItems.length === 0) {
+                packageLineItems.push({
+                    itemName: pkgLabel,
+                    referenceId: pkgPrice.referenceId || null,
+                    itemPrice: remainder
+                });
+            }
+            packageLineItems.push(...chargeItems);
+        }
 
         const isCredit = String(invoiceType || 'cash').trim().toLowerCase() === 'credit';
         const fiscalYear = await resolveActiveFiscalYear(prisma, req.ispId, fiscalYearId);
         if (!fiscalYear) return res.status(400).json({ error: 'Select an active fiscal year' });
 
-        const paymentMethod = (!isCredit && paymentMethodId)
-            ? await prisma.billingPaymentMethod.findFirst({
-                where: { id: Number(paymentMethodId), ispId: req.ispId, isEnabled: true }
-            })
-            : null;
-        if (!isCredit && !paymentMethod) {
-            return res.status(400).json({ error: 'Select an enabled payment method' });
-        }
-
-        const preparedItems = items
-            .map(it => {
+        const preparedItems = (Array.isArray(items) ? items : [])
+            .map((it) => {
                 const qty = Math.max(1, Number(it.quantity || 1));
                 const unitPrice = Math.max(0, Number(it.unitPrice ?? it.amount ?? 0));
                 const lineBase = Math.round(qty * unitPrice * 100) / 100;
@@ -2038,42 +2092,195 @@ async function createCustomInvoice(req, res, next) {
                     lineTotal
                 };
             })
-            .filter(it => it.itemName && it.lineTotal >= 0);
+            .filter((it) => it.itemName && it.lineTotal >= 0);
 
-        if (preparedItems.length === 0) {
-            return res.status(400).json({ error: 'No valid invoice items provided' });
+        if (!pkgPrice && preparedItems.length === 0) {
+            return res.status(400).json({ error: 'No valid invoice items or internet package provided' });
         }
 
-        const totalAmount = Math.round(preparedItems.reduce((s, it) => s + it.lineTotal, 0) * 100) / 100;
+        const customItemsTotal = Math.round(preparedItems.reduce((s, it) => s + it.lineTotal, 0) * 100) / 100;
+        const totalAmount = Math.round((packageTotalWithTax + customItemsTotal) * 100) / 100;
+        const isZeroCharge = totalAmount === 0;
 
-        const order = await prisma.customerOrderManagement.create({
-            data: {
-                customerId: customer.id,
-                subscriptionId: null,
-                package: null,
-                orderDate: new Date(),
-                totalAmount,
-                isPaid: !isCredit,
-                isActive: true,
-                invoiceId: !isCredit && invoiceId ? String(invoiceId).trim() : null,
-                paymentId: isCredit ? 'CREDIT' : paymentMethod.code,
-                fiscalYearId: fiscalYear.id,
-                paymentMethodId: isCredit ? null : paymentMethod.id,
-                updatedAt: new Date(),
-                items: {
-                    create: preparedItems.map(i => ({
-                        itemName: i.itemName,
-                        referenceId: i.referenceId,
-                        itemPrice: i.itemPrice
-                    }))
+        const paymentMethod = (!isCredit && paymentMethodId)
+            ? await prisma.billingPaymentMethod.findFirst({
+                where: { id: Number(paymentMethodId), ispId: req.ispId, isEnabled: true }
+            })
+            : null;
+        if (!isCredit && !isZeroCharge && !paymentMethod) {
+            return res.status(400).json({ error: 'Select an enabled payment method' });
+        }
+
+        const invValidation = await validateCustomerInvoiceNumber(prisma, {
+            ispId: req.ispId,
+            customer,
+            fiscalYear,
+            invoiceId: isCredit || isZeroCharge ? null : invoiceId,
+            isCredit,
+            checkPaidOnlyDuplicate: false,
+            skipInvoiceRequirement: isCredit || isZeroCharge
+        });
+        if (!invValidation.ok) {
+            return res.status(400).json({ error: invValidation.error });
+        }
+
+        // Resolve subscription window if an internet package recharge is included
+        let existingSub = null;
+        let planStart = null;
+        let planEnd = null;
+        if (pkgPrice) {
+            existingSub = await prisma.customerSubscription.findFirst({
+                where: { customerId: customer.id, isActive: true },
+                orderBy: { createdAt: 'desc' }
+            });
+            if (existingSub) {
+                const renewalWindow = await getRenewalWindow(prisma, req.ispId, existingSub);
+                planStart = renewalWindow.planStart;
+                planEnd = computeExpiryFromBase(planStart, pkgPrice.packageDuration);
+                if (renewalWindow.trialDeductionDays > 0) {
+                    planEnd.setDate(planEnd.getDate() - renewalWindow.trialDeductionDays);
                 }
-            },
-            include: { items: true }
+            } else {
+                planStart = atPlanBoundary();
+                planEnd = computeExpiryFromBase(planStart, pkgPrice.packageDuration);
+            }
+        }
+
+        const {
+            ensureWalletSchemaBeforeTx,
+            validateAndDeductWalletForRecharge
+        } = require('../utils/walletHelper');
+        await ensureWalletSchemaBeforeTx(prisma);
+
+        const customerFullName = customer.lead
+            ? `${customer.lead.firstName || ''} ${customer.lead.lastName || ''}`.trim()
+            : (customer.customerUniqueId || `Customer #${customer.id}`);
+        const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
+
+        const allOrderItems = [
+            ...packageLineItems,
+            ...preparedItems.map((i) => ({
+                itemName: i.itemName,
+                referenceId: i.referenceId,
+                itemPrice: i.itemPrice
+            }))
+        ];
+
+        const { order, createdSub, walletDeduction } = await prisma.$transaction(async (tx) => {
+            let walletDeduction = null;
+            if (!isCredit && !isZeroCharge && totalAmount > 0) {
+                walletDeduction = await validateAndDeductWalletForRecharge(tx, {
+                    ispId: req.ispId,
+                    customer,
+                    amount: totalAmount,
+                    paymentMethod: paymentMethod?.code || 'CASH',
+                    referenceNumber: invoiceId ? String(invoiceId).trim() : `INV-CUST-${customer.id}`,
+                    notes: `${pkgPrice ? `Plan (${pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName}) + ` : ''}Custom invoice for ${customerFullName}`,
+                    performedById: req.user?.id || null,
+                    performedByName: performerName
+                });
+            }
+
+            let createdSub = null;
+            if (pkgPrice) {
+                if (existingSub) {
+                    await tx.customerSubscription.update({
+                        where: { id: existingSub.id },
+                        data: { isActive: false }
+                    });
+                }
+                createdSub = await tx.customerSubscription.create({
+                    data: {
+                        customerId: customer.id,
+                        package: pkgPrice.id,
+                        planStart,
+                        planEnd,
+                        isTrial: false,
+                        isActive: true,
+                        isInvoicing: true,
+                        extensionCount: 0,
+                        graceDaysBalance: 0,
+                        compensationDays: 0,
+                        adminExtensionDays: 0
+                    }
+                });
+
+                await tx.customer.update({
+                    where: { id: customer.id },
+                    data: {
+                        subscribedPkgId: pkgPrice.id,
+                        assignedPkg: pkgPrice.id,
+                        isRechargeable: true,
+                        status: 'active',
+                        onboardStatus: 'fully_onboarded'
+                    }
+                });
+                await tx.customerServiceConnection.updateMany({
+                    where: { customerId: customer.id },
+                    data: { status: 'active' }
+                });
+                await tx.connectionUser.updateMany({
+                    where: { customerId: customer.id, isDeleted: false },
+                    data: { isActive: true }
+                });
+            }
+
+            if (invValidation.matchedRange && invoiceId) {
+                await tx.branchInvoiceRange.update({
+                    where: { id: invValidation.matchedRange.id },
+                    data: {
+                        current: Math.max(Number(invValidation.matchedRange.current), Number(invoiceId) + 1),
+                        updatedAt: new Date()
+                    }
+                });
+            }
+
+            const order = await tx.customerOrderManagement.create({
+                data: {
+                    customerId: customer.id,
+                    subscriptionId: createdSub ? createdSub.id : null,
+                    package: pkgPrice ? pkgPrice.id : null,
+                    orderDate: new Date(),
+                    ...(planStart ? { packageStart: planStart } : {}),
+                    ...(planEnd ? { packageEnd: planEnd } : {}),
+                    totalAmount,
+                    isPaid: !isCredit,
+                    approvedForOnlinePayment: isCredit ? true : false,
+                    isActive: true,
+                    invoiceId: !isCredit && !isZeroCharge && invoiceId ? String(invoiceId).trim() : null,
+                    paymentId: isCredit ? 'CREDIT' : (paymentMethod ? paymentMethod.code : 'FREE'),
+                    fiscalYearId: fiscalYear.id,
+                    paymentMethodId: isCredit ? null : (paymentMethod ? paymentMethod.id : null),
+                    updatedAt: new Date(),
+                    items: {
+                        create: allOrderItems
+                    }
+                },
+                include: { items: true }
+            });
+
+            return { order, createdSub, walletDeduction };
         });
 
-        await syncPaidOrderAccounting(prisma, req.ispId, order.id);
-        return res.status(201).json({ success: true, order });
+        if (createdSub && planEnd) {
+            const pppUsers = await prisma.connectionUser.findMany({
+                where: { customerId: customer.id, isDeleted: false, isActive: true },
+                select: { username: true }
+            }).catch(() => []);
+            if (pppUsers.length > 0) {
+                await syncRadiusExpirationAndDisconnect(req.ispId, pppUsers, planEnd, 'custom invoice plan recharge');
+            }
+        }
+
+        if (!isCredit) {
+            await syncPaidOrderAccounting(prisma, req.ispId, order.id);
+        }
+
+        return res.status(201).json({ success: true, order, subscription: createdSub, walletDeduction });
     } catch (err) {
+        if (err && err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
         return next(err);
     }
 }

@@ -4,15 +4,91 @@ async function getUnpaidCreditOrders(prisma, customerId) {
     where: {
       customerId: Number(customerId),
       isPaid: false,
-      approvedForOnlinePayment: true,
       isDeleted: false,
-      isActive: true
+      isActive: true,
+      totalAmount: { gt: 0 }
     },
     orderBy: { createdAt: 'asc' },
     include: {
-      items: true
+      items: true,
+      packagePrice: {
+        select: {
+          id: true,
+          packageName: true,
+          packageDuration: true,
+          packagePlanDetails: { select: { planName: true } }
+        }
+      }
     }
   });
+}
+
+function formatUnpaidOrdersSummary(unpaidOrders) {
+  const list = Array.isArray(unpaidOrders) ? unpaidOrders : [];
+  const unpaidTotal = Math.round(
+    list.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0) * 100
+  ) / 100;
+
+  const unpaidInvoices = list.map((o) => {
+    const planLabel = o.packagePrice
+      ? `${o.packagePrice.packagePlanDetails?.planName || o.packagePrice.packageName}${o.packagePrice.packageDuration ? ` (${o.packagePrice.packageDuration})` : ''}`
+      : null;
+    const itemNames = Array.isArray(o.items) ? o.items.map((i) => i.itemName).filter(Boolean) : [];
+    const label = planLabel
+      ? `Unpaid Invoice #${o.invoiceId || o.id} - ${planLabel}${itemNames.length > 1 ? ` + ${itemNames.length - 1} item(s)` : ''}`
+      : `Unpaid Invoice #${o.invoiceId || o.id}${itemNames.length > 0 ? ` (${itemNames.slice(0, 2).join(', ')})` : ''}`;
+
+    return {
+      invoice_id: o.id,
+      invoice_number: o.invoiceId || `INV-${o.id}`,
+      order_date: o.orderDate ? new Date(o.orderDate).toISOString().slice(0, 10) : null,
+      package_id: o.package || null,
+      package_name: planLabel,
+      label,
+      amount: Math.round(Number(o.totalAmount || 0) * 100) / 100,
+      items: (o.items || []).map((it) => ({
+        name: it.itemName,
+        amount: Math.round(Number(it.itemPrice || 0) * 100) / 100
+      }))
+    };
+  });
+
+  const unpaidPackages =
+    unpaidInvoices.length === 1
+      ? [
+          {
+            package_id: unpaidInvoices[0].package_id,
+            invoice_id: unpaidInvoices[0].invoice_id,
+            name: unpaidInvoices[0].label,
+            duration: 'Unpaid Invoice',
+            amount: unpaidInvoices[0].amount
+          }
+        ]
+      : unpaidInvoices.length > 1
+        ? [
+            {
+              package_id: null,
+              invoice_id: null,
+              invoice_ids: unpaidInvoices.map((u) => u.invoice_id),
+              name: `Pay All Unpaid Invoices (${unpaidInvoices.map((u) => `#${u.invoice_number}`).join(', ')})`,
+              duration: `${unpaidInvoices.length} Unpaid Invoices`,
+              amount: unpaidTotal
+            },
+            ...unpaidInvoices.map((u) => ({
+              package_id: u.package_id,
+              invoice_id: u.invoice_id,
+              name: u.label,
+              duration: 'Unpaid Invoice',
+              amount: u.amount
+            }))
+          ]
+        : [];
+
+  return {
+    unpaidTotal,
+    unpaidInvoices,
+    unpaidPackages
+  };
 }
 
 async function resolveGatewayDueContext({
@@ -21,76 +97,57 @@ async function resolveGatewayDueContext({
   subscription,
   packagePrice,
   aggregatedItems,
-  requestedPackageId
+  requestedPackageId,
+  requestedInvoiceId = null
 }) {
-  const showFirstSetting = customer?.ispId
-    ? await prisma.iSPSettings.findFirst({
-        where: {
-          ispId: Number(customer.ispId),
-          key: { in: ['showFirstInvoiceOnExternalPayment', 'show_first_invoice_on_external'] }
-        }
-      }).catch(() => null)
-    : null;
-
-  const showFirstInvoice = showFirstSetting
-    ? String(showFirstSetting.value || '').trim().toLowerCase() === 'true'
-    : false;
-
-  if (!showFirstInvoice) {
-    return {
-      totalAmount: packagePrice,
-      aggregatedItems,
-      unpaidOrderIds: [],
-      payOnlyInvoices: false
-    };
-  }
-
   const unpaidOrders = await getUnpaidCreditOrders(prisma, customer?.id);
   if (unpaidOrders.length === 0) {
     return {
-      totalAmount: packagePrice,
+      totalAmount: Math.round(Number(packagePrice || 0) * 100) / 100,
       aggregatedItems,
       unpaidOrderIds: [],
+      unpaidOrders: [],
+      unpaidInvoices: [],
+      unpaidPackages: [],
       payOnlyInvoices: false
     };
   }
 
-  const unpaidTotal = unpaidOrders.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
-  const unpaidItems = unpaidOrders.flatMap(o => {
+  // If a specific unpaid invoice_id was chosen, settle that one; otherwise settle all pending unpaid invoices first
+  const targetUnpaidOrders = requestedInvoiceId
+    ? unpaidOrders.filter((o) => Number(o.id) === Number(requestedInvoiceId))
+    : unpaidOrders;
+  const activeOrders = targetUnpaidOrders.length > 0 ? targetUnpaidOrders : unpaidOrders;
+
+  const { unpaidTotal, unpaidInvoices, unpaidPackages } = formatUnpaidOrdersSummary(activeOrders);
+  const unpaidItems = activeOrders.flatMap((o) => {
     if (Array.isArray(o.items) && o.items.length > 0) {
-      return o.items.map(it => ({
+      return o.items.map((it) => ({
         type: 'oneTime',
         name: `${it.itemName} (Inv #${o.invoiceId || o.id})`,
         amount: Number(it.itemPrice || 0),
         referenceId: it.referenceId || null
       }));
     }
-    return [{
-      type: 'oneTime',
-      name: `Unpaid Invoice #${o.invoiceId || o.id}`,
-      amount: Number(o.totalAmount || 0),
-      referenceId: null
-    }];
+    return [
+      {
+        type: 'oneTime',
+        name: `Unpaid Invoice #${o.invoiceId || o.id}`,
+        amount: Number(o.totalAmount || 0),
+        referenceId: null
+      }
+    ];
   });
 
-  const subActiveAndNotExpired = Boolean(subscription?.planEnd && new Date(subscription.planEnd) > new Date());
-  const onlyStandaloneInvoices = unpaidOrders.every(o => !o.package);
-  const payOnlyInvoices = subActiveAndNotExpired && !requestedPackageId && onlyStandaloneInvoices;
-
-  if (payOnlyInvoices) {
-    return {
-      totalAmount: Math.round(unpaidTotal * 100) / 100,
-      aggregatedItems: unpaidItems,
-      unpaidOrderIds: unpaidOrders.map(o => o.id),
-      payOnlyInvoices: true
-    };
-  }
-
+  // ALWAYS prioritize paying existing unpaid invoice(s) first before any new recharge!
   return {
-    totalAmount: Math.round((Number(packagePrice || 0) + unpaidTotal) * 100) / 100,
-    aggregatedItems: [...aggregatedItems, ...unpaidItems],
-    unpaidOrderIds: unpaidOrders.map(o => o.id),
-    payOnlyInvoices: false
+    totalAmount: unpaidTotal,
+    aggregatedItems: unpaidItems,
+    unpaidOrderIds: activeOrders.map((o) => o.id),
+    unpaidOrders: activeOrders,
+    unpaidInvoices,
+    unpaidPackages,
+    payOnlyInvoices: true
   };
 }
 
@@ -109,6 +166,7 @@ async function markUnpaidCreditOrdersPaid(tx, unpaidOrderIds, paymentCode, payme
 
 module.exports = {
   getUnpaidCreditOrders,
+  formatUnpaidOrdersSummary,
   resolveGatewayDueContext,
   markUnpaidCreditOrdersPaid
 };

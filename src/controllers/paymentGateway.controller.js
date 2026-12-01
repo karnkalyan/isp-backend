@@ -429,9 +429,45 @@ async function inquiry(req, res) {
     }
 
     const ctx = await getCustomerContext(req, lookupValue, null, null, null, lookupType);
-    const { customer, pkg, totalAmount, fullName, primaryConnectionUsername } = ctx;
+    const {
+      customer,
+      pkg,
+      totalAmount,
+      fullName,
+      primaryConnectionUsername,
+      payOnlyInvoices,
+      unpaidInvoices,
+      unpaidPackages
+    } = ctx;
 
-    // Only isOnline: true packages of customer's assigned/upgraded speed plan
+    const currentExpiry = customer.customerSubscriptions?.[0]?.planEnd
+      ? new Date(customer.customerSubscriptions[0].planEnd).toISOString().slice(0, 10)
+      : null;
+
+    // If customer has ANY unpaid invoice (Credit recharge / Custom invoice), show ONLY unpaid invoice(s) to pay first!
+    if (payOnlyInvoices && unpaidInvoices.length > 0) {
+      return res.status(200).json({
+        response_code: 0,
+        error_code: 'PG_0000',
+        response_message: 'success',
+        request_id: String(lookupValue),
+        payment_type: 'UNPAID_INVOICE',
+        amount: Number(totalAmount || 0),
+        customer: {
+          id: customer.id,
+          customer_unique_id: customer.customerUniqueId || String(customer.id),
+          customer_name: fullName,
+          username: primaryConnectionUsername,
+          phone: customer.lead?.phoneNumber || null,
+          status: customer.status,
+          expiry_date: currentExpiry
+        },
+        unpaid_invoices: unpaidInvoices,
+        packages: unpaidPackages
+      });
+    }
+
+    // Normal case (no unpaid invoices): show all isOnline: true packages of the customer's assigned/upgraded speed plan
     const planPackages = await fetchPlanPackagesForCustomer(
       prisma,
       customer,
@@ -445,15 +481,12 @@ async function inquiry(req, res) {
       amount: Number(p.amount || 0)
     }));
 
-    const currentExpiry = customer.customerSubscriptions?.[0]?.planEnd
-      ? new Date(customer.customerSubscriptions[0].planEnd).toISOString().slice(0, 10)
-      : null;
-
     return res.status(200).json({
       response_code: 0,
       error_code: 'PG_0000',
       response_message: 'success',
       request_id: String(lookupValue),
+      payment_type: 'PACKAGE_RENEWAL',
       amount: Number(totalAmount || 0),
       customer: {
         id: customer.id,
@@ -517,6 +550,7 @@ async function initiatePayment(req, res) {
 
     const lookupType = body.lookup_type || body.lookupType || 'all';
     const packageId = body.package_id || body.packageId || null;
+    const requestedInvoiceId = body.invoice_id || body.invoiceId || null;
     const duration = body.duration || null;
     const requestedAmount = body.amount !== undefined && body.amount !== null && body.amount !== '' ? Number(body.amount) : null;
     const paymentMode = String(body.payment_mode || req.gatewayCredential?.paymentMode || 'EXTERNAL')
@@ -524,7 +558,7 @@ async function initiatePayment(req, res) {
       .toUpperCase();
     const gatewaySlug = req.gatewayCredential?.gatewaySlug || 'external';
 
-    const ctx = await getCustomerContext(req, lookupValue, packageId, duration, body.package_name || null, lookupType);
+    const ctx = await getCustomerContext(req, lookupValue, packageId, duration, body.package_name || null, lookupType, requestedInvoiceId);
     const expectedAmount = Math.round(Number(ctx.totalAmount || 0) * 100) / 100;
 
     if (requestedAmount !== null && !isNaN(requestedAmount)) {
@@ -542,14 +576,20 @@ async function initiatePayment(req, res) {
 
     const requestId = generateRequestId('PG');
     const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
-    const packageName = ctx.pkg?.packagePlanDetails?.planName || ctx.pkg?.packageName || 'Internet Package';
-    const packageDuration = ctx.pkg?.packageDuration || duration || '1 Month';
+    const isUnpaidFlow = Boolean(ctx.payOnlyInvoices && ctx.unpaidOrderIds?.length > 0);
+    const packageName = isUnpaidFlow
+      ? (ctx.unpaidPackages?.[0]?.name || `Unpaid Invoice(s)`)
+      : (ctx.pkg?.packagePlanDetails?.planName || ctx.pkg?.packageName || 'Internet Package');
+    const packageDuration = isUnpaidFlow ? 'Unpaid Invoice' : (ctx.pkg?.packageDuration || duration || '1 Month');
     const metaPayload = JSON.stringify({
       externalReference: body.external_reference || body.reference_code || null,
       lookupValue: String(lookupValue),
       lookupType,
       customerUniqueId: ctx.customer.customerUniqueId || null,
-      fullName: ctx.fullName
+      fullName: ctx.fullName,
+      payOnlyInvoices: isUnpaidFlow,
+      unpaidOrderIds: ctx.unpaidOrderIds || [],
+      requestedInvoiceId: requestedInvoiceId ? Number(requestedInvoiceId) : null
     });
 
     await prisma.$executeRawUnsafe(
@@ -563,7 +603,7 @@ async function initiatePayment(req, res) {
       req.gatewayCredential.gatewayName,
       Number(ctx.customer.id),
       ctx.primaryConnectionUsername || String(lookupValue),
-      ctx.pkg?.id ? Number(ctx.pkg.id) : null,
+      isUnpaidFlow ? null : (ctx.pkg?.id ? Number(ctx.pkg.id) : null),
       packageName,
       packageDuration,
       expectedAmount,
@@ -576,10 +616,8 @@ async function initiatePayment(req, res) {
       response_code: 0,
       error_code: 'PG_0000',
       response_message: 'INITIATED',
+      payment_type: isUnpaidFlow ? 'UNPAID_INVOICE' : 'PACKAGE_RENEWAL',
       request_id: requestId,
-      gateway: gatewaySlug,
-      gateway_name: req.gatewayCredential.gatewayName,
-      payment_mode: paymentMode,
       amount: expectedAmount,
       currency: 'NPR',
       expires_at: expiresAt.toISOString(),
@@ -590,13 +628,16 @@ async function initiatePayment(req, res) {
         username: ctx.primaryConnectionUsername,
         phone: ctx.customer.lead?.phoneNumber || null
       },
-      package: {
-        package_id: ctx.pkg?.id || null,
-        plan_name: packageName,
-        duration: packageDuration,
-        price: expectedAmount
-      },
-      items: ctx.aggregatedItems || []
+      ...(isUnpaidFlow
+        ? { unpaid_invoices: ctx.unpaidInvoices || [] }
+        : {
+            package: {
+              package_id: ctx.pkg?.id || null,
+              name: packageName,
+              duration: packageDuration,
+              amount: expectedAmount
+            }
+          })
     });
   } catch (err) {
     console.error('[paymentGateway.initiatePayment] Error:', err);
@@ -698,11 +739,17 @@ async function confirmPayment(req, res) {
         }
       }
 
+      let sessionMeta = {};
+      try {
+        sessionMeta = session.meta ? JSON.parse(session.meta) : {};
+      } catch (_) {}
+
       req.body = {
         ...body,
         username: body.username || session.customerUsername,
         customer_id: body.customer_id || session.customerId,
         package_id: body.package_id || session.packageId,
+        invoice_id: body.invoice_id || body.invoiceId || sessionMeta.requestedInvoiceId || null,
         duration: body.duration || session.duration,
         amount: Number(session.amount),
         payment_mode: body.payment_mode || session.paymentMode || req.gatewayCredential.paymentMode,

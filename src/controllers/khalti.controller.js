@@ -184,6 +184,8 @@ async function resolveCustomerPackageForKhalti(prisma, req, customerId, packageI
     totalAmount: dueCtx.totalAmount,
     aggregatedItems: dueCtx.aggregatedItems,
     unpaidOrderIds: dueCtx.unpaidOrderIds,
+    unpaidInvoices: dueCtx.unpaidInvoices || [],
+    unpaidPackages: dueCtx.unpaidPackages || [],
     payOnlyInvoices: dueCtx.payOnlyInvoices,
     isRechargeable
   };
@@ -201,13 +203,14 @@ async function khaltiInquiry(req, res, next) {
     const customerId = req.body?.customerId || req.query?.customerId || null;
     const packageId = req.body?.packageId || req.body?.package_id || req.query?.packageId || null;
 
-    const { customer, pkg, packages, totalAmount, isRechargeable } = await resolveCustomerPackageForKhalti(
-      req.prisma,
-      req,
-      customerId,
-      packageId,
-      lookupIdentifier
-    );
+    const { customer, pkg, packages, totalAmount, isRechargeable, payOnlyInvoices, unpaidInvoices, unpaidPackages } =
+      await resolveCustomerPackageForKhalti(
+        req.prisma,
+        req,
+        customerId,
+        packageId,
+        lookupIdentifier
+      );
 
     const customerName = [customer.lead?.firstName, customer.lead?.middleName, customer.lead?.lastName]
       .filter(Boolean)
@@ -215,6 +218,8 @@ async function khaltiInquiry(req, res, next) {
 
     return res.json({
       success: true,
+      payment_type: payOnlyInvoices ? 'UNPAID_INVOICE' : 'PACKAGE_RENEWAL',
+      amount: totalAmount,
       customer: {
         id: customer.id,
         customer_unique_id: customer.customerUniqueId,
@@ -227,14 +232,21 @@ async function khaltiInquiry(req, res, next) {
           : null,
         is_rechargeable: isRechargeable
       },
-      current_package: {
-        id: pkg.id,
-        name: pkg.packageName,
-        plan_name: pkg.packagePlanDetails?.planName || null,
-        duration: pkg.packageDuration,
-        amount: totalAmount
-      },
-      packages
+      ...(payOnlyInvoices
+        ? {
+            unpaid_invoices: unpaidInvoices,
+            packages: unpaidPackages
+          }
+        : {
+            current_package: {
+              id: pkg.id,
+              name: pkg.packageName,
+              plan_name: pkg.packagePlanDetails?.planName || null,
+              duration: pkg.packageDuration,
+              amount: totalAmount
+            },
+            packages
+          })
     });
   } catch (err) {
     return res.status(err.statusCode || 500).json({
@@ -394,6 +406,13 @@ async function completeKhaltiPayment(req, res, next) {
 
       await tx.customerServiceConnection.updateMany({ where: { customerId: customer.id }, data: { status: 'active' } });
       await tx.connectionUser.updateMany({ where: { customerId: customer.id, isDeleted: false }, data: { isActive: true } });
+
+      if (payOnlyInvoices && Array.isArray(unpaidOrderIds) && unpaidOrderIds.length > 0) {
+        const settledOrder = await tx.customerOrderManagement.findFirst({
+          where: { id: Number(unpaidOrderIds[0]) }
+        });
+        if (settledOrder) return settledOrder;
+      }
 
       return tx.customerOrderManagement.create({
         data: {
