@@ -3296,6 +3296,19 @@ async function getCustomerById(req, res, next) {
       return res.status(404).json({ error: "Customer not found" });
     }
 
+    // Fallback: if no active subscription row exists (e.g. imported/migrated/deactivated),
+    // surface the latest subscription record so Grace Period / Set Expiry controls remain accessible.
+    if (!customer.customerSubscriptions || customer.customerSubscriptions.length === 0) {
+      const latestAnySub = await req.prisma.customerSubscription.findFirst({
+        where: { customerId: id },
+        include: { packagePrice: { include: { packagePlanDetails: true } } },
+        orderBy: [{ id: 'desc' }]
+      });
+      if (latestAnySub) {
+        customer.customerSubscriptions = [latestAnySub];
+      }
+    }
+
     // Package creation stores its configured add-ons in the explicit join
     // table. Attach those definitions to every order so profile billing can
     // show the same itemized amounts, tax and TSC rules as the invoice.

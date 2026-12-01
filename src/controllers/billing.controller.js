@@ -133,7 +133,7 @@ async function extendSubscription(req, res, next) {
         const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(role);
         const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
         const canSetExpiry = isAdmin || userPerms.includes('sub_set_expiry_date');
-        const subscription = await prisma.customerSubscription.findFirst({
+        let subscription = await prisma.customerSubscription.findFirst({
             where: { 
                 customerId: Number(customerId), 
                 isActive: true,
@@ -146,7 +146,49 @@ async function extendSubscription(req, res, next) {
             orderBy: { createdAt: 'desc' }
         });
 
-        if (!subscription) return res.status(404).json({ error: 'Active subscription not found' });
+        if (!subscription) {
+            subscription = await prisma.customerSubscription.findFirst({
+                where: {
+                    customerId: Number(customerId),
+                    customer: {
+                        ispId: req.ispId,
+                        ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
+                    }
+                },
+                include: { customer: { include: { connectionUsers: true } } },
+                orderBy: [{ id: 'desc' }]
+            });
+        }
+
+        if (!subscription) {
+            const customerRecord = await prisma.customer.findFirst({
+                where: {
+                    id: Number(customerId),
+                    ispId: req.ispId,
+                    isDeleted: false,
+                    ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
+                },
+                include: { connectionUsers: true }
+            });
+            if (!customerRecord) return res.status(404).json({ error: 'Customer not found' });
+            const pkgId = customerRecord.subscribedPkgId || customerRecord.assignedPkg;
+            if (!pkgId) {
+                return res.status(400).json({ error: 'Customer has no subscribed package assigned' });
+            }
+            const boundaryNow = atPlanBoundary(new Date());
+            subscription = await prisma.customerSubscription.create({
+                data: {
+                    customerId: customerRecord.id,
+                    package: Number(pkgId),
+                    planStart: boundaryNow,
+                    planEnd: boundaryNow,
+                    isTrial: false,
+                    isActive: true,
+                    isInvoicing: true
+                },
+                include: { customer: { include: { connectionUsers: true } } }
+            });
+        }
         if (subscription.isTrial && !isAdmin && !canSetExpiry) {
             return res.status(403).json({ error: 'Only an administrator or authorized role can extend a trial subscription.' });
         }
@@ -217,6 +259,7 @@ async function extendSubscription(req, res, next) {
                 where: { id: subscription.id },
                 data: {
                     planEnd: newPlanEnd,
+                    isActive: true,
                     extensionCount: { increment: 1 },
                     graceDaysBalance: type === 'grace' ? { increment: extensionDays } : undefined,
                     compensationDays:
