@@ -205,14 +205,23 @@ async function extendSubscription(req, res, next) {
         }
         if (type === 'grace') {
             const now = new Date();
-            if (subscription.planEnd && new Date(subscription.planEnd) > now) {
-                return res.status(400).json({ error: 'Grace period is not valid. Customer already has a valid subscription.' });
+            const [graceSetting, beforeExpirySetting] = await Promise.all([
+                prisma.iSPSettings.findFirst({ where: { ispId: req.ispId, key: 'maxStaffGraceDays' } }),
+                prisma.iSPSettings.findFirst({ where: { ispId: req.ispId, key: 'graceAllowedBeforeExpiryDays' } })
+            ]);
+            const allowedBeforeDays = Math.max(0, Number(beforeExpirySetting?.value || 0));
+            const graceEligibleUntil = new Date(now.getTime() + allowedBeforeDays * 24 * 60 * 60 * 1000);
+            if (subscription.planEnd && new Date(subscription.planEnd) > graceEligibleUntil) {
+                return res.status(400).json({
+                    error: allowedBeforeDays > 0
+                        ? `Grace period can only be applied within ${allowedBeforeDays} day(s) before expiry or after expiry.`
+                        : 'Grace period is not valid. Customer already has a valid subscription.'
+                });
             }
             if (Number(subscription.graceDaysBalance || 0) > 0) {
                 return res.status(400).json({ error: 'Grace period has already been used for this subscription.' });
             }
             if (extendToDate) return res.status(400).json({ error: 'Grace uses the configured fixed duration, not a custom date.' });
-            const graceSetting = await prisma.iSPSettings.findFirst({ where: { ispId: req.ispId, key: 'maxStaffGraceDays' } });
             const configuredGraceDays = Math.max(1, Number(graceSetting?.value || 3));
             if (Number(days) !== configuredGraceDays) {
                 return res.status(400).json({ error: `Grace period must be exactly ${configuredGraceDays} days.` });
