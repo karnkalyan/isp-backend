@@ -383,7 +383,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
     if ((taxItem || options.ensureTaxItem) && !options.skipTaxRecalc) {
         let tscRate = 10;
         if (ispId) {
-            const tscSetting = await tx.ISPSettings.findFirst({
+            const tscSetting = await tx.iSPSettings.findFirst({
                 where: { ispId, key: 'tscPercentage' },
                 select: { value: true }
             }).catch(() => null);
@@ -395,7 +395,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
         const chargeByRef = new Map();
         const chargeByName = new Map();
         if (orderRecord?.package) {
-            const pkgLinks = await tx.packageonetimecharges.findMany({
+            const pkgLinks = await tx.packageOneTimeCharge.findMany({
                 where: { A: orderRecord.package }
             }).catch(() => []);
             const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
@@ -511,16 +511,29 @@ async function recalculateOrder(req, res, next) {
                     : order.packagePrice.addonPricesJson)
                 : {};
 
-            if (order.package && order.items.length === 0) {
-                // Hydrate missing items from package add-ons
-                const pkgLinks = await tx.packageonetimecharges.findMany({
-                    where: { A: order.package }
-                }).catch(() => []);
-                const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
-                const charges = chargeIds.length
-                    ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false }, orderBy: { id: 'asc' } })
-                    : [];
-                for (const c of charges) {
+            const pkgLinks = order.package
+                ? await tx.packageOneTimeCharge.findMany({ where: { A: order.package } }).catch(() => [])
+                : [];
+            const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
+            const linkedCharges = chargeIds.length
+                ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false }, orderBy: { id: 'asc' } })
+                : [];
+
+            const nonTaxItems = order.items.filter(it => !isTaxLineItem(it.itemName));
+            const chargeRefSet = new Set(linkedCharges.filter(c => c.referenceId).map(c => String(c.referenceId).trim().toUpperCase()));
+            const isLegacySinglePackageRow =
+                linkedCharges.length > 0 &&
+                nonTaxItems.length === 1 &&
+                !(nonTaxItems[0].referenceId && chargeRefSet.has(String(nonTaxItems[0].referenceId).trim().toUpperCase())) &&
+                (
+                    (order.packagePrice?.referenceId && String(nonTaxItems[0].referenceId || '').trim().toUpperCase() === String(order.packagePrice.referenceId).trim().toUpperCase()) ||
+                    (order.packagePrice?.packageName && String(nonTaxItems[0].itemName || '').trim().toLowerCase() === String(order.packagePrice.packageName).trim().toLowerCase())
+                );
+
+            if (order.package && (nonTaxItems.length === 0 || isLegacySinglePackageRow) && linkedCharges.length > 0) {
+                // Replace legacy single-row summary (or empty items) with itemized package add-ons
+                await tx.orderDetail.deleteMany({ where: { orderId: order.id } });
+                for (const c of linkedCharges) {
                     const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
                     const isDw = isDropWireCharge(c);
                     const qty = isDw && dropWireMeters > 0 ? dropWireMeters : 1;
@@ -534,16 +547,9 @@ async function recalculateOrder(req, res, next) {
                         }
                     });
                 }
-            } else if (order.package && dropWireMeters > 0 && !order.customer?.isFree) {
+            } else if (order.package && dropWireMeters > 0 && !order.customer?.isFree && linkedCharges.length > 0) {
                 // Sync Drop Wire item quantity/price from customer.dropWireMeters on initial order
-                const pkgLinks = await tx.packageonetimecharges.findMany({
-                    where: { A: order.package }
-                }).catch(() => []);
-                const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
-                const charges = chargeIds.length
-                    ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false } })
-                    : [];
-                const dwCharge = charges.find(c => isDropWireCharge(c));
+                const dwCharge = linkedCharges.find(c => isDropWireCharge(c));
                 if (dwCharge) {
                     const unitRate = Number(customPrices[String(dwCharge.id)] !== undefined ? customPrices[String(dwCharge.id)] : (dwCharge.amount || 0));
                     if (unitRate > 0) {

@@ -1455,7 +1455,7 @@ async function createCustomer(req, res, next) {
         const parsedTscRate = parseFloat(tscSetting?.value);
         const tscRate = !isNaN(parsedTscRate) && parsedTscRate >= 0 ? parsedTscRate : 10;
 
-        const pkgLinks = await tx.packageonetimecharges.findMany({
+        const pkgLinks = await tx.packageOneTimeCharge.findMany({
           where: { A: subscribedPackage.id }
         }).catch(() => []);
         const linkIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
