@@ -1104,6 +1104,578 @@ async function getExternalPaymentsReport(req, res, next) {
     }
 }
 
+/**
+ * 13. Collection & Recharge Report (Interactive JSON + CSV / Excel / PDF Export)
+ * Supports date-wise filtering (today / custom range), Organization, Sub-Branch,
+ * Company Direct vs Org/Branch scope, Plan, Package, New vs Renew, Paid vs Credit,
+ * Payment Mode, Account Sync status, Category (Internet / Non-Billable / Cancelled),
+ * and multi-dimensional summary breakdowns.
+ */
+async function getCollectionsReport(req, res, next) {
+    try {
+        const prisma = req.prisma;
+        const ispId = Number(req.ispId);
+        const {
+            format = 'json',
+            startDate,
+            endDate,
+            dateField = 'orderDate',
+            category = 'all', // all | internet | non_billable | cancelled
+            companyScope = 'all', // all | company_direct | org_branch
+            organizationId = 'ALL',
+            branchId = 'ALL',
+            planId = 'ALL',
+            packageId = 'ALL',
+            orderType = 'ALL', // ALL | NEW | RENEW
+            paymentStatus = 'ALL', // ALL | PAID | CREDIT
+            paymentMode = 'ALL',
+            accountSync = 'ALL', // ALL | SENT | NOT_SENT
+            search = '',
+            withItems = 'false',
+            page = '1',
+            limit = '25'
+        } = req.query || {};
+
+        const exportFormat = String(format || 'json').trim().toLowerCase();
+        if (exportFormat !== 'json') {
+            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
+            const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin'].includes(roleStr);
+            const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+            const canExport = isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'));
+            if (!canExport) {
+                return res.status(403).json({ error: 'You do not have permission to export reports.' });
+            }
+        }
+
+        // Load branches for hierarchy & user scoping
+        const allBranches = await prisma.branch.findMany({
+            where: { ispId, isDeleted: false },
+            select: { id: true, name: true, code: true, parentId: true },
+            orderBy: { name: 'asc' }
+        });
+        const branchById = new Map(allBranches.map(b => [b.id, b]));
+        const childBranchIdsByOrg = new Map();
+        for (const b of allBranches) {
+            if (b.parentId) {
+                if (!childBranchIdsByOrg.has(b.parentId)) childBranchIdsByOrg.set(b.parentId, new Set());
+                childBranchIdsByOrg.get(b.parentId).add(b.id);
+            }
+        }
+
+        // Resolve logged-in user's accessible branch IDs (null = global)
+        let allowedBranchIds = null;
+        if (req.branchId) {
+            const seed = new Set([Number(req.branchId)]);
+            if (req.selectedBranchId) seed.add(Number(req.selectedBranchId));
+            if (Array.isArray(req.user?.userBranches)) {
+                req.user.userBranches.forEach(ub => {
+                    if (ub?.branchId) seed.add(Number(ub.branchId));
+                });
+            }
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const b of allBranches) {
+                    if (b.parentId && seed.has(b.parentId) && !seed.has(b.id)) {
+                        seed.add(b.id);
+                        changed = true;
+                    }
+                }
+            }
+            allowedBranchIds = seed;
+        }
+
+        // Date range filter (defaults to today if neither provided unless startDate==='ALL')
+        const dateCol = dateField === 'createdAt' ? 'createdAt' : 'orderDate';
+        const dateFilter = {};
+        if (startDate && startDate !== 'ALL') {
+            const d = new Date(startDate);
+            if (!isNaN(d.getTime())) {
+                d.setHours(0, 0, 0, 0);
+                dateFilter.gte = d;
+            }
+        }
+        if (endDate && endDate !== 'ALL') {
+            const d = new Date(endDate);
+            if (!isNaN(d.getTime())) {
+                d.setHours(23, 59, 59, 999);
+                dateFilter.lte = d;
+            }
+        }
+
+        const catNorm = String(category || 'all').trim().toLowerCase();
+        const isCancelledTab = catNorm === 'cancelled';
+
+        const whereClause = {
+            isDeleted: isCancelledTab,
+            customer: { ispId },
+            ...(Object.keys(dateFilter).length > 0 ? { [dateCol]: dateFilter } : {})
+        };
+
+        const [orders, allPlans, allPackages, paymentMethodRows] = await Promise.all([
+            prisma.customerOrderManagement.findMany({
+                where: whereClause,
+                include: {
+                    items: true,
+                    packagePrice: {
+                        include: {
+                            packagePlanDetails: { select: { id: true, planName: true } }
+                        }
+                    },
+                    customer: {
+                        select: {
+                            id: true,
+                            customerUniqueId: true,
+                            branchId: true,
+                            subBranchId: true,
+                            isFree: true,
+                            lead: {
+                                select: {
+                                    firstName: true,
+                                    middleName: true,
+                                    lastName: true,
+                                    phoneNumber: true,
+                                    email: true
+                                }
+                            },
+                            connectionUsers: {
+                                where: { isDeleted: false },
+                                select: { username: true },
+                                take: 1
+                            }
+                        }
+                    }
+                },
+                orderBy: [{ [dateCol]: 'desc' }, { id: 'desc' }],
+                take: 10000
+            }),
+            prisma.packagePlan.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, planName: true },
+                orderBy: { planName: 'asc' }
+            }).catch(() => []),
+            prisma.packagePrice.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, planId: true, packageName: true, packageDuration: true, price: true },
+                orderBy: { packageName: 'asc' }
+            }).catch(() => []),
+            prisma.billingPaymentMethod.findMany({
+                where: { ispId },
+                select: { code: true, name: true },
+                orderBy: { name: 'asc' }
+            }).catch(() => [])
+        ]);
+
+        // Determine earliest non-deleted order ID per customer to accurately classify New vs Renew
+        const customerIds = Array.from(new Set(orders.map(o => o.customerId).filter(Boolean)));
+        const firstOrderByCustomer = new Map();
+        if (customerIds.length > 0) {
+            const groupedFirst = await prisma.customerOrderManagement.groupBy({
+                by: ['customerId'],
+                where: { customerId: { in: customerIds }, isDeleted: false },
+                _min: { id: true }
+            });
+            for (const row of groupedFirst) {
+                firstOrderByCustomer.set(row.customerId, row._min.id);
+            }
+        }
+
+        const orgFilterId = organizationId && organizationId !== 'ALL' ? Number(organizationId) : null;
+        const subBranchFilterId = branchId && branchId !== 'ALL' ? Number(branchId) : null;
+        const planFilterId = planId && planId !== 'ALL' ? Number(planId) : null;
+        const pkgFilterId = packageId && packageId !== 'ALL' ? Number(packageId) : null;
+        const typeFilter = String(orderType || 'ALL').trim().toUpperCase();
+        const payStatusFilter = String(paymentStatus || 'ALL').trim().toUpperCase();
+        const payModeFilter = String(paymentMode || 'ALL').trim().toUpperCase();
+        const accSyncFilter = String(accountSync || 'ALL').trim().toUpperCase();
+        const scopeFilter = String(companyScope || 'all').trim().toLowerCase();
+        const searchTerm = String(search || '').trim().toLowerCase();
+
+        const round2 = (v) => Math.round(Number(v || 0) * 100) / 100;
+
+        const enriched = orders.map(o => {
+            const cust = o.customer;
+            const rawBranchId = cust?.branchId ? Number(cust.branchId) : null;
+            const rawSubId = cust?.subBranchId ? Number(cust.subBranchId) : null;
+
+            const primaryBranch = rawBranchId ? branchById.get(rawBranchId) : null;
+            const subBranch = rawSubId ? branchById.get(rawSubId) : null;
+
+            let orgObj = null;
+            let subObj = null;
+            if (subBranch) {
+                subObj = subBranch;
+                orgObj = subBranch.parentId ? branchById.get(subBranch.parentId) : primaryBranch;
+            } else if (primaryBranch) {
+                if (primaryBranch.parentId) {
+                    subObj = primaryBranch;
+                    orgObj = branchById.get(primaryBranch.parentId) || null;
+                } else {
+                    orgObj = primaryBranch;
+                }
+            }
+
+            const effectiveBranchId = subObj?.id || orgObj?.id || null;
+            const orgBranchLabel = orgObj && subObj
+                ? `${orgObj.name} / ${subObj.name}`
+                : orgObj
+                    ? orgObj.name
+                    : subObj
+                        ? subObj.name
+                        : 'Company Direct';
+
+            const lead = cust?.lead;
+            const customerName = lead
+                ? [lead.firstName, lead.middleName, lead.lastName].filter(Boolean).join(' ').trim()
+                : (cust?.customerUniqueId || `Customer #${o.customerId}`);
+            const username = cust?.connectionUsers?.[0]?.username || cust?.customerUniqueId || '';
+            const phone = lead?.phoneNumber || '';
+
+            const items = Array.isArray(o.items) ? o.items : [];
+            const discountAmount = round2(
+                items
+                    .filter(it => Number(it.itemPrice) < 0 || String(it.referenceId || '').toUpperCase() === 'DISCOUNT')
+                    .reduce((sum, it) => sum + Math.abs(Number(it.itemPrice || 0)), 0)
+            );
+            const totalAmount = round2(o.totalAmount || 0);
+            const isPaid = Boolean(o.isPaid);
+            const cashAmount = isPaid ? totalAmount : 0;
+            const creditAmount = isPaid ? 0 : totalAmount;
+            const remainingAmount = isPaid ? 0 : totalAmount;
+
+            const isNew = firstOrderByCustomer.get(o.customerId) === o.id;
+            const rechargeType = isNew ? 'NEW' : 'RENEW';
+            const resolvedPayMode = String(o.paymentId || (isPaid ? 'CASH' : 'CREDIT')).trim().toUpperCase();
+            const isNonBillable = Boolean(cust?.isFree) || totalAmount === 0 || resolvedPayMode === 'DISCOUNT_100' || resolvedPayMode === 'FREE';
+            const planName = o.packagePrice?.packagePlanDetails?.planName || (o.package ? `Plan #${o.packagePrice?.planId || ''}` : 'Custom / Non-Package');
+            const packageName = o.packagePrice?.packageName || (items[0]?.itemName || 'Custom Invoice');
+            const duration = o.packagePrice?.packageDuration || '';
+            const accountSynced = Boolean(o.accountingInvoiceId);
+            const dateVal = o[dateCol] || o.orderDate || o.createdAt;
+            const dateKey = dateVal ? new Date(dateVal).toISOString().slice(0, 10) : '';
+
+            return {
+                id: o.id,
+                orderDate: o.orderDate,
+                createdAt: o.createdAt,
+                dateKey,
+                customerId: o.customerId,
+                customerUniqueId: cust?.customerUniqueId || `CUST-${o.customerId}`,
+                customerName,
+                username,
+                phone,
+                organizationId: orgObj?.id || null,
+                organizationName: orgObj?.name || (subObj ? 'Organization' : 'Company Direct'),
+                subBranchId: subObj?.id || null,
+                subBranchName: subObj?.name || null,
+                effectiveBranchId,
+                orgBranchLabel,
+                isCompanyDirect: !orgObj && !subObj,
+                invoiceId: o.invoiceId || '',
+                receiptNo: o.invoiceId || `#${o.id}`,
+                planId: o.packagePrice?.planId || null,
+                planName,
+                packageId: o.package || null,
+                packageName,
+                duration,
+                packageLabel: duration ? `${planName} - ${packageName} (${duration})` : `${planName}${packageName && packageName !== planName ? ` - ${packageName}` : ''}`,
+                totalAmount,
+                cashAmount,
+                creditAmount,
+                remainingAmount,
+                discountAmount,
+                paymentMode: resolvedPayMode,
+                isPaid,
+                paymentStatus: isPaid ? 'PAID' : 'CREDIT',
+                rechargeType,
+                isNonBillable,
+                accountSynced,
+                accountingInvoiceId: o.accountingInvoiceId || null,
+                packageStart: o.packageStart,
+                packageEnd: o.packageEnd,
+                remarks: items.filter(i => Number(i.itemPrice) < 0).map(i => i.itemName).join('; ') || '',
+                items: items.map(i => ({
+                    id: i.id,
+                    itemName: i.itemName,
+                    referenceId: i.referenceId || null,
+                    itemPrice: round2(i.itemPrice)
+                }))
+            };
+        });
+
+        // Apply all filters
+        const filtered = enriched.filter(row => {
+            // Branch-scope enforcement for non-global users
+            if (allowedBranchIds) {
+                const matchScope =
+                    (row.subBranchId && allowedBranchIds.has(row.subBranchId)) ||
+                    (row.organizationId && allowedBranchIds.has(row.organizationId));
+                if (!matchScope) return false;
+            }
+
+            // Category tab filter
+            if (catNorm === 'internet') {
+                if (row.isNonBillable || !row.packageId) return false;
+            } else if (catNorm === 'non_billable') {
+                if (!row.isNonBillable) return false;
+            }
+
+            // Company vs Org/Branch scope filter
+            if (scopeFilter === 'company_direct' && !row.isCompanyDirect) return false;
+            if (scopeFilter === 'org_branch' && row.isCompanyDirect) return false;
+
+            // Organization filter (includes its sub-branches)
+            if (orgFilterId && !isNaN(orgFilterId)) {
+                const orgAndSubs = new Set([orgFilterId, ...(childBranchIdsByOrg.get(orgFilterId) || [])]);
+                const matchesOrg =
+                    (row.organizationId && orgAndSubs.has(row.organizationId)) ||
+                    (row.subBranchId && orgAndSubs.has(row.subBranchId));
+                if (!matchesOrg) return false;
+            }
+
+            // Specific sub-branch / branch filter
+            if (subBranchFilterId && !isNaN(subBranchFilterId)) {
+                if (row.subBranchId !== subBranchFilterId && row.effectiveBranchId !== subBranchFilterId) {
+                    return false;
+                }
+            }
+
+            // Plan & Package filters
+            if (planFilterId && !isNaN(planFilterId) && Number(row.planId) !== planFilterId) return false;
+            if (pkgFilterId && !isNaN(pkgFilterId) && Number(row.packageId) !== pkgFilterId) return false;
+
+            // New vs Renew
+            if (typeFilter !== 'ALL' && row.rechargeType !== typeFilter) return false;
+
+            // Paid vs Credit
+            if (payStatusFilter === 'PAID' && !row.isPaid) return false;
+            if (payStatusFilter === 'CREDIT' && row.isPaid) return false;
+
+            // Payment mode
+            if (payModeFilter !== 'ALL' && row.paymentMode !== payModeFilter) return false;
+
+            // Account sync status
+            if (accSyncFilter === 'SENT' && !row.accountSynced) return false;
+            if (accSyncFilter === 'NOT_SENT' && row.accountSynced) return false;
+
+            // Search text
+            if (searchTerm) {
+                const hay = `${row.id} ${row.invoiceId} ${row.customerName} ${row.username} ${row.phone} ${row.customerUniqueId} ${row.orgBranchLabel} ${row.planName} ${row.packageName} ${row.paymentMode}`.toLowerCase();
+                if (!hay.includes(searchTerm)) return false;
+            }
+
+            return true;
+        });
+
+        // If CSV / Excel / PDF export requested
+        if (exportFormat !== 'json') {
+            const includeItems = String(withItems).toLowerCase() === 'true';
+            const exportData = filtered.map(r => ({
+                date: r.orderDate ? new Date(r.orderDate).toLocaleString() : '',
+                customerName: r.customerName,
+                username: r.username,
+                phone: r.phone,
+                orgBranch: r.orgBranchLabel,
+                invoiceNo: r.receiptNo,
+                planName: r.planName,
+                packageName: r.duration ? `${r.packageName} (${r.duration})` : r.packageName,
+                invoiceAmt: r.totalAmount.toFixed(2),
+                discount: r.discountAmount.toFixed(2),
+                paymentMode: r.paymentMode,
+                paymentStatus: r.paymentStatus,
+                type: r.rechargeType,
+                newExpiry: r.packageEnd ? new Date(r.packageEnd).toLocaleDateString() : '',
+                accountSync: r.accountSynced ? 'Sent' : 'Not Sent',
+                ...(includeItems
+                    ? { items: r.items.map(it => `${it.itemName}: NPR ${it.itemPrice}`).join(' | ') }
+                    : {}),
+                remarks: r.remarks
+            }));
+
+            const headers = {
+                date: 'Created Date',
+                customerName: 'Customer',
+                username: 'Username',
+                phone: 'Primary Mobile',
+                orgBranch: 'Organization / Branch',
+                invoiceNo: 'Invoice / Receipt #',
+                planName: 'Plan',
+                packageName: 'Package',
+                invoiceAmt: 'Invoice Amt (NPR)',
+                discount: 'Discount (NPR)',
+                paymentMode: 'Payment Mode',
+                paymentStatus: 'Payment Status',
+                type: 'Type (New/Renew)',
+                newExpiry: 'New Expiry Date',
+                accountSync: 'Account Sync',
+                ...(includeItems ? { items: 'Itemized Details' } : {}),
+                remarks: 'Remarks'
+            };
+
+            const title = `Collection & Recharge Report${startDate || endDate ? ` (${startDate || 'Start'} to ${endDate || 'Today'})` : ''}`;
+            return exportRows(req, res, title, 'collection_recharge_report', exportData, headers);
+        }
+
+        // Compute KPI summary
+        const summary = {
+            totalCount: filtered.length,
+            newCount: 0,
+            renewCount: 0,
+            totalSales: 0,
+            cashAmount: 0,
+            creditAmount: 0,
+            remainingAmount: 0,
+            totalDiscount: 0
+        };
+
+        const byOrgBranchMap = new Map();
+        const byPlanPkgMap = new Map();
+        const byPayModeMap = new Map();
+        const byDateMap = new Map();
+
+        for (const r of filtered) {
+            if (r.rechargeType === 'NEW') summary.newCount += 1;
+            else summary.renewCount += 1;
+            summary.totalSales = round2(summary.totalSales + r.totalAmount);
+            summary.cashAmount = round2(summary.cashAmount + r.cashAmount);
+            summary.creditAmount = round2(summary.creditAmount + r.creditAmount);
+            summary.remainingAmount = round2(summary.remainingAmount + r.remainingAmount);
+            summary.totalDiscount = round2(summary.totalDiscount + r.discountAmount);
+
+            // Breakdown 1: Organization / Branch
+            const obKey = `${r.organizationId || 0}:${r.subBranchId || 0}`;
+            if (!byOrgBranchMap.has(obKey)) {
+                byOrgBranchMap.set(obKey, {
+                    organizationName: r.organizationName,
+                    subBranchName: r.subBranchName || '—',
+                    label: r.orgBranchLabel,
+                    count: 0,
+                    newCount: 0,
+                    renewCount: 0,
+                    sales: 0,
+                    cash: 0,
+                    credit: 0,
+                    discount: 0
+                });
+            }
+            const ob = byOrgBranchMap.get(obKey);
+            ob.count += 1;
+            if (r.rechargeType === 'NEW') ob.newCount += 1;
+            else ob.renewCount += 1;
+            ob.sales = round2(ob.sales + r.totalAmount);
+            ob.cash = round2(ob.cash + r.cashAmount);
+            ob.credit = round2(ob.credit + r.creditAmount);
+            ob.discount = round2(ob.discount + r.discountAmount);
+
+            // Breakdown 2: Plan / Package
+            const ppKey = `${r.planId || 0}:${r.packageId || 0}:${r.packageName}`;
+            if (!byPlanPkgMap.has(ppKey)) {
+                byPlanPkgMap.set(ppKey, {
+                    planName: r.planName,
+                    packageName: r.packageName,
+                    duration: r.duration || '—',
+                    count: 0,
+                    newCount: 0,
+                    renewCount: 0,
+                    sales: 0,
+                    cash: 0,
+                    credit: 0,
+                    discount: 0
+                });
+            }
+            const pp = byPlanPkgMap.get(ppKey);
+            pp.count += 1;
+            if (r.rechargeType === 'NEW') pp.newCount += 1;
+            else pp.renewCount += 1;
+            pp.sales = round2(pp.sales + r.totalAmount);
+            pp.cash = round2(pp.cash + r.cashAmount);
+            pp.credit = round2(pp.credit + r.creditAmount);
+            pp.discount = round2(pp.discount + r.discountAmount);
+
+            // Breakdown 3: Payment Mode
+            const pmKey = r.paymentMode || 'CASH';
+            if (!byPayModeMap.has(pmKey)) {
+                byPayModeMap.set(pmKey, { paymentMode: pmKey, count: 0, amount: 0, discount: 0 });
+            }
+            const pm = byPayModeMap.get(pmKey);
+            pm.count += 1;
+            pm.amount = round2(pm.amount + r.totalAmount);
+            pm.discount = round2(pm.discount + r.discountAmount);
+
+            // Breakdown 4: Daily Date-Wise
+            const dk = r.dateKey || 'Unknown';
+            if (!byDateMap.has(dk)) {
+                byDateMap.set(dk, {
+                    date: dk,
+                    count: 0,
+                    newCount: 0,
+                    renewCount: 0,
+                    sales: 0,
+                    cash: 0,
+                    credit: 0,
+                    discount: 0
+                });
+            }
+            const db = byDateMap.get(dk);
+            db.count += 1;
+            if (r.rechargeType === 'NEW') db.newCount += 1;
+            else db.renewCount += 1;
+            db.sales = round2(db.sales + r.totalAmount);
+            db.cash = round2(db.cash + r.cashAmount);
+            db.credit = round2(db.credit + r.creditAmount);
+            db.discount = round2(db.discount + r.discountAmount);
+        }
+
+        const pageNum = Math.max(1, parseInt(page, 10) || 1);
+        const pageSize = Math.min(200, Math.max(10, parseInt(limit, 10) || 25));
+        const total = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        const safePage = Math.min(pageNum, totalPages);
+        const paginatedRows = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+        // Build scoped filter options for UI
+        const visibleBranches = allowedBranchIds
+            ? allBranches.filter(b => allowedBranchIds.has(b.id))
+            : allBranches;
+        const organizations = visibleBranches.filter(b => !b.parentId);
+        const subBranches = visibleBranches.filter(b => Boolean(b.parentId));
+
+        const modeSet = new Set(['CASH', 'CREDIT', 'ESEWA', 'KHALTI', 'FONEPAY', 'CONNECTIPS', 'PRABHUPAY', 'IMEPAY', 'BANK_TRANSFER', 'DISCOUNT_100', 'EXTERNAL']);
+        paymentMethodRows.forEach(m => { if (m.code) modeSet.add(String(m.code).toUpperCase()); });
+        enriched.forEach(r => { if (r.paymentMode) modeSet.add(r.paymentMode); });
+
+        return res.json({
+            success: true,
+            data: {
+                isGlobal: !req.branchId,
+                summary,
+                rows: paginatedRows,
+                pagination: {
+                    page: safePage,
+                    limit: pageSize,
+                    total,
+                    totalPages
+                },
+                breakdowns: {
+                    byOrganizationBranch: Array.from(byOrgBranchMap.values()).sort((a, b) => b.sales - a.sales),
+                    byPlanPackage: Array.from(byPlanPkgMap.values()).sort((a, b) => b.sales - a.sales),
+                    byPaymentMode: Array.from(byPayModeMap.values()).sort((a, b) => b.amount - a.amount),
+                    byDate: Array.from(byDateMap.values()).sort((a, b) => b.date.localeCompare(a.date))
+                },
+                filterOptions: {
+                    organizations,
+                    subBranches,
+                    plans: allPlans,
+                    packages: allPackages,
+                    paymentModes: Array.from(modeSet).sort()
+                }
+            }
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     getTasksReport,
     getTicketsReport,
@@ -1117,5 +1689,6 @@ module.exports = {
     getYeastarLogsReport,
     getAsteriskLogsReport,
     getSmsLogsReport,
-    getExternalPaymentsReport
+    getExternalPaymentsReport,
+    getCollectionsReport
 };
