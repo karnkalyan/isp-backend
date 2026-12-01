@@ -5,6 +5,9 @@ const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
 const { logAudit } = require('../utils/auditLogger');
 const {
   PAYMENT_GATEWAY_JWT_SECRET,
+  RESERVED_GATEWAY_SLUGS,
+  normalizeGatewaySlug,
+  checkGatewaySlugMatch,
   getClientIp,
   isIpAllowed
 } = require('../middlewares/paymentGatewayAuth');
@@ -37,11 +40,13 @@ function generateRequestId(prefix = 'PG') {
 async function issueGatewayTokens(prisma, credential) {
   const accessTokenExpiry = 86400; // 24 hours
   const refreshTokenExpiry = 604800; // 7 days
+  const gatewaySlug = normalizeGatewaySlug(credential.gatewaySlug || credential.gatewayName || 'external');
 
   const payloadBase = {
     credentialId: Number(credential.id),
     ispId: Number(credential.ispId),
     username: credential.username,
+    gatewaySlug,
     gatewayName: credential.gatewayName,
     paymentMode: credential.paymentMode || 'EXTERNAL',
     service: 'PAYMENT_GATEWAY',
@@ -59,14 +64,14 @@ async function issueGatewayTokens(prisma, credential) {
   const refreshExp = new Date(Date.now() + refreshTokenExpiry * 1000);
 
   await prisma.$executeRawUnsafe(
-    'INSERT INTO `payment_gateway_tokens` (credentialId, ispId, token, type, expiresAt, isRevoked, createdAt) VALUES (?, ?, ?, \'access\', ?, 0, NOW(3))',
+    "INSERT INTO `payment_gateway_tokens` (credentialId, ispId, token, type, expiresAt, isRevoked, createdAt) VALUES (?, ?, ?, 'access', ?, 0, NOW(3))",
     Number(credential.id),
     Number(credential.ispId),
     accessToken,
     accessExp
   );
   await prisma.$executeRawUnsafe(
-    'INSERT INTO `payment_gateway_tokens` (credentialId, ispId, token, type, expiresAt, isRevoked, createdAt) VALUES (?, ?, ?, \'refresh\', ?, 0, NOW(3))',
+    "INSERT INTO `payment_gateway_tokens` (credentialId, ispId, token, type, expiresAt, isRevoked, createdAt) VALUES (?, ?, ?, 'refresh', ?, 0, NOW(3))",
     Number(credential.id),
     Number(credential.ispId),
     refreshToken,
@@ -84,12 +89,14 @@ async function issueGatewayTokens(prisma, credential) {
     accessToken,
     refreshToken,
     expiresIn: accessTokenExpiry,
-    refreshExpiresIn: refreshTokenExpiry
+    refreshExpiresIn: refreshTokenExpiry,
+    gatewaySlug
   };
 }
 
 // =============================================================================
-// 1. PUBLIC GATEWAY API: ACCESS TOKEN (eSewa-style + JSON + Refresh Token)
+// 1. PUBLIC GATEWAY API: ACCESS TOKEN
+//    POST /api/paymentgateway/:gateway/access-token (and /access-token)
 // =============================================================================
 async function getAccessToken(req, res) {
   const prisma = req.prisma;
@@ -104,26 +111,54 @@ async function getAccessToken(req, res) {
     if (grantType === 'refresh_token') {
       const refreshToken = String(body.refresh_token || '').trim();
       if (!refreshToken) {
-        return res.status(400).json({ response_code: 1, error: 'refresh_token is required' });
+        return res.status(400).json({
+          response_code: 1,
+          error_code: 'PG_2001',
+          response_message: 'BAD_REQUEST',
+          error: 'refresh_token is required'
+        });
       }
 
       let decoded;
       try {
         decoded = jwt.verify(refreshToken, PAYMENT_GATEWAY_JWT_SECRET);
       } catch (err) {
-        return res.status(401).json({ response_code: 1, error: 'Invalid or expired refresh_token' });
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1005',
+          response_message: 'INVALID_TOKEN',
+          error: 'Invalid or expired refresh_token'
+        });
       }
       if (decoded.service !== 'PAYMENT_GATEWAY' || decoded.type !== 'refresh') {
-        return res.status(401).json({ response_code: 1, error: 'Invalid refresh token type' });
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1005',
+          response_message: 'INVALID_TOKEN',
+          error: 'Invalid refresh token type'
+        });
       }
 
       const tokenRows = await prisma.$queryRawUnsafe(
-        'SELECT id, credentialId, expiresAt, isRevoked FROM `payment_gateway_tokens` WHERE token = ? AND type = \'refresh\' LIMIT 1',
+        "SELECT id, credentialId, expiresAt, isRevoked FROM `payment_gateway_tokens` WHERE token = ? AND type = 'refresh' LIMIT 1",
         refreshToken
       );
       const tokenRow = tokenRows?.[0];
-      if (!tokenRow || Boolean(tokenRow.isRevoked) || new Date(tokenRow.expiresAt) < new Date()) {
-        return res.status(401).json({ response_code: 1, error: 'Refresh token expired or revoked' });
+      if (!tokenRow || Boolean(tokenRow.isRevoked)) {
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1006',
+          response_message: 'TOKEN_REVOKED',
+          error: 'Refresh token has been revoked'
+        });
+      }
+      if (new Date(tokenRow.expiresAt) < new Date()) {
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1005',
+          response_message: 'TOKEN_EXPIRED',
+          error: 'Refresh token has expired'
+        });
       }
 
       const credRows = await prisma.$queryRawUnsafe(
@@ -132,19 +167,47 @@ async function getAccessToken(req, res) {
       );
       const credential = credRows?.[0];
       if (!credential) {
-        return res.status(401).json({ response_code: 1, error: 'Credential not found' });
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1001',
+          response_message: 'CREDENTIAL_NOT_FOUND',
+          error: 'Credential not found'
+        });
       }
+
+      const slugCheck = checkGatewaySlugMatch(req, credential);
+      if (!slugCheck.ok) {
+        return res.status(403).json({
+          response_code: 1,
+          error_code: 'PG_1008',
+          response_message: 'GATEWAY_MISMATCH',
+          error: `Credential "${credential.username}" is assigned to gateway "${slugCheck.credentialSlug}", not "${slugCheck.requestedSlug}".`
+        });
+      }
+
       if (Boolean(credential.isBanned)) {
         return res.status(403).json({
           response_code: 1,
+          error_code: 'PG_1002',
+          response_message: 'CREDENTIAL_BANNED',
           error: credential.banReason ? `Credential is banned: ${credential.banReason}` : 'Credential is banned'
         });
       }
       if (!Boolean(credential.isActive)) {
-        return res.status(401).json({ response_code: 1, error: 'Credential is disabled' });
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1003',
+          response_message: 'CREDENTIAL_DISABLED',
+          error: 'Credential is disabled'
+        });
       }
       if (!isIpAllowed(credential.allowedIps, clientIp)) {
-        return res.status(403).json({ response_code: 1, error: `IP ${clientIp} is not allowed` });
+        return res.status(403).json({
+          response_code: 1,
+          error_code: 'PG_1007',
+          response_message: 'IP_NOT_ALLOWED',
+          error: `IP ${clientIp} is not allowed`
+        });
       }
 
       await prisma.$executeRawUnsafe(
@@ -155,18 +218,20 @@ async function getAccessToken(req, res) {
       const tokens = await issueGatewayTokens(prisma, credential);
       return res.json({
         response_code: 0,
+        error_code: 'PG_0000',
         response_message: 'SUCCESS',
         access_token: tokens.accessToken,
         token_type: 'Bearer',
         expires_in: tokens.expiresIn,
         refresh_token: tokens.refreshToken,
         refresh_token_expires_in: tokens.refreshExpiresIn,
+        gateway: tokens.gatewaySlug,
         gateway_name: credential.gatewayName,
         payment_mode: credential.paymentMode
       });
     }
 
-    // Password / Client Credentials Grant (also accepts Basic Auth header)
+    // Password Grant (also accepts Basic Auth header)
     let rawUsername = body.username || body.client_id || '';
     let rawPassword = body.password || '';
     const rawSecret = body.client_secret || '';
@@ -187,6 +252,8 @@ async function getAccessToken(req, res) {
     if (!cleanUsername || !rawPasswordStr) {
       return res.status(400).json({
         response_code: 1,
+        error_code: 'PG_2001',
+        response_message: 'BAD_REQUEST',
         error: 'username and password are required'
       });
     }
@@ -197,12 +264,28 @@ async function getAccessToken(req, res) {
     );
     const credential = credRows?.[0];
     if (!credential) {
-      return res.status(401).json({ response_code: 1, error: 'Invalid credentials' });
+      return res.status(401).json({
+        response_code: 1,
+        error_code: 'PG_1001',
+        response_message: 'INVALID_CREDENTIALS',
+        error: 'Invalid username or password'
+      });
+    }
+
+    const slugCheck = checkGatewaySlugMatch(req, credential);
+    if (!slugCheck.ok) {
+      return res.status(403).json({
+        response_code: 1,
+        error_code: 'PG_1008',
+        response_message: 'GATEWAY_MISMATCH',
+        error: `Credential "${credential.username}" is assigned to gateway "${slugCheck.credentialSlug}", not "${slugCheck.requestedSlug}".`
+      });
     }
 
     if (Boolean(credential.isBanned)) {
       return res.status(403).json({
         response_code: 1,
+        error_code: 'PG_1002',
         response_message: 'CREDENTIAL_BANNED',
         error: credential.banReason ? `Credential is banned: ${credential.banReason}` : 'Credential is banned'
       });
@@ -211,6 +294,7 @@ async function getAccessToken(req, res) {
     if (!Boolean(credential.isActive)) {
       return res.status(401).json({
         response_code: 1,
+        error_code: 'PG_1003',
         response_message: 'CREDENTIAL_DISABLED',
         error: 'Credential is disabled'
       });
@@ -219,25 +303,35 @@ async function getAccessToken(req, res) {
     if (!isIpAllowed(credential.allowedIps, clientIp)) {
       return res.status(403).json({
         response_code: 1,
+        error_code: 'PG_1007',
         response_message: 'IP_NOT_ALLOWED',
         error: `IP (${clientIp}) is not allowed for this gateway credential`
       });
     }
 
-    // Support both plain password and eSewa-style Base64-encoded password
+    // Support plain password and eSewa-style Base64-encoded password
     const maybeDecodedPassword = decodeMaybeBase64(rawPasswordStr);
     let isPasswordValid = await bcrypt.compare(rawPasswordStr, credential.passwordHash);
     if (!isPasswordValid && maybeDecodedPassword !== rawPasswordStr) {
       isPasswordValid = await bcrypt.compare(maybeDecodedPassword, credential.passwordHash);
     }
     if (!isPasswordValid) {
-      return res.status(401).json({ response_code: 1, error: 'Invalid credentials' });
+      return res.status(401).json({
+        response_code: 1,
+        error_code: 'PG_1001',
+        response_message: 'INVALID_CREDENTIALS',
+        error: 'Invalid username or password'
+      });
     }
 
-    // If credential has client_secret configured, validate it (plain or Base64)
     if (credential.clientSecretHash) {
       if (!rawSecret) {
-        return res.status(401).json({ response_code: 1, error: 'client_secret is required for this credential' });
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1001',
+          response_message: 'INVALID_CREDENTIALS',
+          error: 'client_secret is required for this credential'
+        });
       }
       const rawSecretStr = String(rawSecret).trim();
       const maybeDecodedSecret = decodeMaybeBase64(rawSecretStr);
@@ -246,7 +340,12 @@ async function getAccessToken(req, res) {
         isSecretValid = await bcrypt.compare(maybeDecodedSecret, credential.clientSecretHash);
       }
       if (!isSecretValid) {
-        return res.status(401).json({ response_code: 1, error: 'Invalid client_secret' });
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1001',
+          response_message: 'INVALID_CREDENTIALS',
+          error: 'Invalid client_secret'
+        });
       }
     }
 
@@ -254,30 +353,45 @@ async function getAccessToken(req, res) {
 
     return res.json({
       response_code: 0,
+      error_code: 'PG_0000',
       response_message: 'SUCCESS',
       access_token: tokens.accessToken,
       token_type: 'Bearer',
       expires_in: tokens.expiresIn,
       refresh_token: tokens.refreshToken,
       refresh_token_expires_in: tokens.refreshExpiresIn,
+      gateway: tokens.gatewaySlug,
       gateway_name: credential.gatewayName,
       payment_mode: credential.paymentMode
     });
   } catch (err) {
     console.error('[paymentGateway.getAccessToken] Error:', err);
-    return res.status(500).json({ response_code: 1, error: err.message || 'Failed to generate access token' });
+    return res.status(500).json({
+      response_code: 1,
+      error_code: 'PG_5000',
+      response_message: 'INTERNAL_SERVER_ERROR',
+      error: err.message || 'Failed to generate access token'
+    });
   }
 }
 
 // =============================================================================
-// 2. PUBLIC GATEWAY API: INQUIRY (Auto-scoped to credential's ISP ID)
+// 2. PUBLIC GATEWAY API: INQUIRY
 // =============================================================================
 async function inquiry(req, res) {
   const originalJson = res.json.bind(res);
   res.json = (payload) => {
     if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      payload.gateway = req.gatewayCredential?.gatewaySlug || payload.gateway;
       payload.gateway_name = req.gatewayCredential?.gatewayName || payload.gateway_name;
       payload.payment_mode = req.gatewayCredential?.paymentMode || payload.payment_mode;
+      if (!payload.error_code) {
+        const rc = String(payload.response_code ?? '');
+        if (rc === '0' || rc === '00') payload.error_code = 'PG_0000';
+        else if (rc === '02') payload.error_code = 'PG_2002';
+        else if (rc === '03') payload.error_code = 'PG_2003';
+        else payload.error_code = 'PG_2001';
+      }
     }
     return originalJson(payload);
   };
@@ -285,7 +399,7 @@ async function inquiry(req, res) {
 }
 
 // =============================================================================
-// 3. PUBLIC GATEWAY API: INITIATE (Create validated session before confirm)
+// 3. PUBLIC GATEWAY API: INITIATE
 // =============================================================================
 async function initiatePayment(req, res) {
   const prisma = req.prisma;
@@ -308,6 +422,7 @@ async function initiatePayment(req, res) {
     if (!lookupValue) {
       return res.status(400).json({
         response_code: 1,
+        error_code: 'PG_2001',
         response_message: 'BAD_REQUEST',
         error: 'Customer identifier (username, customer_id, phone, or email) is required'
       });
@@ -320,6 +435,7 @@ async function initiatePayment(req, res) {
     const paymentMode = String(body.payment_mode || req.gatewayCredential?.paymentMode || 'EXTERNAL')
       .trim()
       .toUpperCase();
+    const gatewaySlug = req.gatewayCredential?.gatewaySlug || 'external';
 
     const ctx = await getCustomerContext(prisma, req.ispId, lookupValue, packageId, duration, lookupType);
     const expectedAmount = Math.round(Number(ctx.totalAmount || 0) * 100) / 100;
@@ -328,6 +444,7 @@ async function initiatePayment(req, res) {
       if (Math.abs(requestedAmount - expectedAmount) > 0.5) {
         return res.status(400).json({
           response_code: 1,
+          error_code: 'PG_3001',
           response_message: 'AMOUNT_MISMATCH',
           error: `Expected amount is NPR ${expectedAmount}, but received NPR ${requestedAmount}`,
           expected_amount: expectedAmount,
@@ -337,7 +454,7 @@ async function initiatePayment(req, res) {
     }
 
     const requestId = generateRequestId('PG');
-    const expiresAt = new Date(Date.now() + 30 * 60 * 1000); // 30 minutes
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
     const packageName = ctx.pkg?.packagePlanDetails?.planName || ctx.pkg?.packageName || 'Internet Package';
     const packageDuration = ctx.pkg?.packageDuration || duration || '1 Month';
     const metaPayload = JSON.stringify({
@@ -350,11 +467,12 @@ async function initiatePayment(req, res) {
 
     await prisma.$executeRawUnsafe(
       `INSERT INTO \`payment_gateway_sessions\`
-        (requestId, ispId, credentialId, gatewayName, customerId, customerUsername, packageId, packageName, duration, amount, paymentMode, status, meta, expiresAt, createdAt, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INITIATED', ?, ?, NOW(3), NOW(3))`,
+        (requestId, ispId, credentialId, gatewaySlug, gatewayName, customerId, customerUsername, packageId, packageName, duration, amount, paymentMode, status, meta, expiresAt, createdAt, updatedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INITIATED', ?, ?, NOW(3), NOW(3))`,
       requestId,
       Number(req.ispId),
       Number(req.gatewayCredential.id),
+      gatewaySlug,
       req.gatewayCredential.gatewayName,
       Number(ctx.customer.id),
       ctx.primaryConnectionUsername || String(lookupValue),
@@ -369,8 +487,10 @@ async function initiatePayment(req, res) {
 
     return res.status(201).json({
       response_code: 0,
+      error_code: 'PG_0000',
       response_message: 'INITIATED',
       request_id: requestId,
+      gateway: gatewaySlug,
       gateway_name: req.gatewayCredential.gatewayName,
       payment_mode: paymentMode,
       amount: expectedAmount,
@@ -393,8 +513,10 @@ async function initiatePayment(req, res) {
     });
   } catch (err) {
     console.error('[paymentGateway.initiatePayment] Error:', err);
+    const errCode = err.code === '02' ? 'PG_2002' : err.code === '03' ? 'PG_2003' : 'PG_2001';
     return res.status(err.statusCode || 400).json({
       response_code: 1,
+      error_code: errCode,
       response_message: 'INITIATE_FAILED',
       error: err.message || 'Failed to initiate payment'
     });
@@ -403,7 +525,6 @@ async function initiatePayment(req, res) {
 
 // =============================================================================
 // 4. PUBLIC GATEWAY API: CONFIRM / PAYMENT / RECHARGE / RENEW
-//    Supports both two-step (using request_id from /initiate) and direct push!
 // =============================================================================
 async function confirmPayment(req, res) {
   const prisma = req.prisma;
@@ -417,6 +538,7 @@ async function confirmPayment(req, res) {
       body.transaction_id ||
       body.txn_id ||
       generateRequestId('TXN');
+    const gatewaySlug = req.gatewayCredential?.gatewaySlug || 'external';
 
     let session = null;
     if (reqId) {
@@ -429,6 +551,7 @@ async function confirmPayment(req, res) {
       if (!session) {
         return res.status(404).json({
           response_code: 1,
+          error_code: 'PG_3002',
           response_message: 'SESSION_NOT_FOUND',
           error: `Initiated payment session "${reqId}" not found`
         });
@@ -437,6 +560,7 @@ async function confirmPayment(req, res) {
       if (Number(session.credentialId) !== Number(req.gatewayCredential.id)) {
         return res.status(403).json({
           response_code: 1,
+          error_code: 'PG_3004',
           response_message: 'SESSION_CREDENTIAL_MISMATCH',
           error: 'This payment session was initiated by a different gateway credential'
         });
@@ -445,6 +569,7 @@ async function confirmPayment(req, res) {
       if (session.status === 'COMPLETED') {
         return res.json({
           response_code: 0,
+          error_code: 'PG_0000',
           response_message: 'ALREADY_COMPLETED',
           status: 'COMPLETED',
           request_id: session.requestId,
@@ -452,6 +577,7 @@ async function confirmPayment(req, res) {
           amount: Number(session.amount),
           order_id: session.orderId,
           subscription_id: session.subscriptionId,
+          gateway: session.gatewaySlug || gatewaySlug,
           gateway_name: session.gatewayName,
           payment_mode: session.paymentMode,
           completed_at: session.completedAt
@@ -461,12 +587,13 @@ async function confirmPayment(req, res) {
       if (new Date(session.expiresAt) < new Date()) {
         await prisma
           .$executeRawUnsafe(
-            'UPDATE `payment_gateway_sessions` SET status = \'EXPIRED\', updatedAt = NOW(3) WHERE id = ?',
+            "UPDATE `payment_gateway_sessions` SET status = 'EXPIRED', updatedAt = NOW(3) WHERE id = ?",
             Number(session.id)
           )
           .catch(() => {});
         return res.status(400).json({
           response_code: 1,
+          error_code: 'PG_3003',
           response_message: 'SESSION_EXPIRED',
           error: 'Initiated payment session has expired. Please call /initiate again.'
         });
@@ -477,13 +604,13 @@ async function confirmPayment(req, res) {
         if (!isNaN(providedAmt) && Math.abs(providedAmt - Number(session.amount)) > 0.5) {
           return res.status(400).json({
             response_code: 1,
+            error_code: 'PG_3001',
             response_message: 'AMOUNT_MISMATCH',
             error: `Initiated amount is NPR ${session.amount}, but received NPR ${providedAmt}`
           });
         }
       }
 
-      // Hydrate req.body for processPayment from the validated session
       req.body = {
         ...body,
         username: body.username || session.customerUsername,
@@ -497,7 +624,6 @@ async function confirmPayment(req, res) {
         request_id: session.requestId
       };
     } else {
-      // Direct push recharge/renew without prior /initiate
       req.body = {
         ...body,
         payment_mode: body.payment_mode || req.gatewayCredential.paymentMode || 'EXTERNAL',
@@ -506,7 +632,6 @@ async function confirmPayment(req, res) {
       };
     }
 
-    // Capture processPayment output so we can update payment_gateway_sessions cleanly
     let capturedStatusCode = 200;
     let capturedPayload = null;
     const proxyRes = {
@@ -537,7 +662,7 @@ async function confirmPayment(req, res) {
         const subId = capturedPayload?.subscription_id || capturedPayload?.data?.subscriptionId || null;
         await prisma
           .$executeRawUnsafe(
-            'UPDATE `payment_gateway_sessions` SET status = \'COMPLETED\', referenceCode = ?, orderId = ?, subscriptionId = ?, completedAt = NOW(3), updatedAt = NOW(3) WHERE id = ?',
+            "UPDATE `payment_gateway_sessions` SET status = 'COMPLETED', referenceCode = ?, orderId = ?, subscriptionId = ?, completedAt = NOW(3), updatedAt = NOW(3) WHERE id = ?",
             String(referenceCode),
             orderId ? Number(orderId) : null,
             subId ? Number(subId) : null,
@@ -547,14 +672,13 @@ async function confirmPayment(req, res) {
       } else {
         await prisma
           .$executeRawUnsafe(
-            'UPDATE `payment_gateway_sessions` SET status = \'FAILED\', referenceCode = ?, updatedAt = NOW(3) WHERE id = ?',
+            "UPDATE `payment_gateway_sessions` SET status = 'FAILED', referenceCode = ?, updatedAt = NOW(3) WHERE id = ?",
             String(referenceCode),
             Number(session.id)
           )
           .catch(() => {});
       }
     } else if (isSuccess) {
-      // Also record direct recharge/renew in payment_gateway_sessions for unified per-credential tracking
       const directReqId = generateRequestId('PGD');
       const custId = capturedPayload?.customer_id || capturedPayload?.customer?.id || 0;
       const custUser = capturedPayload?.username || req.body.username || null;
@@ -565,11 +689,12 @@ async function confirmPayment(req, res) {
       await prisma
         .$executeRawUnsafe(
           `INSERT INTO \`payment_gateway_sessions\`
-            (requestId, ispId, credentialId, gatewayName, customerId, customerUsername, packageId, packageName, duration, amount, paymentMode, status, referenceCode, orderId, expiresAt, completedAt, createdAt, updatedAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, NOW(3), NOW(3), NOW(3), NOW(3))`,
+            (requestId, ispId, credentialId, gatewaySlug, gatewayName, customerId, customerUsername, packageId, packageName, duration, amount, paymentMode, status, referenceCode, orderId, expiresAt, completedAt, createdAt, updatedAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?, NOW(3), NOW(3), NOW(3), NOW(3))`,
           directReqId,
           Number(req.ispId),
           Number(req.gatewayCredential.id),
+          gatewaySlug,
           req.gatewayCredential.gatewayName,
           Number(custId) || 0,
           custUser,
@@ -585,17 +710,29 @@ async function confirmPayment(req, res) {
     }
 
     if (capturedPayload && typeof capturedPayload === 'object') {
+      capturedPayload.gateway = gatewaySlug;
       capturedPayload.gateway_name = req.gatewayCredential.gatewayName;
       capturedPayload.payment_mode = req.body.payment_mode || req.gatewayCredential.paymentMode;
       if (session) capturedPayload.request_id = session.requestId;
       if (!capturedPayload.reference_code) capturedPayload.reference_code = String(referenceCode);
+      if (!capturedPayload.error_code) {
+        capturedPayload.error_code = isSuccess ? 'PG_0000' : capturedStatusCode === 404 ? 'PG_2002' : 'PG_2001';
+      }
     }
 
-    return res.status(capturedStatusCode).json(capturedPayload || { response_code: 1, error: 'Payment processing failed' });
+    return res.status(capturedStatusCode).json(
+      capturedPayload || {
+        response_code: 1,
+        error_code: 'PG_5000',
+        response_message: 'CONFIRM_FAILED',
+        error: 'Payment processing failed'
+      }
+    );
   } catch (err) {
     console.error('[paymentGateway.confirmPayment] Error:', err);
     return res.status(err.statusCode || 500).json({
       response_code: 1,
+      error_code: 'PG_5000',
       response_message: 'CONFIRM_FAILED',
       error: err.message || 'Payment confirmation failed'
     });
@@ -621,6 +758,8 @@ async function validateOrCheckStatus(req, res) {
     if (!lookup) {
       return res.status(400).json({
         response_code: 1,
+        error_code: 'PG_2001',
+        response_message: 'BAD_REQUEST',
         error: 'request_id or reference_code is required'
       });
     }
@@ -634,12 +773,15 @@ async function validateOrCheckStatus(req, res) {
     );
     const session = sessionRows?.[0];
     if (session) {
+      const completed = session.status === 'COMPLETED';
       return res.json({
-        response_code: session.status === 'COMPLETED' ? 0 : 1,
+        response_code: completed ? 0 : 1,
+        error_code: completed ? 'PG_0000' : session.status === 'EXPIRED' ? 'PG_3003' : 'PG_3002',
         response_message: session.status,
         status: session.status,
         request_id: session.requestId,
         reference_code: session.referenceCode,
+        gateway: session.gatewaySlug || req.gatewayCredential?.gatewaySlug || 'external',
         gateway_name: session.gatewayName,
         payment_mode: session.paymentMode,
         customer_id: Number(session.customerId),
@@ -654,34 +796,51 @@ async function validateOrCheckStatus(req, res) {
       });
     }
 
-    // Fallback to ExternalPayment transaction status check
     req.params.transaction_code = cleanLookup;
     return checkStatus(req, res);
   } catch (err) {
     console.error('[paymentGateway.validateOrCheckStatus] Error:', err);
-    return res.status(500).json({ response_code: 1, error: err.message || 'Status lookup failed' });
+    return res.status(500).json({
+      response_code: 1,
+      error_code: 'PG_5000',
+      response_message: 'INTERNAL_SERVER_ERROR',
+      error: err.message || 'Status lookup failed'
+    });
   }
 }
 
 // =============================================================================
-// 6. PORTAL MANAGEMENT APIs: MULTI-CREDENTIAL CRUD + BAN / UNBAN / DELETE
+// 6. PORTAL MANAGEMENT APIs: MULTI-CREDENTIAL CRUD (Supports optional :gateway)
 // =============================================================================
 async function listCredentials(req, res, next) {
   const prisma = req.prisma;
   const ispId = Number(req.ispId);
+  const gatewayFilter = req.params?.gateway ? normalizeGatewaySlug(req.params.gateway) : null;
+
   try {
     await ensureFinanceSchemaOnce(prisma);
 
     const [credRows, statsRows] = await Promise.all([
-      prisma.$queryRawUnsafe(
-        `SELECT id, ispId, gatewayName, paymentMode, username,
-                (clientSecretHash IS NOT NULL) AS clientSecretConfigured,
-                description, allowedIps, isActive, isBanned, banReason, bannedAt, lastUsedAt, createdAt, updatedAt
-         FROM \`payment_gateway_credentials\`
-         WHERE ispId = ?
-         ORDER BY createdAt DESC, id DESC`,
-        ispId
-      ),
+      gatewayFilter
+        ? prisma.$queryRawUnsafe(
+            `SELECT id, ispId, gatewaySlug, gatewayName, paymentMode, username,
+                    (clientSecretHash IS NOT NULL) AS clientSecretConfigured,
+                    description, allowedIps, isActive, isBanned, banReason, bannedAt, lastUsedAt, createdAt, updatedAt
+             FROM \`payment_gateway_credentials\`
+             WHERE ispId = ? AND gatewaySlug = ?
+             ORDER BY createdAt DESC, id DESC`,
+            ispId,
+            gatewayFilter
+          )
+        : prisma.$queryRawUnsafe(
+            `SELECT id, ispId, gatewaySlug, gatewayName, paymentMode, username,
+                    (clientSecretHash IS NOT NULL) AS clientSecretConfigured,
+                    description, allowedIps, isActive, isBanned, banReason, bannedAt, lastUsedAt, createdAt, updatedAt
+             FROM \`payment_gateway_credentials\`
+             WHERE ispId = ?
+             ORDER BY createdAt DESC, id DESC`,
+            ispId
+          ),
       prisma
         .$queryRawUnsafe(
           `SELECT credentialId,
@@ -705,28 +864,33 @@ async function listCredentials(req, res, next) {
       });
     }
 
-    const credentials = (Array.isArray(credRows) ? credRows : []).map((c) => ({
-      id: Number(c.id),
-      ispId: Number(c.ispId),
-      gatewayName: c.gatewayName,
-      paymentMode: c.paymentMode,
-      username: c.username,
-      clientSecretConfigured: Boolean(c.clientSecretConfigured),
-      description: c.description || '',
-      allowedIps: c.allowedIps || '',
-      isActive: Boolean(c.isActive),
-      isBanned: Boolean(c.isBanned),
-      banReason: c.banReason || null,
-      bannedAt: c.bannedAt || null,
-      lastUsedAt: c.lastUsedAt || null,
-      createdAt: c.createdAt,
-      updatedAt: c.updatedAt,
-      stats: statsMap.get(Number(c.id)) || { totalCount: 0, completedCount: 0, completedVolume: 0 }
-    }));
+    const credentials = (Array.isArray(credRows) ? credRows : []).map((c) => {
+      const slug = normalizeGatewaySlug(c.gatewaySlug || c.gatewayName || 'external');
+      return {
+        id: Number(c.id),
+        ispId: Number(c.ispId),
+        gatewaySlug: slug,
+        gatewayName: c.gatewayName,
+        paymentMode: c.paymentMode,
+        username: c.username,
+        clientSecretConfigured: Boolean(c.clientSecretConfigured),
+        description: c.description || '',
+        allowedIps: c.allowedIps || '',
+        isActive: Boolean(c.isActive),
+        isBanned: Boolean(c.isBanned),
+        banReason: c.banReason || null,
+        bannedAt: c.bannedAt || null,
+        lastUsedAt: c.lastUsedAt || null,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+        stats: statsMap.get(Number(c.id)) || { totalCount: 0, completedCount: 0, completedVolume: 0 }
+      };
+    });
 
     return res.json({
       success: true,
       ispId,
+      gateway: gatewayFilter,
       data: credentials
     });
   } catch (err) {
@@ -738,8 +902,10 @@ async function createCredential(req, res, next) {
   const prisma = req.prisma;
   const ispId = Number(req.ispId);
   const {
+    gatewaySlug: bodySlug,
+    gateway: bodyGateway,
     gatewayName,
-    paymentMode = 'EXTERNAL',
+    paymentMode,
     username,
     password,
     clientSecret = '',
@@ -751,19 +917,36 @@ async function createCredential(req, res, next) {
   try {
     await ensureFinanceSchemaOnce(prisma);
 
-    const cleanName = String(gatewayName || '').trim();
+    const rawSlugInput = req.params?.gateway || bodySlug || bodyGateway || gatewayName || '';
+    const cleanSlug = normalizeGatewaySlug(rawSlugInput);
+    const cleanName = String(gatewayName || rawSlugInput || '').trim();
     const cleanUser = String(username || '').trim();
     const cleanPass = String(password || '').trim();
-    const cleanMode = String(paymentMode || 'EXTERNAL').trim().toUpperCase().slice(0, 60);
+    const cleanMode = String(paymentMode || cleanSlug || 'EXTERNAL').trim().toUpperCase().slice(0, 60);
 
-    if (!cleanName) return res.status(400).json({ error: 'Gateway name is required (e.g. IME Pay, ConnectIPS, Fonepay)' });
-    if (!cleanUser || cleanUser.length < 3) return res.status(400).json({ error: 'Username must be at least 3 characters' });
+    if (!cleanSlug || cleanSlug.length < 2) {
+      return res.status(400).json({
+        error: 'Valid gateway slug is required (e.g. prabhupay, imepay, fonepay, connectips, khalti).'
+      });
+    }
+    if (RESERVED_GATEWAY_SLUGS.has(cleanSlug)) {
+      return res.status(400).json({
+        error: `"${cleanSlug}" is a reserved route keyword. Please choose a gateway slug such as prabhupay, imepay, fonepay, or khalti.`
+      });
+    }
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Gateway name is required (e.g. Prabhu Pay, IME Pay, ConnectIPS)' });
+    }
+    if (!cleanUser || cleanUser.length < 3) {
+      return res.status(400).json({ error: 'Username must be at least 3 characters' });
+    }
     if (!/^[a-zA-Z0-9._@-]+$/.test(cleanUser)) {
       return res.status(400).json({ error: 'Username may only contain letters, numbers, dots, underscores, @, and hyphens' });
     }
-    if (!cleanPass || cleanPass.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    if (!cleanPass || cleanPass.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    }
 
-    // Globally unique username so login auto-resolves ispId unambiguously!
     const existing = await prisma.$queryRawUnsafe(
       'SELECT id FROM `payment_gateway_credentials` WHERE username = ? LIMIT 1',
       cleanUser
@@ -773,15 +956,17 @@ async function createCredential(req, res, next) {
     }
 
     const passwordHash = await bcrypt.hash(cleanPass, 10);
-    const clientSecretHash = clientSecret && String(clientSecret).trim()
-      ? await bcrypt.hash(String(clientSecret).trim(), 10)
-      : null;
+    const clientSecretHash =
+      clientSecret && String(clientSecret).trim()
+        ? await bcrypt.hash(String(clientSecret).trim(), 10)
+        : null;
 
     await prisma.$executeRawUnsafe(
       `INSERT INTO \`payment_gateway_credentials\`
-        (ispId, gatewayName, paymentMode, username, passwordHash, clientSecretHash, description, allowedIps, isActive, isBanned, createdById, createdAt, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NOW(3), NOW(3))`,
+        (ispId, gatewaySlug, gatewayName, paymentMode, username, passwordHash, clientSecretHash, description, allowedIps, isActive, isBanned, createdById, createdAt, updatedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NOW(3), NOW(3))`,
       ispId,
+      cleanSlug,
       cleanName.slice(0, 120),
       cleanMode,
       cleanUser.slice(0, 120),
@@ -794,20 +979,21 @@ async function createCredential(req, res, next) {
     );
 
     const createdRows = await prisma.$queryRawUnsafe(
-      'SELECT id, ispId, gatewayName, paymentMode, username, description, allowedIps, isActive, isBanned, createdAt FROM `payment_gateway_credentials` WHERE username = ? LIMIT 1',
+      'SELECT id, ispId, gatewaySlug, gatewayName, paymentMode, username, description, allowedIps, isActive, isBanned, createdAt FROM `payment_gateway_credentials` WHERE username = ? LIMIT 1',
       cleanUser
     );
 
-    await logAudit(prisma, req.user?.id, 'PAYMENT_GATEWAY_CREDENTIAL_CREATED', {
-      ispId,
-      gatewayName: cleanName,
-      username: cleanUser,
-      paymentMode: cleanMode
-    }, req).catch(() => {});
+    await logAudit(
+      prisma,
+      req.user?.id,
+      'PAYMENT_GATEWAY_CREDENTIAL_CREATED',
+      { ispId, gatewaySlug: cleanSlug, gatewayName: cleanName, username: cleanUser, paymentMode: cleanMode },
+      req
+    ).catch(() => {});
 
     return res.status(201).json({
       success: true,
-      message: `Credential "${cleanUser}" created and automatically mapped to ISP #${ispId}.`,
+      message: `Credential "${cleanUser}" created for /api/paymentgateway/${cleanSlug}/* (auto-mapped to ISP #${ispId}).`,
       data: createdRows?.[0] || null
     });
   } catch (err) {
@@ -833,6 +1019,8 @@ async function updateCredential(req, res, next) {
     if (!existing) return res.status(404).json({ error: 'Credential not found' });
 
     const {
+      gatewaySlug,
+      gateway,
       gatewayName,
       paymentMode,
       username,
@@ -844,6 +1032,10 @@ async function updateCredential(req, res, next) {
       isActive
     } = req.body || {};
 
+    const nextSlug =
+      gatewaySlug !== undefined || gateway !== undefined
+        ? normalizeGatewaySlug(gatewaySlug ?? gateway)
+        : normalizeGatewaySlug(existing.gatewaySlug || existing.gatewayName || 'external');
     const nextName = gatewayName !== undefined ? String(gatewayName).trim() : existing.gatewayName;
     const nextMode = paymentMode !== undefined ? String(paymentMode).trim().toUpperCase().slice(0, 60) : existing.paymentMode;
     const nextUser = username !== undefined ? String(username).trim() : existing.username;
@@ -851,6 +1043,12 @@ async function updateCredential(req, res, next) {
     const nextIps = allowedIps !== undefined ? (String(allowedIps).trim() || null) : existing.allowedIps;
     const nextActive = isActive !== undefined ? (isActive ? 1 : 0) : (existing.isActive ? 1 : 0);
 
+    if (!nextSlug || nextSlug.length < 2) {
+      return res.status(400).json({ error: 'Valid gateway slug is required (e.g. prabhupay, imepay, khalti)' });
+    }
+    if (RESERVED_GATEWAY_SLUGS.has(nextSlug)) {
+      return res.status(400).json({ error: `"${nextSlug}" is a reserved route keyword.` });
+    }
     if (!nextName) return res.status(400).json({ error: 'Gateway name cannot be empty' });
     if (!nextUser || nextUser.length < 3 || !/^[a-zA-Z0-9._@-]+$/.test(nextUser)) {
       return res.status(400).json({ error: 'Valid username (min 3 alphanumeric/._@- chars) is required' });
@@ -884,12 +1082,13 @@ async function updateCredential(req, res, next) {
       nextSecretHash = await bcrypt.hash(String(clientSecret).trim(), 10);
     }
 
-    if (!nextActive) shouldRevokeTokens = true;
+    if (!nextActive || nextSlug !== existing.gatewaySlug) shouldRevokeTokens = true;
 
     await prisma.$executeRawUnsafe(
       `UPDATE \`payment_gateway_credentials\`
-       SET gatewayName = ?, paymentMode = ?, username = ?, passwordHash = ?, clientSecretHash = ?, description = ?, allowedIps = ?, isActive = ?, updatedAt = NOW(3)
+       SET gatewaySlug = ?, gatewayName = ?, paymentMode = ?, username = ?, passwordHash = ?, clientSecretHash = ?, description = ?, allowedIps = ?, isActive = ?, updatedAt = NOW(3)
        WHERE id = ? AND ispId = ?`,
+      nextSlug,
       nextName.slice(0, 120),
       nextMode,
       nextUser.slice(0, 120),
@@ -908,16 +1107,17 @@ async function updateCredential(req, res, next) {
         .catch(() => {});
     }
 
-    await logAudit(prisma, req.user?.id, 'PAYMENT_GATEWAY_CREDENTIAL_UPDATED', {
-      credentialId: id,
-      gatewayName: nextName,
-      username: nextUser,
-      isActive: Boolean(nextActive)
-    }, req).catch(() => {});
+    await logAudit(
+      prisma,
+      req.user?.id,
+      'PAYMENT_GATEWAY_CREDENTIAL_UPDATED',
+      { credentialId: id, gatewaySlug: nextSlug, gatewayName: nextName, username: nextUser, isActive: Boolean(nextActive) },
+      req
+    ).catch(() => {});
 
     return res.json({
       success: true,
-      message: `Credential "${nextUser}" updated successfully.`
+      message: `Credential "${nextUser}" (/api/paymentgateway/${nextSlug}/*) updated successfully.`
     });
   } catch (err) {
     return next(err);
@@ -935,7 +1135,7 @@ async function banCredential(req, res, next) {
     if (isNaN(id)) return res.status(400).json({ error: 'Invalid credential ID' });
 
     const rows = await prisma.$queryRawUnsafe(
-      'SELECT id, username, gatewayName FROM `payment_gateway_credentials` WHERE id = ? AND ispId = ? LIMIT 1',
+      'SELECT id, username, gatewaySlug, gatewayName FROM `payment_gateway_credentials` WHERE id = ? AND ispId = ? LIMIT 1',
       id,
       ispId
     );
@@ -947,17 +1147,18 @@ async function banCredential(req, res, next) {
       id,
       ispId
     );
-    // Immediately revoke all existing access/refresh tokens
     await prisma.$executeRawUnsafe(
       'UPDATE `payment_gateway_tokens` SET isRevoked = 1 WHERE credentialId = ?',
       id
     );
 
-    await logAudit(prisma, req.user?.id, 'PAYMENT_GATEWAY_CREDENTIAL_BANNED', {
-      credentialId: id,
-      username: rows[0].username,
-      banReason
-    }, req).catch(() => {});
+    await logAudit(
+      prisma,
+      req.user?.id,
+      'PAYMENT_GATEWAY_CREDENTIAL_BANNED',
+      { credentialId: id, username: rows[0].username, gatewaySlug: rows[0].gatewaySlug, banReason },
+      req
+    ).catch(() => {});
 
     return res.json({
       success: true,
@@ -990,10 +1191,13 @@ async function unbanCredential(req, res, next) {
       ispId
     );
 
-    await logAudit(prisma, req.user?.id, 'PAYMENT_GATEWAY_CREDENTIAL_UNBANNED', {
-      credentialId: id,
-      username: rows[0].username
-    }, req).catch(() => {});
+    await logAudit(
+      prisma,
+      req.user?.id,
+      'PAYMENT_GATEWAY_CREDENTIAL_UNBANNED',
+      { credentialId: id, username: rows[0].username },
+      req
+    ).catch(() => {});
 
     return res.json({
       success: true,
@@ -1023,11 +1227,13 @@ async function deleteCredential(req, res, next) {
     await prisma.$executeRawUnsafe('DELETE FROM `payment_gateway_tokens` WHERE credentialId = ?', id);
     await prisma.$executeRawUnsafe('DELETE FROM `payment_gateway_credentials` WHERE id = ? AND ispId = ?', id, ispId);
 
-    await logAudit(prisma, req.user?.id, 'PAYMENT_GATEWAY_CREDENTIAL_DELETED', {
-      credentialId: id,
-      username: rows[0].username,
-      gatewayName: rows[0].gatewayName
-    }, req).catch(() => {});
+    await logAudit(
+      prisma,
+      req.user?.id,
+      'PAYMENT_GATEWAY_CREDENTIAL_DELETED',
+      { credentialId: id, username: rows[0].username, gatewayName: rows[0].gatewayName },
+      req
+    ).catch(() => {});
 
     return res.json({
       success: true,
@@ -1041,6 +1247,7 @@ async function deleteCredential(req, res, next) {
 async function listGatewaySessions(req, res, next) {
   const prisma = req.prisma;
   const ispId = Number(req.ispId);
+  const gatewayFilter = req.params?.gateway ? normalizeGatewaySlug(req.params.gateway) : null;
   const credentialId = req.query.credentialId ? Number(req.query.credentialId) : null;
   const status = req.query.status ? String(req.query.status).trim().toUpperCase() : null;
   const limit = Math.min(200, Math.max(10, parseInt(req.query.limit, 10) || 50));
@@ -1054,6 +1261,7 @@ async function listGatewaySessions(req, res, next) {
 
     const filtered = (Array.isArray(rows) ? rows : [])
       .filter((r) => {
+        if (gatewayFilter && normalizeGatewaySlug(r.gatewaySlug || r.gatewayName) !== gatewayFilter) return false;
         if (credentialId && !isNaN(credentialId) && Number(r.credentialId) !== credentialId) return false;
         if (status && status !== 'ALL' && String(r.status).toUpperCase() !== status) return false;
         return true;
@@ -1063,6 +1271,7 @@ async function listGatewaySessions(req, res, next) {
         id: Number(r.id),
         requestId: r.requestId,
         credentialId: Number(r.credentialId),
+        gatewaySlug: normalizeGatewaySlug(r.gatewaySlug || r.gatewayName || 'external'),
         gatewayName: r.gatewayName,
         customerId: Number(r.customerId),
         customerUsername: r.customerUsername,
@@ -1086,18 +1295,53 @@ async function listGatewaySessions(req, res, next) {
 }
 
 // =============================================================================
-// 7. DYNAMIC POSTMAN COLLECTION DOWNLOAD FOR /api/paymentgateway
+// 7. DYNAMIC POSTMAN COLLECTION DOWNLOAD FOR /api/paymentgateway/:gateway/*
 // =============================================================================
-function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName, paymentMode, sampleCustomer }) {
+function buildPostmanCollection({
+  baseUrl,
+  ispName,
+  ispId,
+  gatewaySlug,
+  username,
+  gatewayName,
+  paymentMode,
+  sampleCustomer
+}) {
+  const slug = normalizeGatewaySlug(gatewaySlug || 'prabhupay') || 'prabhupay';
   return {
     info: {
-      name: `${ispName || 'ISP'} - External Online Payment Gateway (${gatewayName || 'Unified API'})`,
-      description: `Unified External Payment Gateway API collection.\n\nAll gateways use the SAME endpoint URLs (/api/paymentgateway/*). The credential username automatically resolves ISP #${ispId || 1} — no ISP ID header is required.\n\nFlow:\n1. Access Token (saves {{access_token}} & {{refresh_token}})\n2. Customer Inquiry (saves {{package_id}} & {{amount}})\n3. Initiate Payment (saves {{request_id}})\n4. Confirm & Validate Payment (executes recharge/renew)\n5. Direct One-Step Recharge / Renew (optional alternative)\n6. Check Status / Validate Transaction`,
+      name: `${ispName || 'ISP'} - External Payment Gateway (${gatewayName || slug})`,
+      description: [
+        `External Online Payment Gateway API Collection using /api/paymentgateway/{{gateway}}/* (e.g. prabhupay, imepay, fonepay, connectips, khalti).`,
+        ``,
+        `Auto ISP Resolution: The credential username automatically resolves to ISP #${ispId || 1}. No ISP ID header is required.`,
+        `Gateway Validation: The URL {{gateway}} slug must match the credential's assigned gatewaySlug (otherwise PG_1008 GATEWAY_MISMATCH).`,
+        ``,
+        `Standardized Error Codes (error_code):`,
+        `- PG_0000: Success / Initiated / Already Completed`,
+        `- PG_1001: Invalid Credentials (username, password, or client_secret)`,
+        `- PG_1002: Credential Banned (403)`,
+        `- PG_1003: Credential Disabled (401)`,
+        `- PG_1004: Unauthorized / Missing Authorization Header (401)`,
+        `- PG_1005: Invalid or Expired Token (401)`,
+        `- PG_1006: Token Revoked (401)`,
+        `- PG_1007: IP Not Allowed (403)`,
+        `- PG_1008: Gateway Path Mismatch (403)`,
+        `- PG_2001: Bad Request / Missing Required Fields (400)`,
+        `- PG_2002: Customer Not Found in ISP (404)`,
+        `- PG_2003: No Online-Enabled Package Configured (404)`,
+        `- PG_3001: Amount Mismatch (400)`,
+        `- PG_3002: Payment Session Not Found (404)`,
+        `- PG_3003: Payment Session Expired (400)`,
+        `- PG_3004: Session Credential Mismatch (403)`,
+        `- PG_5000: Internal Server Error (500)`
+      ].join('\n'),
       schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json'
     },
     variable: [
       { key: 'base_url', value: baseUrl || 'https://cms.arrownet.com.np' },
-      { key: 'username', value: username || 'gateway_user_1' },
+      { key: 'gateway', value: slug },
+      { key: 'username', value: username || `${slug}_user` },
       { key: 'password', value: 'REPLACE_WITH_CREDENTIAL_PASSWORD' },
       { key: 'client_secret', value: '' },
       { key: 'access_token', value: '' },
@@ -1105,7 +1349,7 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
       { key: 'customer_username', value: sampleCustomer || 'customer_pppoe_username' },
       { key: 'package_id', value: '' },
       { key: 'amount', value: '' },
-      { key: 'payment_mode', value: paymentMode || 'EXTERNAL' },
+      { key: 'payment_mode', value: paymentMode || slug.toUpperCase() },
       { key: 'request_id', value: '' },
       { key: 'reference_code', value: 'TXN-TEST-0001' }
     ],
@@ -1119,8 +1363,9 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
               type: 'text/javascript',
               exec: [
                 'const res = pm.response.json();',
-                'pm.test("Status is 200 and access_token returned", function () {',
+                'pm.test("Status is 200 and PG_0000 access_token returned", function () {',
                 '  pm.response.to.have.status(200);',
+                '  pm.expect(res.error_code).to.eql("PG_0000");',
                 '  pm.expect(res.access_token).to.be.a("string");',
                 '});',
                 'if (res.access_token) pm.collectionVariables.set("access_token", res.access_token);',
@@ -1146,9 +1391,9 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
             )
           },
           url: {
-            raw: '{{base_url}}/api/paymentgateway/access-token',
+            raw: '{{base_url}}/api/paymentgateway/{{gateway}}/access-token',
             host: ['{{base_url}}'],
-            path: ['api', 'paymentgateway', 'access-token']
+            path: ['api', 'paymentgateway', '{{gateway}}', 'access-token']
           }
         }
       },
@@ -1182,9 +1427,9 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
             )
           },
           url: {
-            raw: '{{base_url}}/api/paymentgateway/access-token',
+            raw: '{{base_url}}/api/paymentgateway/{{gateway}}/access-token',
             host: ['{{base_url}}'],
-            path: ['api', 'paymentgateway', 'access-token']
+            path: ['api', 'paymentgateway', '{{gateway}}', 'access-token']
           }
         }
       },
@@ -1219,18 +1464,12 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
           ],
           body: {
             mode: 'raw',
-            raw: JSON.stringify(
-              {
-                username: '{{customer_username}}'
-              },
-              null,
-              2
-            )
+            raw: JSON.stringify({ username: '{{customer_username}}' }, null, 2)
           },
           url: {
-            raw: '{{base_url}}/api/paymentgateway/inquiry',
+            raw: '{{base_url}}/api/paymentgateway/{{gateway}}/inquiry',
             host: ['{{base_url}}'],
-            path: ['api', 'paymentgateway', 'inquiry']
+            path: ['api', 'paymentgateway', '{{gateway}}', 'inquiry']
           }
         }
       },
@@ -1243,8 +1482,9 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
               type: 'text/javascript',
               exec: [
                 'const res = pm.response.json();',
-                'pm.test("Payment initiated", function () {',
+                'pm.test("Payment initiated (PG_0000)", function () {',
                 '  pm.response.to.have.status(201);',
+                '  pm.expect(res.error_code).to.eql("PG_0000");',
                 '  pm.expect(res.request_id).to.be.a("string");',
                 '});',
                 'if (res.request_id) pm.collectionVariables.set("request_id", res.request_id);',
@@ -1273,14 +1513,14 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
             )
           },
           url: {
-            raw: '{{base_url}}/api/paymentgateway/initiate',
+            raw: '{{base_url}}/api/paymentgateway/{{gateway}}/initiate',
             host: ['{{base_url}}'],
-            path: ['api', 'paymentgateway', 'initiate']
+            path: ['api', 'paymentgateway', '{{gateway}}', 'initiate']
           }
         }
       },
       {
-        name: '4. Confirm & Validate Payment (Complete Recharge/Renew)',
+        name: '4. Confirm & Validate Payment (Complete Recharge / Renew)',
         event: [
           {
             listen: 'test',
@@ -1288,9 +1528,9 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
               type: 'text/javascript',
               exec: [
                 'const res = pm.response.json();',
-                'pm.test("Payment confirmed and recharged", function () {',
+                'pm.test("Payment confirmed & subscription renewed", function () {',
                 '  pm.response.to.have.status(200);',
-                '  pm.expect(Number(res.response_code)).to.eql(0);',
+                '  pm.expect(res.error_code).to.eql("PG_0000");',
                 '});'
               ]
             }
@@ -1316,9 +1556,9 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
             )
           },
           url: {
-            raw: '{{base_url}}/api/paymentgateway/confirm',
+            raw: '{{base_url}}/api/paymentgateway/{{gateway}}/confirm',
             host: ['{{base_url}}'],
-            path: ['api', 'paymentgateway', 'confirm']
+            path: ['api', 'paymentgateway', '{{gateway}}', 'confirm']
           }
         }
       },
@@ -1345,9 +1585,9 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
             )
           },
           url: {
-            raw: '{{base_url}}/api/paymentgateway/recharge',
+            raw: '{{base_url}}/api/paymentgateway/{{gateway}}/recharge',
             host: ['{{base_url}}'],
-            path: ['api', 'paymentgateway', 'recharge']
+            path: ['api', 'paymentgateway', '{{gateway}}', 'recharge']
           }
         }
       },
@@ -1371,9 +1611,9 @@ function buildPostmanCollection({ baseUrl, ispName, ispId, username, gatewayName
             )
           },
           url: {
-            raw: '{{base_url}}/api/paymentgateway/validate',
+            raw: '{{base_url}}/api/paymentgateway/{{gateway}}/validate',
             host: ['{{base_url}}'],
-            path: ['api', 'paymentgateway', 'validate']
+            path: ['api', 'paymentgateway', '{{gateway}}', 'validate']
           }
         }
       }
@@ -1385,6 +1625,7 @@ async function downloadPostmanCollection(req, res, next) {
   const prisma = req.prisma;
   const ispId = Number(req.ispId);
   const credentialId = req.query.credentialId ? Number(req.query.credentialId) : null;
+  const routeGateway = req.params?.gateway ? normalizeGatewaySlug(req.params.gateway) : null;
 
   try {
     await ensureFinanceSchemaOnce(prisma);
@@ -1398,28 +1639,36 @@ async function downloadPostmanCollection(req, res, next) {
       }),
       credentialId
         ? prisma.$queryRawUnsafe(
-            'SELECT username, gatewayName, paymentMode FROM `payment_gateway_credentials` WHERE id = ? AND ispId = ? LIMIT 1',
+            'SELECT username, gatewaySlug, gatewayName, paymentMode FROM `payment_gateway_credentials` WHERE id = ? AND ispId = ? LIMIT 1',
             credentialId,
             ispId
           )
-        : prisma.$queryRawUnsafe(
-            'SELECT username, gatewayName, paymentMode FROM `payment_gateway_credentials` WHERE ispId = ? ORDER BY id DESC LIMIT 1',
-            ispId
-          )
+        : routeGateway
+          ? prisma.$queryRawUnsafe(
+              'SELECT username, gatewaySlug, gatewayName, paymentMode FROM `payment_gateway_credentials` WHERE ispId = ? AND gatewaySlug = ? ORDER BY id DESC LIMIT 1',
+              ispId,
+              routeGateway
+            )
+          : prisma.$queryRawUnsafe(
+              'SELECT username, gatewaySlug, gatewayName, paymentMode FROM `payment_gateway_credentials` WHERE ispId = ? ORDER BY id DESC LIMIT 1',
+              ispId
+            )
     ]);
 
     const cred = credRows?.[0] || null;
+    const slug = normalizeGatewaySlug(cred?.gatewaySlug || routeGateway || 'prabhupay') || 'prabhupay';
     const collection = buildPostmanCollection({
       baseUrl,
       ispName: isp?.companyName || `ISP #${ispId}`,
       ispId,
-      username: cred?.username || `gateway_isp${ispId}`,
-      gatewayName: cred?.gatewayName || 'External Payment Gateway',
-      paymentMode: cred?.paymentMode || 'EXTERNAL',
+      gatewaySlug: slug,
+      username: cred?.username || `${slug}_isp${ispId}`,
+      gatewayName: cred?.gatewayName || slug,
+      paymentMode: cred?.paymentMode || slug.toUpperCase(),
       sampleCustomer: sampleConn?.username || 'customer_username'
     });
 
-    const safeFileName = `${(cred?.gatewayName || 'External_Payment_Gateway').replace(/[^a-zA-Z0-9_-]+/g, '_')}_Postman_Collection.json`;
+    const safeFileName = `${(cred?.gatewayName || slug).replace(/[^a-zA-Z0-9_-]+/g, '_')}_Payment_Gateway_Postman_Collection.json`;
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
     return res.send(JSON.stringify(collection, null, 2));

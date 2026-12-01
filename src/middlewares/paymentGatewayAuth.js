@@ -7,6 +7,32 @@ const PAYMENT_GATEWAY_JWT_SECRET =
   process.env.EXTERNAL_PAYMENT_JWT_SECRET ||
   'KisanNet@PAYMENTGATEWAY2026AUTH';
 
+const RESERVED_GATEWAY_SLUGS = new Set([
+  'access-token',
+  'token',
+  'login',
+  'inquiry',
+  'initiate',
+  'confirm',
+  'payment',
+  'recharge',
+  'renew',
+  'validate',
+  'status',
+  'credential',
+  'credentials',
+  'transactions',
+  'postman'
+]);
+
+function normalizeGatewaySlug(val) {
+  return String(val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '')
+    .slice(0, 80);
+}
+
 function getClientIp(req) {
   const xff = req.headers['x-forwarded-for'];
   if (xff) {
@@ -26,14 +52,29 @@ function isIpAllowed(allowedIpsStr, clientIp) {
   return list.includes(clientIp);
 }
 
+function checkGatewaySlugMatch(req, credential) {
+  if (!req.params?.gateway) return { ok: true };
+  const requestedSlug = normalizeGatewaySlug(req.params.gateway);
+  const credentialSlug = normalizeGatewaySlug(credential.gatewaySlug || credential.gatewayName || 'external');
+  if (!requestedSlug || requestedSlug !== credentialSlug) {
+    return {
+      ok: false,
+      requestedSlug,
+      credentialSlug
+    };
+  }
+  return { ok: true };
+}
+
 /**
  * Multi-credential External Payment Gateway Authentication Middleware.
  *
  * Supports:
- * 1. Bearer JWT issued by POST /api/paymentgateway/access-token
+ * 1. Bearer JWT issued by POST /api/paymentgateway/:gateway/access-token (or /api/paymentgateway/access-token)
  * 2. Basic Auth (username:password) fallback
  *
  * Automatically resolves `req.ispId` from the authenticated credential record!
+ * Validates `:gateway` URL param against `credential.gatewaySlug` when present.
  * Re-validates credential active/banned status on EVERY request so banning or
  * deleting a credential immediately revokes access even for unexpired tokens.
  */
@@ -51,6 +92,7 @@ async function paymentGatewayAuth(req, res, next) {
       if (!token) {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1004',
           response_message: 'UNAUTHORIZED',
           error: 'Bearer access token is required'
         });
@@ -62,6 +104,7 @@ async function paymentGatewayAuth(req, res, next) {
       } catch (err) {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1005',
           response_message: 'INVALID_TOKEN',
           error: `Invalid or expired access token: ${err.message}`
         });
@@ -70,6 +113,7 @@ async function paymentGatewayAuth(req, res, next) {
       if (decoded.service !== 'PAYMENT_GATEWAY' || decoded.type !== 'access') {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1005',
           response_message: 'INVALID_TOKEN',
           error: 'Invalid token type for payment gateway'
         });
@@ -80,11 +124,20 @@ async function paymentGatewayAuth(req, res, next) {
         token
       );
       const tokenRecord = tokenRows?.[0];
-      if (!tokenRecord || Boolean(tokenRecord.isRevoked) || new Date(tokenRecord.expiresAt) < new Date()) {
+      if (!tokenRecord || Boolean(tokenRecord.isRevoked)) {
         return res.status(401).json({
           response_code: 1,
-          response_message: 'TOKEN_REVOKED_OR_EXPIRED',
-          error: 'Access token has expired or been revoked'
+          error_code: 'PG_1006',
+          response_message: 'TOKEN_REVOKED',
+          error: 'Access token has been revoked'
+        });
+      }
+      if (new Date(tokenRecord.expiresAt) < new Date()) {
+        return res.status(401).json({
+          response_code: 1,
+          error_code: 'PG_1005',
+          response_message: 'TOKEN_EXPIRED',
+          error: 'Access token has expired'
         });
       }
 
@@ -96,14 +149,26 @@ async function paymentGatewayAuth(req, res, next) {
       if (!credential) {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1001',
           response_message: 'CREDENTIAL_NOT_FOUND',
           error: 'Gateway credential no longer exists'
+        });
+      }
+
+      const slugCheck = checkGatewaySlugMatch(req, credential);
+      if (!slugCheck.ok) {
+        return res.status(403).json({
+          response_code: 1,
+          error_code: 'PG_1008',
+          response_message: 'GATEWAY_MISMATCH',
+          error: `Credential "${credential.username}" is assigned to gateway "${slugCheck.credentialSlug}", not "${slugCheck.requestedSlug}".`
         });
       }
 
       if (Boolean(credential.isBanned)) {
         return res.status(403).json({
           response_code: 1,
+          error_code: 'PG_1002',
           response_message: 'CREDENTIAL_BANNED',
           error: credential.banReason
             ? `Gateway credential is banned: ${credential.banReason}`
@@ -114,6 +179,7 @@ async function paymentGatewayAuth(req, res, next) {
       if (!Boolean(credential.isActive)) {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1003',
           response_message: 'CREDENTIAL_DISABLED',
           error: 'Gateway credential is disabled'
         });
@@ -122,16 +188,17 @@ async function paymentGatewayAuth(req, res, next) {
       if (!isIpAllowed(credential.allowedIps, clientIp)) {
         return res.status(403).json({
           response_code: 1,
+          error_code: 'PG_1007',
           response_message: 'IP_NOT_ALLOWED',
           error: `Request IP (${clientIp}) is not allowed for this gateway credential`
         });
       }
 
-      // Attach auto-resolved ISP ID and credential context
       req.ispId = Number(credential.ispId);
       req.gatewayCredential = {
         id: Number(credential.id),
         ispId: Number(credential.ispId),
+        gatewaySlug: normalizeGatewaySlug(credential.gatewaySlug || credential.gatewayName || 'external'),
         gatewayName: credential.gatewayName,
         paymentMode: credential.paymentMode || 'EXTERNAL',
         username: credential.username
@@ -161,6 +228,7 @@ async function paymentGatewayAuth(req, res, next) {
       } catch {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1004',
           response_message: 'INVALID_AUTH',
           error: 'Invalid Basic auth header'
         });
@@ -169,6 +237,7 @@ async function paymentGatewayAuth(req, res, next) {
       if (colonIdx <= 0) {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1004',
           response_message: 'INVALID_AUTH',
           error: 'Invalid Basic credentials format'
         });
@@ -184,14 +253,26 @@ async function paymentGatewayAuth(req, res, next) {
       if (!credential) {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1001',
           response_message: 'INVALID_CREDENTIALS',
           error: 'Invalid username or password'
+        });
+      }
+
+      const slugCheck = checkGatewaySlugMatch(req, credential);
+      if (!slugCheck.ok) {
+        return res.status(403).json({
+          response_code: 1,
+          error_code: 'PG_1008',
+          response_message: 'GATEWAY_MISMATCH',
+          error: `Credential "${credential.username}" is assigned to gateway "${slugCheck.credentialSlug}", not "${slugCheck.requestedSlug}".`
         });
       }
 
       if (Boolean(credential.isBanned)) {
         return res.status(403).json({
           response_code: 1,
+          error_code: 'PG_1002',
           response_message: 'CREDENTIAL_BANNED',
           error: credential.banReason
             ? `Gateway credential is banned: ${credential.banReason}`
@@ -202,6 +283,7 @@ async function paymentGatewayAuth(req, res, next) {
       if (!Boolean(credential.isActive)) {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1003',
           response_message: 'CREDENTIAL_DISABLED',
           error: 'Gateway credential is disabled'
         });
@@ -211,6 +293,7 @@ async function paymentGatewayAuth(req, res, next) {
       if (!validPass) {
         return res.status(401).json({
           response_code: 1,
+          error_code: 'PG_1001',
           response_message: 'INVALID_CREDENTIALS',
           error: 'Invalid username or password'
         });
@@ -219,6 +302,7 @@ async function paymentGatewayAuth(req, res, next) {
       if (!isIpAllowed(credential.allowedIps, clientIp)) {
         return res.status(403).json({
           response_code: 1,
+          error_code: 'PG_1007',
           response_message: 'IP_NOT_ALLOWED',
           error: `Request IP (${clientIp}) is not allowed for this gateway credential`
         });
@@ -228,6 +312,7 @@ async function paymentGatewayAuth(req, res, next) {
       req.gatewayCredential = {
         id: Number(credential.id),
         ispId: Number(credential.ispId),
+        gatewaySlug: normalizeGatewaySlug(credential.gatewaySlug || credential.gatewayName || 'external'),
         gatewayName: credential.gatewayName,
         paymentMode: credential.paymentMode || 'EXTERNAL',
         username: credential.username
@@ -251,13 +336,15 @@ async function paymentGatewayAuth(req, res, next) {
 
     return res.status(401).json({
       response_code: 1,
+      error_code: 'PG_1004',
       response_message: 'UNAUTHORIZED',
-      error: 'Authorization header required (Bearer token from /api/paymentgateway/access-token or Basic Auth)'
+      error: 'Authorization header required (Bearer token from /api/paymentgateway/:gateway/access-token or Basic Auth)'
     });
   } catch (err) {
     console.error('[paymentGatewayAuth] Error:', err);
     return res.status(500).json({
       response_code: 1,
+      error_code: 'PG_5000',
       response_message: 'AUTH_ERROR',
       error: 'Authentication failed'
     });
@@ -267,6 +354,9 @@ async function paymentGatewayAuth(req, res, next) {
 module.exports = {
   paymentGatewayAuth,
   PAYMENT_GATEWAY_JWT_SECRET,
+  RESERVED_GATEWAY_SLUGS,
+  normalizeGatewaySlug,
+  checkGatewaySlugMatch,
   getClientIp,
   isIpAllowed
 };

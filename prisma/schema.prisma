@@ -2648,6 +2648,7 @@ model WalletTransaction {
 model PaymentGatewayCredential {
   id               Int       @id @default(autoincrement())
   ispId            Int
+  gatewaySlug      String    @default("external") @db.VarChar(80)
   gatewayName      String    @db.VarChar(120)
   paymentMode      String    @default("EXTERNAL") @db.VarChar(60)
   username         String    @unique @db.VarChar(120)
@@ -2665,6 +2666,7 @@ model PaymentGatewayCredential {
   updatedAt        DateTime  @updatedAt
 
   @@index([ispId])
+  @@index([ispId, gatewaySlug])
   @@index([ispId, isActive, isBanned])
   @@map("payment_gateway_credentials")
 }
@@ -2689,6 +2691,7 @@ model PaymentGatewaySession {
   requestId        String    @unique @db.VarChar(120)
   ispId            Int
   credentialId     Int
+  gatewaySlug      String    @default("external") @db.VarChar(80)
   gatewayName      String    @db.VarChar(120)
   customerId       Int
   customerUsername String?   @db.VarChar(120)

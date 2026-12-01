@@ -88,6 +88,7 @@ async function runEnsureFinanceSchema(prisma) {
       CREATE TABLE IF NOT EXISTS \`payment_gateway_credentials\` (
         \`id\` INT NOT NULL AUTO_INCREMENT,
         \`ispId\` INT NOT NULL,
+        \`gatewaySlug\` VARCHAR(80) NOT NULL DEFAULT 'external',
         \`gatewayName\` VARCHAR(120) NOT NULL,
         \`paymentMode\` VARCHAR(60) NOT NULL DEFAULT 'EXTERNAL',
         \`username\` VARCHAR(120) NOT NULL,
@@ -141,6 +142,7 @@ async function runEnsureFinanceSchema(prisma) {
         \`requestId\` VARCHAR(120) NOT NULL,
         \`ispId\` INT NOT NULL,
         \`credentialId\` INT NOT NULL,
+        \`gatewaySlug\` VARCHAR(80) NOT NULL DEFAULT 'external',
         \`gatewayName\` VARCHAR(120) NOT NULL,
         \`customerId\` INT NOT NULL,
         \`customerUsername\` VARCHAR(120) NULL,
@@ -168,6 +170,20 @@ async function runEnsureFinanceSchema(prisma) {
   } catch (err) {
     console.warn('[FinanceSchema] Table check warning (payment_gateway_sessions):', err.message);
   }
+
+  await ensureColumnExists(
+    prisma,
+    'payment_gateway_credentials',
+    'gatewaySlug',
+    "ALTER TABLE `payment_gateway_credentials` ADD COLUMN `gatewaySlug` VARCHAR(80) NOT NULL DEFAULT 'external' AFTER `ispId`"
+  );
+
+  await ensureColumnExists(
+    prisma,
+    'payment_gateway_sessions',
+    'gatewaySlug',
+    "ALTER TABLE `payment_gateway_sessions` ADD COLUMN `gatewaySlug` VARCHAR(80) NOT NULL DEFAULT 'external' AFTER `credentialId`"
+  );
 }
 
 function ensureFinanceSchemaOnce(prisma) {
