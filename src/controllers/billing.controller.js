@@ -13,7 +13,7 @@ const { formatRadiusExpiration } = require('../utils/radiusExpiration');
 const { RadiusClient } = require('../services/radiusClient');
 const { getBranchFilter } = require('../utils/branchHelper');
 const { syncOrderToAccounting, fetchAccountingInvoices } = require('../services/accountingInvoice.service');
-const { applyDynamicDropWireCharges } = require('../utils/dropWireHelper');
+const { applyDynamicDropWireCharges, isDropWireCharge } = require('../utils/dropWireHelper');
 
 async function syncPaidOrderAccounting(prisma, ispId, orderId) {
     try {
@@ -369,6 +369,10 @@ function isTaxLineItem(name = '') {
 }
 
 async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
+    const orderRecord = await tx.customerOrderManagement.findUnique({
+        where: { id: orderId },
+        select: { id: true, package: true }
+    });
     const allItems = await tx.orderDetail.findMany({
         where: { orderId },
         orderBy: { id: 'asc' }
@@ -376,7 +380,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
 
     const taxItem = allItems.find((item) => isTaxLineItem(item.itemName));
 
-    if (taxItem && !options.skipTaxRecalc) {
+    if ((taxItem || options.ensureTaxItem) && !options.skipTaxRecalc) {
         let tscRate = 10;
         if (ispId) {
             const tscSetting = await tx.ISPSettings.findFirst({
@@ -387,26 +391,73 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
             if (!isNaN(parsed) && parsed >= 0) tscRate = parsed;
         }
 
-        const nonTaxItems = allItems.filter((item) => item.id !== taxItem.id);
-        const taxableSubtotal = Math.max(
-            0,
-            Math.round(nonTaxItems.reduce((sum, item) => sum + Number(item.itemPrice || 0), 0) * 100) / 100
-        );
-        const tscBase = nonTaxItems
-            .filter((item) => Number(item.itemPrice || 0) > 0 && /internet/i.test(String(item.itemName || '')))
-            .reduce((sum, item) => sum + Number(item.itemPrice || 0), 0);
-        const tscAmount = tscBase * (tscRate / 100);
-        const vatAmount = (taxableSubtotal + tscAmount) * 0.13;
-        const recalculatedTax = taxableSubtotal > 0
+        // Resolve package one-time charge tax/TSC rules when available
+        const chargeByRef = new Map();
+        const chargeByName = new Map();
+        if (orderRecord?.package) {
+            const pkgLinks = await tx.packageonetimecharges.findMany({
+                where: { A: orderRecord.package }
+            }).catch(() => []);
+            const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
+            const charges = chargeIds.length
+                ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false } }).catch(() => [])
+                : [];
+            for (const c of charges) {
+                if (c.referenceId) chargeByRef.set(String(c.referenceId).trim().toUpperCase(), c);
+                if (c.name) chargeByName.set(String(c.name).trim().toLowerCase(), c);
+            }
+        }
+
+        const nonTaxItems = allItems.filter((item) => !isTaxLineItem(item.itemName));
+        let itemsSubtotal = 0;
+        let tscAmount = 0;
+        let taxableBase = 0;
+
+        for (const item of nonTaxItems) {
+            const price = Number(item.itemPrice || 0);
+            itemsSubtotal += price;
+
+            const refKey = item.referenceId ? String(item.referenceId).trim().toUpperCase() : '';
+            const nameKey = String(item.itemName || '').trim().toLowerCase();
+            const matchedCharge = (refKey && chargeByRef.get(refKey))
+                || chargeByName.get(nameKey)
+                || Array.from(chargeByName.values()).find(c => nameKey.startsWith(String(c.name || '').trim().toLowerCase()));
+
+            const isTaxable = matchedCharge ? matchedCharge.isTaxable !== false : true;
+            const isTscApplicable = matchedCharge
+                ? matchedCharge.isTscApplicable === true
+                : (price > 0 && /internet/i.test(String(item.itemName || '')));
+
+            const itemTsc = isTscApplicable && price > 0 ? price * (tscRate / 100) : 0;
+            tscAmount += itemTsc;
+            if (isTaxable) {
+                taxableBase += price + itemTsc;
+            }
+        }
+
+        const roundedSubtotal = Math.max(0, Math.round(itemsSubtotal * 100) / 100);
+        const vatAmount = Math.max(0, taxableBase) * 0.13;
+        const recalculatedTax = roundedSubtotal > 0
             ? Math.max(0, Math.round((tscAmount + vatAmount) * 100) / 100)
             : 0;
 
-        await tx.orderDetail.update({
-            where: { id: taxItem.id },
-            data: { itemPrice: recalculatedTax }
-        });
+        if (taxItem) {
+            await tx.orderDetail.update({
+                where: { id: taxItem.id },
+                data: { itemPrice: recalculatedTax }
+            });
+        } else if (recalculatedTax > 0) {
+            await tx.orderDetail.create({
+                data: {
+                    orderId,
+                    itemName: 'Taxes & VAT',
+                    referenceId: null,
+                    itemPrice: recalculatedTax
+                }
+            });
+        }
 
-        const totalAmount = Math.max(0, Math.round((taxableSubtotal + recalculatedTax) * 100) / 100);
+        const totalAmount = Math.max(0, Math.round((roundedSubtotal + tscAmount + vatAmount) * 100) / 100);
         return await tx.customerOrderManagement.update({
             where: { id: orderId },
             data: { totalAmount },
@@ -423,6 +474,112 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
         data: { totalAmount },
         include: { items: { orderBy: { id: 'asc' } } }
     });
+}
+
+/**
+ * Recalculate an unpaid order's Drop Wire charge (from customer.dropWireMeters) and TSC/VAT total.
+ */
+async function recalculateOrder(req, res, next) {
+    const prisma = req.prisma;
+    const orderId = Number(req.params.orderId || req.body.orderId);
+    if (!orderId || isNaN(orderId)) {
+        return res.status(400).json({ error: 'Valid orderId is required' });
+    }
+
+    try {
+        const order = await prisma.customerOrderManagement.findFirst({
+            where: {
+                id: orderId,
+                isDeleted: false,
+                customer: { ispId: req.ispId }
+            },
+            include: {
+                customer: true,
+                items: { orderBy: { id: 'asc' } },
+                packagePrice: true
+            }
+        });
+
+        if (!order) return res.status(404).json({ error: 'Order not found' });
+        if (order.isPaid) return res.status(400).json({ error: 'Cannot recalculate a paid invoice.' });
+
+        const updatedOrder = await prisma.$transaction(async (tx) => {
+            const dropWireMeters = Number(order.customer?.dropWireMeters || 0);
+            const customPrices = order.packagePrice?.addonPricesJson
+                ? (typeof order.packagePrice.addonPricesJson === 'string'
+                    ? JSON.parse(order.packagePrice.addonPricesJson)
+                    : order.packagePrice.addonPricesJson)
+                : {};
+
+            if (order.package && order.items.length === 0) {
+                // Hydrate missing items from package add-ons
+                const pkgLinks = await tx.packageonetimecharges.findMany({
+                    where: { A: order.package }
+                }).catch(() => []);
+                const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
+                const charges = chargeIds.length
+                    ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false }, orderBy: { id: 'asc' } })
+                    : [];
+                for (const c of charges) {
+                    const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
+                    const isDw = isDropWireCharge(c);
+                    const qty = isDw && dropWireMeters > 0 ? dropWireMeters : 1;
+                    const lineTotal = order.customer?.isFree ? 0 : Math.round(unitRate * qty * 100) / 100;
+                    await tx.orderDetail.create({
+                        data: {
+                            orderId: order.id,
+                            itemName: isDw && dropWireMeters > 0 ? `${c.name} (${dropWireMeters}m x ${unitRate})` : (c.name || 'One-Time Charge'),
+                            referenceId: c.referenceId || null,
+                            itemPrice: lineTotal
+                        }
+                    });
+                }
+            } else if (order.package && dropWireMeters > 0 && !order.customer?.isFree) {
+                // Sync Drop Wire item quantity/price from customer.dropWireMeters on initial order
+                const pkgLinks = await tx.packageonetimecharges.findMany({
+                    where: { A: order.package }
+                }).catch(() => []);
+                const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
+                const charges = chargeIds.length
+                    ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false } })
+                    : [];
+                const dwCharge = charges.find(c => isDropWireCharge(c));
+                if (dwCharge) {
+                    const unitRate = Number(customPrices[String(dwCharge.id)] !== undefined ? customPrices[String(dwCharge.id)] : (dwCharge.amount || 0));
+                    if (unitRate > 0) {
+                        const expectedPrice = Math.round(unitRate * dropWireMeters * 100) / 100;
+                        const expectedLabel = `${dwCharge.name || 'Drop Wire'} (${dropWireMeters}m x ${unitRate})`;
+                        const existingDwItem = order.items.find(it => isDropWireCharge(it));
+                        if (existingDwItem) {
+                            await tx.orderDetail.update({
+                                where: { id: existingDwItem.id },
+                                data: {
+                                    itemName: expectedLabel,
+                                    referenceId: existingDwItem.referenceId || dwCharge.referenceId || null,
+                                    itemPrice: expectedPrice
+                                }
+                            });
+                        } else {
+                            await tx.orderDetail.create({
+                                data: {
+                                    orderId: order.id,
+                                    itemName: expectedLabel,
+                                    referenceId: dwCharge.referenceId || null,
+                                    itemPrice: expectedPrice
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+
+            return await recalculateOrderTaxesAndTotal(tx, order.id, req.ispId, { ensureTaxItem: true });
+        });
+
+        res.json({ success: true, order: updatedOrder });
+    } catch (err) {
+        next(err);
+    }
 }
 
 /**
@@ -1608,13 +1765,26 @@ async function listInvoices(req, res, next) {
             const configuredAddons = legacyChargesByPackage.get(order.package)
                 || order.packagePrice?.oneTimeCharges
                 || [];
-            const customPrices = order.packagePrice?.addonPricesJson ? JSON.parse(order.packagePrice.addonPricesJson) : {};
+            const customPrices = order.packagePrice?.addonPricesJson
+                ? (typeof order.packagePrice.addonPricesJson === 'string'
+                    ? JSON.parse(order.packagePrice.addonPricesJson)
+                    : order.packagePrice.addonPricesJson)
+                : {};
+            const customerDropWireMeters = Number(order.customer?.dropWireMeters || 0);
             const packageItems = isTrialInvoice
                 ? []
-                : configuredAddons.filter(item => !isRenewalInvoice || item.isRenewal).map(charge => ({
-                    ...charge,
-                    amount: customPrices[String(charge.id)] !== undefined ? customPrices[String(charge.id)] : charge.amount
-                }));
+                : configuredAddons.filter(item => !isRenewalInvoice || item.isRenewal).map(charge => {
+                    const unitRate = Number(customPrices[String(charge.id)] !== undefined ? customPrices[String(charge.id)] : (charge.amount || 0));
+                    const isDw = !isRenewalInvoice && customerDropWireMeters > 0 && isDropWireCharge(charge);
+                    const qty = isDw ? customerDropWireMeters : 1;
+                    return {
+                        ...charge,
+                        name: isDw ? `${charge.name || 'Drop Wire'} (${customerDropWireMeters}m x ${unitRate})` : charge.name,
+                        qty,
+                        unitPrice: unitRate,
+                        amount: Math.round(unitRate * qty * 100) / 100
+                    };
+                });
 
             return {
                 id: order.id,
@@ -1647,6 +1817,7 @@ async function listInvoices(req, res, next) {
                 accountingSyncError: order.accountingSyncError || null,
                 accountingInvoice,
                 items: order.items,
+                dropWireMeters: order.customer?.dropWireMeters ?? null,
                 isRenewalInvoice,
                 isTrialInvoice,
                 packageItems,
@@ -2293,6 +2464,7 @@ module.exports = {
     updateAdjustmentItem,
     removeAdjustmentItem,
     toggleOrderOnlineApproval,
+    recalculateOrder,
     applyDiscount,
     payOrder,
     renewSubscription,

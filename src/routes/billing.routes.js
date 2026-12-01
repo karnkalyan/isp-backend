@@ -7,6 +7,7 @@ const {
     updateAdjustmentItem,
     removeAdjustmentItem,
     toggleOrderOnlineApproval,
+    recalculateOrder,
     applyDiscount,
     payOrder,
     renewSubscription,
@@ -47,6 +48,7 @@ module.exports = (prisma) => {
     router.put('/adjustments/:detailId', checkAnyPermission(['billing_update', 'finance_adjust_amount']), updateAdjustmentItem);
     router.post('/adjustments/remove', checkAnyPermission(['billing_update', 'finance_adjust_amount']), removeAdjustmentItem);
     router.post('/orders/:orderId/approve-payment', checkPermission('billing_update'), toggleOrderOnlineApproval);
+    router.post('/orders/:orderId/recalculate', checkAnyPermission(['billing_update', 'finance_adjust_amount']), recalculateOrder);
     router.post('/adjustments/discount', checkPermission('billing_update'), applyDiscount);
     router.post('/invoices/discount', checkPermission('billing_update'), applyDiscount);
     router.post('/pay', checkPermission('billing_update'), payOrder);

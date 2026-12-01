@@ -1444,9 +1444,17 @@ async function createCustomer(req, res, next) {
 
         // Create the unpaid initial invoice for the trial customer so it appears in Billing -> Invoices
         // and can be adjusted (add/remove items) before payment.
+        const { isDropWireCharge } = require('../utils/dropWireHelper');
         const initialTotal = Number(subscribedPackage.initialTotalWithTax ?? subscribedPackage.price ?? 0);
         const basePkgPrice = Number(subscribedPackage.price || 0);
         const dropWireUsed = req.body.dropWireMeters ? Math.max(0, parseFloat(req.body.dropWireMeters) || 0) : 0;
+        const tscSetting = await tx.iSPSettings.findFirst({
+          where: { ispId: req.ispId ? Number(req.ispId) : undefined, key: 'tscPercentage' },
+          select: { value: true }
+        }).catch(() => null);
+        const parsedTscRate = parseFloat(tscSetting?.value);
+        const tscRate = !isNaN(parsedTscRate) && parsedTscRate >= 0 ? parsedTscRate : 10;
+
         const pkgLinks = await tx.packageonetimecharges.findMany({
           where: { A: subscribedPackage.id }
         }).catch(() => []);
@@ -1463,40 +1471,63 @@ async function createCustomer(req, res, next) {
           ? (typeof subscribedPackage.addonPricesJson === 'string' ? JSON.parse(subscribedPackage.addonPricesJson) : subscribedPackage.addonPricesJson)
           : {};
 
-        let extraDropWireAmount = 0;
-        const initialItems = otcList.length > 0
-          ? otcList.map(otc => {
-              const unitRate = Number(customPrices[String(otc.id)] !== undefined ? customPrices[String(otc.id)] : (otc.amount || 0));
-              const isDropWire = String(otc.name || '').toLowerCase().includes('drop wire') || String(otc.referenceId || '').toUpperCase() === 'INT-DW';
-              const qty = isDropWire && dropWireUsed > 0 ? dropWireUsed : 1;
-              const lineTotal = parsedIsFree ? 0 : Math.round(unitRate * qty * 100) / 100;
-              if (isDropWire && dropWireUsed > 1 && !parsedIsFree) {
-                extraDropWireAmount += Math.round((lineTotal - unitRate) * 100) / 100;
-              }
-              return {
-                itemName: isDropWire && dropWireUsed > 0 ? `${otc.name} (${dropWireUsed}m x ${unitRate})` : (otc.name || 'One-Time Charge'),
-                referenceId: otc.referenceId || null,
-                itemPrice: lineTotal
-              };
-            })
-          : [
-              {
-                itemName: subscribedPackage.packageName || 'Initial Package',
-                referenceId: subscribedPackage.referenceId || null,
-                itemPrice: parsedIsFree ? 0 : basePkgPrice
-              }
-            ];
+        let computedGrandTotal = 0;
+        const initialItems = [];
 
-        // Compute TSC / VAT on top of initial items
-        const itemsSum = initialItems.reduce((s, it) => s + Number(it.itemPrice || 0), 0);
-        const adjustedTotal = parsedIsFree ? 0 : Math.round((initialTotal + extraDropWireAmount * 1.13) * 100) / 100;
-        const taxDiff = parsedIsFree ? 0 : Math.max(0, Math.round((adjustedTotal - itemsSum) * 100) / 100);
-        if (taxDiff > 0) {
+        if (otcList.length > 0) {
+          let itemsSubtotal = 0;
+          let itemsTsc = 0;
+          let taxableAmount = 0;
+
+          for (const otc of otcList) {
+            const unitRate = Number(customPrices[String(otc.id)] !== undefined ? customPrices[String(otc.id)] : (otc.amount || 0));
+            const isDropWire = isDropWireCharge(otc);
+            const qty = isDropWire && dropWireUsed > 0 ? dropWireUsed : 1;
+            const lineTotal = parsedIsFree ? 0 : Math.round(unitRate * qty * 100) / 100;
+            const isTaxable = otc.isTaxable !== false;
+            const isTscApplicable = otc.isTscApplicable === true;
+            const lineTsc = isTscApplicable ? (lineTotal * tscRate) / 100 : 0;
+
+            itemsSubtotal += lineTotal;
+            itemsTsc += lineTsc;
+            if (isTaxable) {
+              taxableAmount += lineTotal + lineTsc;
+            }
+
+            initialItems.push({
+              itemName: isDropWire && dropWireUsed > 0 ? `${otc.name} (${dropWireUsed}m x ${unitRate})` : (otc.name || 'One-Time Charge'),
+              referenceId: otc.referenceId || null,
+              itemPrice: lineTotal
+            });
+          }
+
+          const vatAmount = taxableAmount * 0.13;
+          const totalTax = parsedIsFree ? 0 : Math.max(0, Math.round((itemsTsc + vatAmount) * 100) / 100);
+          computedGrandTotal = parsedIsFree ? 0 : Math.round((itemsSubtotal + itemsTsc + vatAmount) * 100) / 100;
+
+          if (totalTax > 0) {
+            initialItems.push({
+              itemName: 'Taxes & VAT',
+              referenceId: null,
+              itemPrice: totalTax
+            });
+          }
+        } else {
+          const itemPrice = parsedIsFree ? 0 : basePkgPrice;
           initialItems.push({
-            itemName: 'Taxes & VAT',
-            referenceId: null,
-            itemPrice: taxDiff
+            itemName: subscribedPackage.packageName || 'Initial Package',
+            referenceId: subscribedPackage.referenceId || null,
+            itemPrice
           });
+          computedGrandTotal = parsedIsFree ? 0 : Math.round(initialTotal * 100) / 100;
+          const taxDiff = parsedIsFree ? 0 : Math.max(0, Math.round((computedGrandTotal - itemPrice) * 100) / 100);
+          if (taxDiff > 0) {
+            initialItems.push({
+              itemName: 'Taxes & VAT',
+              referenceId: null,
+              itemPrice: taxDiff
+            });
+          }
         }
 
         order = await tx.customerOrderManagement.create({
@@ -1506,7 +1537,7 @@ async function createCustomer(req, res, next) {
             packagePrice: { connect: { id: subscribedPackage.id } },
             packageStart: testStart,
             packageEnd: testEnd,
-            totalAmount: parsedIsFree ? 0 : (adjustedTotal > 0 ? adjustedTotal : itemsSum + taxDiff),
+            totalAmount: parsedIsFree ? 0 : computedGrandTotal,
             orderDate: new Date(),
             isActive: true,
             isDeleted: false,
@@ -3291,20 +3322,33 @@ async function getCustomerById(req, res, next) {
       const current = firstOrderIdByPackage.get(order.package);
       if (current === undefined || order.id < current) firstOrderIdByPackage.set(order.package, order.id);
     }
+    const { isDropWireCharge: isDropWireOtc } = require('../utils/dropWireHelper');
+    const customerDropWireMeters = Number(customer.dropWireMeters || 0);
     customer.orders = (customer.orders || []).map(order => {
       const isTrialOrder = Number(order.totalAmount || 0) === 0;
       const isRenewalOrder = !isTrialOrder && firstOrderIdByPackage.has(order.package) && order.id !== firstOrderIdByPackage.get(order.package);
-      const customPrices = order.packagePrice?.addonPricesJson ? JSON.parse(order.packagePrice.addonPricesJson) : {};
+      const customPrices = order.packagePrice?.addonPricesJson
+        ? (typeof order.packagePrice.addonPricesJson === 'string' ? JSON.parse(order.packagePrice.addonPricesJson) : order.packagePrice.addonPricesJson)
+        : {};
       return {
         ...order,
         isTrialOrder,
         isRenewalOrder,
         packageItems: isTrialOrder ? [] : (chargesByPackage.get(order.package) || order.packagePrice?.oneTimeCharges || [])
           .filter(item => !isRenewalOrder || item.isRenewal)
-          .map(item => ({
-            ...item,
-            amount: customPrices[String(item.id)] !== undefined ? customPrices[String(item.id)] : item.amount
-          }))
+          .map(item => {
+            const unitRate = Number(customPrices[String(item.id)] !== undefined ? customPrices[String(item.id)] : (item.amount || 0));
+            const isDw = !isRenewalOrder && customerDropWireMeters > 0 && isDropWireOtc(item);
+            const qty = isDw ? customerDropWireMeters : 1;
+            const amount = Math.round(unitRate * qty * 100) / 100;
+            return {
+              ...item,
+              name: isDw ? `${item.name || 'Drop Wire'} (${customerDropWireMeters}m x ${unitRate})` : item.name,
+              qty,
+              unitPrice: unitRate,
+              amount
+            };
+          })
       };
     });
 
