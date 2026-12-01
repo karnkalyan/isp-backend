@@ -581,7 +581,9 @@ async function listWalletTransactions(req, res, next) {
         toLabel:
           tx.toEntityType === 'COMPANY'
             ? 'Company Main Account'
-            : (toBranch?.name || `Branch #${tx.toBranchId}`),
+            : tx.toEntityType === 'CUSTOMER'
+              ? 'Customer Recharge'
+              : (toBranch?.name || `Branch #${tx.toBranchId}`),
         amount: roundMoney(tx.amount),
         paymentMethod: tx.paymentMethod,
         referenceNumber: tx.referenceNumber || null,
@@ -660,7 +662,207 @@ async function listWalletTransactions(req, res, next) {
   }
 }
 
+/**
+ * GET /wallet/my-balance
+ * Lightweight endpoint for the top navbar to always show remaining Organization & Branch wallet balance.
+ * Accessible to all authenticated staff/admin/organization/branch users (returns null for customers).
+ */
+async function getMyWalletBalance(req, res, next) {
+  const prisma = req.prisma;
+  const ispId = Number(req.ispId);
+
+  try {
+    const roleLower = String(req.user?.role || '').toLowerCase();
+    if (roleLower === 'customer') {
+      return res.json({ success: true, data: null });
+    }
+
+    await ensureFinanceSchemaOnce(prisma);
+
+    const [ispRows, branchRows] = await Promise.all([
+      prisma.$queryRawUnsafe(
+        'SELECT id, companyName, walletBalance FROM `ISP` WHERE id = ? LIMIT 1',
+        ispId
+      ),
+      prisma.$queryRawUnsafe(
+        'SELECT id, name, code, parentId, walletBalance, isActive FROM `branches` WHERE ispId = ? AND isDeleted = 0 ORDER BY name ASC',
+        ispId
+      )
+    ]);
+
+    const companyRow = ispRows?.[0] || { id: ispId, companyName: 'Company', walletBalance: 0 };
+    const allBranches = (Array.isArray(branchRows) ? branchRows : []).map((b) => ({
+      id: Number(b.id),
+      name: b.name,
+      code: b.code || null,
+      parentId: b.parentId ? Number(b.parentId) : null,
+      walletBalance: roundMoney(b.walletBalance),
+      isActive: Boolean(b.isActive)
+    }));
+    const branchById = new Map(allBranches.map((b) => [b.id, b]));
+
+    const isGlobal = !req.branchId;
+    if (isGlobal) {
+      const organizations = allBranches
+        .filter((b) => !b.parentId)
+        .map((org) => {
+          const children = allBranches.filter((c) => c.parentId === org.id);
+          const subBranchesBalance = roundMoney(children.reduce((s, c) => s + c.walletBalance, 0));
+          return {
+            id: org.id,
+            name: org.name,
+            code: org.code,
+            walletBalance: org.walletBalance,
+            subBranchCount: children.length,
+            subBranchesBalance,
+            subBranches: children.map((c) => ({
+              id: c.id,
+              name: c.name,
+              code: c.code,
+              walletBalance: c.walletBalance
+            }))
+          };
+        });
+
+      const subBranches = allBranches
+        .filter((b) => Boolean(b.parentId))
+        .map((sb) => ({
+          id: sb.id,
+          name: sb.name,
+          code: sb.code,
+          parentId: sb.parentId,
+          parentName: branchById.get(sb.parentId)?.name || `Organization #${sb.parentId}`,
+          walletBalance: sb.walletBalance
+        }));
+
+      const companyBalance = roundMoney(companyRow.walletBalance);
+      const totalOrganizationBalance = roundMoney(organizations.reduce((s, o) => s + o.walletBalance, 0));
+      const totalSubBranchBalance = roundMoney(subBranches.reduce((s, b) => s + b.walletBalance, 0));
+
+      return res.json({
+        success: true,
+        data: {
+          scope: 'GLOBAL',
+          company: {
+            id: Number(companyRow.id),
+            name: companyRow.companyName || 'Company Main Account',
+            walletBalance: companyBalance
+          },
+          organization: null,
+          branch: null,
+          totalOrganizationBalance,
+          totalSubBranchBalance,
+          totalRemaining: roundMoney(companyBalance + totalOrganizationBalance + totalSubBranchBalance),
+          organizations,
+          subBranches
+        }
+      });
+    }
+
+    // Scoped Organization or Sub-Branch user
+    const activeBranchId = Number(req.selectedBranchId || req.branchId || req.user?.branchId);
+    const activeBranch = branchById.get(activeBranchId) || null;
+
+    if (!activeBranch) {
+      return res.json({
+        success: true,
+        data: {
+          scope: 'BRANCH',
+          company: null,
+          organization: null,
+          branch: null,
+          totalOrganizationBalance: 0,
+          totalSubBranchBalance: 0,
+          totalRemaining: 0,
+          organizations: [],
+          subBranches: []
+        }
+      });
+    }
+
+    if (activeBranch.parentId) {
+      // Sub-Branch user: show BOTH parent Organization remaining balance & this Sub-Branch remaining balance
+      const parentOrg = branchById.get(activeBranch.parentId) || null;
+      return res.json({
+        success: true,
+        data: {
+          scope: 'BRANCH',
+          company: null,
+          organization: parentOrg
+            ? {
+                id: parentOrg.id,
+                name: parentOrg.name,
+                code: parentOrg.code,
+                walletBalance: parentOrg.walletBalance
+              }
+            : null,
+          branch: {
+            id: activeBranch.id,
+            name: activeBranch.name,
+            code: activeBranch.code,
+            parentId: activeBranch.parentId,
+            walletBalance: activeBranch.walletBalance
+          },
+          totalOrganizationBalance: parentOrg ? parentOrg.walletBalance : 0,
+          totalSubBranchBalance: activeBranch.walletBalance,
+          totalRemaining: activeBranch.walletBalance,
+          organizations: parentOrg ? [parentOrg] : [],
+          subBranches: [
+            {
+              ...activeBranch,
+              parentName: parentOrg?.name || `Organization #${activeBranch.parentId}`
+            }
+          ]
+        }
+      });
+    }
+
+    // Top-level Parent Organization user: show Organization balance + its Sub-Branches total balance
+    const childBranches = allBranches
+      .filter((b) => b.parentId === activeBranch.id)
+      .map((sb) => ({
+        id: sb.id,
+        name: sb.name,
+        code: sb.code,
+        parentId: sb.parentId,
+        parentName: activeBranch.name,
+        walletBalance: sb.walletBalance
+      }));
+    const subBranchesTotal = roundMoney(childBranches.reduce((s, b) => s + b.walletBalance, 0));
+
+    return res.json({
+      success: true,
+      data: {
+        scope: 'ORGANIZATION',
+        company: null,
+        organization: {
+          id: activeBranch.id,
+          name: activeBranch.name,
+          code: activeBranch.code,
+          walletBalance: activeBranch.walletBalance
+        },
+        branch: null,
+        totalOrganizationBalance: activeBranch.walletBalance,
+        totalSubBranchBalance: subBranchesTotal,
+        totalRemaining: roundMoney(activeBranch.walletBalance + subBranchesTotal),
+        organizations: [
+          {
+            ...activeBranch,
+            subBranchCount: childBranches.length,
+            subBranchesBalance: subBranchesTotal,
+            subBranches: childBranches
+          }
+        ],
+        subBranches: childBranches
+      }
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
+  getMyWalletBalance,
   getWalletSummary,
   depositCompanyWallet,
   transferCompanyToOrganization,

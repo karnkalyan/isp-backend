@@ -2,6 +2,7 @@ const express = require('express');
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkAnyPermission = require('../middlewares/checkAnyPermission');
 const {
+  getMyWalletBalance,
   getWalletSummary,
   depositCompanyWallet,
   transferCompanyToOrganization,
@@ -18,6 +19,9 @@ module.exports = (prisma) => {
   });
 
   router.use(isAuthenticated(prisma));
+
+  // Always accessible to authenticated staff/admin/org/branch users for top navbar balance display
+  router.get('/my-balance', getMyWalletBalance);
 
   router.get(
     '/summary',

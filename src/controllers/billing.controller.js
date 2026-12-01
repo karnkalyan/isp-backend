@@ -790,7 +790,13 @@ async function payOrder(req, res, next) {
                 isDeleted: false,
                 ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
             },
-            select: { id: true, branchId: true, subBranchId: true }
+            select: {
+                id: true,
+                branchId: true,
+                subBranchId: true,
+                customerUniqueId: true,
+                lead: { select: { firstName: true, lastName: true } }
+            }
         });
 
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
@@ -822,50 +828,77 @@ async function payOrder(req, res, next) {
         }
         const hasInvoiceId = invValidation.hasInvoiceId;
 
-        if (invValidation.matchedRange && invValidation.invoiceNumber >= invValidation.matchedRange.current) {
-            await prisma.branchInvoiceRange.update({
-                where: { id: invValidation.matchedRange.id },
-                data: { current: invValidation.invoiceNumber + 1, updatedAt: new Date() }
-            }).catch(() => {});
-        }
+        const {
+            ensureWalletSchemaBeforeTx,
+            validateAndDeductWalletForRecharge
+        } = require('../utils/walletHelper');
+        await ensureWalletSchemaBeforeTx(prisma);
 
-        const updatedOrder = await prisma.customerOrderManagement.update({
-            where: { id: order.id },
-            data: {
-                isPaid: true,
-                invoiceId: hasInvoiceId ? invoiceId.toString() : order.invoiceId,
-                paymentId: paymentMethodRecord ? paymentMethodRecord.code : (paymentMethod || 'CASH'),
-                fiscalYearId: fiscalYear.id,
-                paymentMethodId: paymentMethodRecord ? paymentMethodRecord.id : undefined,
-                updatedAt: new Date()
-            }
-        });
+        const customerFullName = customer.lead
+            ? `${customer.lead.firstName || ''} ${customer.lead.lastName || ''}`.trim()
+            : (customer.customerUniqueId || `Customer #${customer.id}`);
+        const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
+        const payMethodCode = paymentMethodRecord ? paymentMethodRecord.code : (paymentMethod || 'CASH');
 
-        const subscription = await prisma.customerSubscription.findUnique({ where: { id: order.subscriptionId || 0 } });
-
-        if (subscription) {
-            await prisma.customerSubscription.update({
-                where: { id: subscription.id },
-                data: { isActive: true, updatedAt: new Date() }
+        const { updatedOrder, subscription, walletDeduction } = await prisma.$transaction(async (tx) => {
+            const walletDeduction = await validateAndDeductWalletForRecharge(tx, {
+                ispId: req.ispId,
+                customer,
+                amount: Number(order.totalAmount || 0),
+                paymentMethod: payMethodCode,
+                referenceNumber: hasInvoiceId ? invoiceId.toString() : (order.invoiceId || `ORD-${order.id}`),
+                notes: `Invoice #${order.id} payment for ${customerFullName}${customer.customerUniqueId ? ` (${customer.customerUniqueId})` : ''}`,
+                performedById: req.user?.id || null,
+                performedByName: performerName
             });
 
-            await prisma.customer.update({
-                where: { id: customer.id },
+            if (invValidation.matchedRange && invValidation.invoiceNumber >= invValidation.matchedRange.current) {
+                await tx.branchInvoiceRange.update({
+                    where: { id: invValidation.matchedRange.id },
+                    data: { current: invValidation.invoiceNumber + 1, updatedAt: new Date() }
+                }).catch(() => {});
+            }
+
+            const updatedOrder = await tx.customerOrderManagement.update({
+                where: { id: order.id },
                 data: {
-                    status: 'active',
-                    onboardStatus: 'fully_onboarded'
+                    isPaid: true,
+                    invoiceId: hasInvoiceId ? invoiceId.toString() : order.invoiceId,
+                    paymentId: payMethodCode,
+                    fiscalYearId: fiscalYear.id,
+                    paymentMethodId: paymentMethodRecord ? paymentMethodRecord.id : undefined,
+                    updatedAt: new Date()
                 }
             });
 
-            await prisma.customerServiceConnection.updateMany({
-                where: { customerId: customer.id },
-                data: { status: 'active' }
-            });
-            await prisma.connectionUser.updateMany({
-                where: { customerId: customer.id, isDeleted: false },
-                data: { isActive: true }
-            });
-        }
+            const subscription = await tx.customerSubscription.findUnique({ where: { id: order.subscriptionId || 0 } });
+
+            if (subscription) {
+                await tx.customerSubscription.update({
+                    where: { id: subscription.id },
+                    data: { isActive: true, updatedAt: new Date() }
+                });
+
+                await tx.customer.update({
+                    where: { id: customer.id },
+                    data: {
+                        status: 'active',
+                        onboardStatus: 'fully_onboarded'
+                    }
+                });
+
+                await tx.customerServiceConnection.updateMany({
+                    where: { customerId: customer.id },
+                    data: { status: 'active' }
+                });
+                await tx.connectionUser.updateMany({
+                    where: { customerId: customer.id, isDeleted: false },
+                    data: { isActive: true }
+                });
+            }
+
+            return { updatedOrder, subscription, walletDeduction };
+        });
 
         const pppUsers = await prisma.connectionUser.findMany({
             where: { customerId: customer.id, isDeleted: false, isActive: true },
@@ -878,8 +911,11 @@ async function payOrder(req, res, next) {
 
         await syncPaidOrderAccounting(prisma, req.ispId, updatedOrder.id);
 
-        res.json(updatedOrder);
+        res.json({ ...updatedOrder, walletDeduction });
     } catch (err) {
+        if (err && err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
         next(err);
     }
 }
@@ -914,7 +950,7 @@ async function renewSubscription(req, res, next) {
                 id: Number(customerId), 
                 ispId: req.ispId, 
                 isDeleted: false,
-                ...(req.branchId ? { branchId: req.branchId } : {})
+                ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
             },
             include: {
                 lead: true
@@ -997,7 +1033,34 @@ async function renewSubscription(req, res, next) {
         const planEnd = computeExpiryFromBase(planStart, pkgPrice.packageDuration);
         if (renewalWindow.trialDeductionDays > 0) planEnd.setDate(planEnd.getDate() - renewalWindow.trialDeductionDays);
 
-        const { created: newSub, createdOrderId } = await prisma.$transaction(async (tx) => {
+        const {
+            ensureWalletSchemaBeforeTx,
+            validateAndDeductWalletForRecharge
+        } = require('../utils/walletHelper');
+        await ensureWalletSchemaBeforeTx(prisma);
+
+        const finalChargeAmount = amount !== undefined ? Number(amount) : expectedAmount;
+        const customerFullName = customer.lead
+            ? `${customer.lead.firstName || ''} ${customer.lead.lastName || ''}`.trim()
+            : (customer.customerUniqueId || `Customer #${customer.id}`);
+        const planTitle = pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName || 'Package Renewal';
+        const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
+
+        const { created: newSub, createdOrderId, walletDeduction } = await prisma.$transaction(async (tx) => {
+            let walletDeduction = null;
+            if (!isCredit && !customer.isFree && finalChargeAmount > 0) {
+                walletDeduction = await validateAndDeductWalletForRecharge(tx, {
+                    ispId: req.ispId,
+                    customer,
+                    amount: finalChargeAmount,
+                    paymentMethod: paymentMethod?.code || 'CASH',
+                    referenceNumber: invoiceId ? String(invoiceId) : `RENEW-${customer.id}`,
+                    notes: `Recharge (${planTitle}) for ${customerFullName}${customer.customerUniqueId ? ` (${customer.customerUniqueId})` : ''}`,
+                    performedById: req.user?.id || null,
+                    performedByName: performerName
+                });
+            }
+
             // End old sub
             await tx.customerSubscription.update({
                 where: { id: subscription.id },
@@ -1100,7 +1163,7 @@ async function renewSubscription(req, res, next) {
                 data: { isActive: true }
             });
 
-            return { created, createdOrderId: createdOrder.id };
+            return { created, createdOrderId: createdOrder.id, walletDeduction };
         });
 
         if (createdOrderId) {
@@ -1191,8 +1254,11 @@ async function renewSubscription(req, res, next) {
         });
         if (paidOrder) await syncPaidOrderAccounting(prisma, req.ispId, paidOrder.id);
 
-        res.json({ success: true, subscription: newSub });
+        res.json({ success: true, subscription: newSub, walletDeduction });
     } catch (err) {
+        if (err && err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
         next(err);
     }
 }
