@@ -13,7 +13,11 @@ const DEFAULT_WALLET_PAYMENT_METHODS = [
 ];
 
 function isAdminOrFinanceGlobal(req) {
-  const role = String(req.user?.role || '').toLowerCase();
+  // Branch or Organization scoped users MUST NEVER access Company Main Account details
+  if (req.branchId || req.user?.branchId) return false;
+  const role = String(req.user?.role || '').trim().toLowerCase();
+  if (!role || role === 'customer' || role.includes('branch')) return false;
+
   const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
   if (
     role === 'administrator' ||
@@ -23,15 +27,15 @@ function isAdminOrFinanceGlobal(req) {
     role === 'isp_admin' ||
     role === 'isp admin' ||
     role === 'global manager' ||
-    role.startsWith('global ')
+    role === 'global finance' ||
+    role === 'finance' ||
+    role === 'account' ||
+    role === 'accounts' ||
+    role === 'accountant'
   ) {
     return true;
   }
-  return (
-    perms.includes('nav_finance_company_wallet') ||
-    perms.includes('finance_add_payouts') ||
-    perms.includes('billing_update')
-  ) && !req.branchId;
+  return perms.includes('nav_finance_company_wallet');
 }
 
 function roundMoney(val) {
@@ -162,12 +166,14 @@ async function getWalletSummary(req, res, next) {
       if (code) methodMap.set(code, { code, name: m.name });
     });
 
+    const canSeeCompany = isAdminOrFinanceGlobal(req);
+
     return res.json({
       success: true,
       data: {
         isGlobal,
-        canManageCompanyWallet: isAdminOrFinanceGlobal(req),
-        company: isGlobal
+        canManageCompanyWallet: canSeeCompany,
+        company: canSeeCompany
           ? {
               id: Number(company.id),
               name: company.companyName,
@@ -175,11 +181,11 @@ async function getWalletSummary(req, res, next) {
             }
           : null,
         totals: {
-          companyBalance: isGlobal ? roundMoney(company.walletBalance) : null,
+          companyBalance: canSeeCompany ? roundMoney(company.walletBalance) : null,
           totalOrganizationBalance,
           totalSubBranchBalance,
-          totalCompanyDeposited: isGlobal ? (statsByType.COMPANY_DEPOSIT?.totalAmount || 0) : null,
-          totalAllocatedToOrgs: isGlobal ? (statsByType.COMPANY_TO_ORG?.totalAmount || 0) : null,
+          totalCompanyDeposited: canSeeCompany ? (statsByType.COMPANY_DEPOSIT?.totalAmount || 0) : null,
+          totalAllocatedToOrgs: canSeeCompany ? (statsByType.COMPANY_TO_ORG?.totalAmount || 0) : null,
           totalTransferredToBranches: statsByType.ORG_TO_BRANCH?.totalAmount || 0
         },
         organizations,
@@ -562,17 +568,20 @@ async function listWalletTransactions(req, res, next) {
       }
     }
 
+    const canSeeCompany = isAdminOrFinanceGlobal(req);
+
     const enriched = (Array.isArray(rawTx) ? rawTx : []).map((tx) => {
       const fromBranch = tx.fromBranchId ? branchById.get(Number(tx.fromBranchId)) : null;
       const toBranch = tx.toBranchId ? branchById.get(Number(tx.toBranchId)) : null;
+      const isFromCompany = tx.fromEntityType === 'COMPANY';
       return {
         id: Number(tx.id),
         transactionType: tx.transactionType,
         fromEntityType: tx.fromEntityType,
         fromBranchId: tx.fromBranchId ? Number(tx.fromBranchId) : null,
         fromLabel:
-          tx.fromEntityType === 'COMPANY'
-            ? 'Company Main Account'
+          isFromCompany
+            ? (canSeeCompany ? 'Company Main Account' : 'Head Office')
             : tx.fromEntityType === 'EXTERNAL'
               ? 'External / Capital Deposit'
               : (fromBranch?.name || `Branch #${tx.fromBranchId}`),
@@ -588,8 +597,15 @@ async function listWalletTransactions(req, res, next) {
         paymentMethod: tx.paymentMethod,
         referenceNumber: tx.referenceNumber || null,
         notes: tx.notes || null,
-        fromBalanceBefore: tx.fromBalanceBefore !== null && tx.fromBalanceBefore !== undefined ? roundMoney(tx.fromBalanceBefore) : null,
-        fromBalanceAfter: tx.fromBalanceAfter !== null && tx.fromBalanceAfter !== undefined ? roundMoney(tx.fromBalanceAfter) : null,
+        // Never leak Company Main Account before/after balances to non-company-admin users
+        fromBalanceBefore:
+          isFromCompany && !canSeeCompany
+            ? null
+            : (tx.fromBalanceBefore !== null && tx.fromBalanceBefore !== undefined ? roundMoney(tx.fromBalanceBefore) : null),
+        fromBalanceAfter:
+          isFromCompany && !canSeeCompany
+            ? null
+            : (tx.fromBalanceAfter !== null && tx.fromBalanceAfter !== undefined ? roundMoney(tx.fromBalanceAfter) : null),
         toBalanceBefore: tx.toBalanceBefore !== null && tx.toBalanceBefore !== undefined ? roundMoney(tx.toBalanceBefore) : null,
         toBalanceAfter: tx.toBalanceAfter !== null && tx.toBalanceAfter !== undefined ? roundMoney(tx.toBalanceAfter) : null,
         performedById: tx.performedById ? Number(tx.performedById) : null,
@@ -599,6 +615,9 @@ async function listWalletTransactions(req, res, next) {
     });
 
     const filtered = enriched.filter((tx) => {
+      if (!canSeeCompany && tx.transactionType === 'COMPANY_DEPOSIT') {
+        return false;
+      }
       if (allowedBranchIds) {
         const touchesAllowed =
           (tx.fromBranchId && allowedBranchIds.has(tx.fromBranchId)) ||
@@ -738,21 +757,27 @@ async function getMyWalletBalance(req, res, next) {
       const companyBalance = roundMoney(companyRow.walletBalance);
       const totalOrganizationBalance = roundMoney(organizations.reduce((s, o) => s + o.walletBalance, 0));
       const totalSubBranchBalance = roundMoney(subBranches.reduce((s, b) => s + b.walletBalance, 0));
+      const canSeeCompany = isAdminOrFinanceGlobal(req);
 
       return res.json({
         success: true,
         data: {
           scope: 'GLOBAL',
-          company: {
-            id: Number(companyRow.id),
-            name: companyRow.companyName || 'Company Main Account',
-            walletBalance: companyBalance
-          },
+          canManageCompanyWallet: canSeeCompany,
+          company: canSeeCompany
+            ? {
+                id: Number(companyRow.id),
+                name: companyRow.companyName || 'Company Main Account',
+                walletBalance: companyBalance
+              }
+            : null,
           organization: null,
           branch: null,
           totalOrganizationBalance,
           totalSubBranchBalance,
-          totalRemaining: roundMoney(companyBalance + totalOrganizationBalance + totalSubBranchBalance),
+          totalRemaining: canSeeCompany
+            ? roundMoney(companyBalance + totalOrganizationBalance + totalSubBranchBalance)
+            : roundMoney(totalOrganizationBalance + totalSubBranchBalance),
           organizations,
           subBranches
         }
@@ -768,6 +793,7 @@ async function getMyWalletBalance(req, res, next) {
         success: true,
         data: {
           scope: 'BRANCH',
+          canManageCompanyWallet: false,
           company: null,
           organization: null,
           branch: null,
@@ -787,6 +813,7 @@ async function getMyWalletBalance(req, res, next) {
         success: true,
         data: {
           scope: 'BRANCH',
+          canManageCompanyWallet: false,
           company: null,
           organization: parentOrg
             ? {
@@ -834,6 +861,7 @@ async function getMyWalletBalance(req, res, next) {
       success: true,
       data: {
         scope: 'ORGANIZATION',
+        canManageCompanyWallet: false,
         company: null,
         organization: {
           id: activeBranch.id,
