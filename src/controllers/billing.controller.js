@@ -476,8 +476,48 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
     });
 }
 
+async function resolvePackageLineItemsFromConfig(txOrPrisma, pkgPrice, { isRenewal = false, dropWireMeters = 0, isFree = false } = {}) {
+    if (!pkgPrice || !pkgPrice.id) return [];
+    const pkgLinks = await txOrPrisma.packageOneTimeCharge.findMany({
+        where: { A: pkgPrice.id }
+    }).catch(() => []);
+    const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
+    const linkedCharges = chargeIds.length
+        ? await txOrPrisma.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false }, orderBy: { id: 'asc' } }).catch(() => [])
+        : [];
+    const mergedMap = new Map();
+    for (const c of [...(Array.isArray(pkgPrice.oneTimeCharges) ? pkgPrice.oneTimeCharges : []), ...linkedCharges]) {
+        if (c && c.id) mergedMap.set(c.id, c);
+    }
+    const charges = Array.from(mergedMap.values()).filter(c => !isRenewal || c.isRenewal === true);
+    let customPrices = {};
+    try {
+        if (pkgPrice.addonPricesJson) {
+            customPrices = typeof pkgPrice.addonPricesJson === 'string'
+                ? JSON.parse(pkgPrice.addonPricesJson)
+                : pkgPrice.addonPricesJson;
+        }
+    } catch {}
+
+    const meters = Number(dropWireMeters || 0);
+    return charges.map(c => {
+        const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
+        const isDw = !isRenewal && meters > 0 && isDropWireCharge(c);
+        const qty = isDw ? meters : 1;
+        const lineTotal = isFree ? 0 : Math.round(unitRate * qty * 100) / 100;
+        return {
+            id: c.id,
+            itemName: isDw ? `${c.name || 'Drop Wire'} (${meters}m x ${unitRate})` : (c.name || 'Package Charge'),
+            referenceId: c.referenceId || null,
+            itemPrice: lineTotal,
+            isTaxable: c.isTaxable !== false,
+            isTscApplicable: c.isTscApplicable === true
+        };
+    });
+}
+
 /**
- * Recalculate an unpaid order's Drop Wire charge (from customer.dropWireMeters) and TSC/VAT total.
+ * Recalculate an unpaid order's Package items (matching Package Creation), Drop Wire charge (from customer.dropWireMeters), and TSC/VAT total.
  */
 async function recalculateOrder(req, res, next) {
     const prisma = req.prisma;
@@ -505,24 +545,44 @@ async function recalculateOrder(req, res, next) {
 
         const updatedOrder = await prisma.$transaction(async (tx) => {
             const dropWireMeters = Number(order.customer?.dropWireMeters || 0);
-            const customPrices = order.packagePrice?.addonPricesJson
-                ? (typeof order.packagePrice.addonPricesJson === 'string'
-                    ? JSON.parse(order.packagePrice.addonPricesJson)
-                    : order.packagePrice.addonPricesJson)
-                : {};
+            const firstOrderForPkg = order.package
+                ? await tx.customerOrderManagement.findFirst({
+                    where: { customerId: order.customerId, package: order.package, isDeleted: false, totalAmount: { gt: 0 } },
+                    orderBy: { id: 'asc' },
+                    select: { id: true }
+                })
+                : null;
+            const isRenewalOrder = Boolean(firstOrderForPkg && firstOrderForPkg.id !== order.id);
 
-            const pkgLinks = order.package
-                ? await tx.packageOneTimeCharge.findMany({ where: { A: order.package } }).catch(() => [])
-                : [];
-            const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
-            const linkedCharges = chargeIds.length
-                ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false }, orderBy: { id: 'asc' } })
+            // If this is an unpaid initial order and the customer's subscribedPkgId was changed, align order.package
+            let targetPkgId = order.package;
+            let targetPkgPrice = order.packagePrice;
+            if (!isRenewalOrder && order.customer?.subscribedPkgId && Number(order.customer.subscribedPkgId) !== Number(order.package)) {
+                const subPkg = await tx.packagePrice.findUnique({ where: { id: Number(order.customer.subscribedPkgId) } });
+                if (subPkg && !subPkg.isDeleted) {
+                    targetPkgId = subPkg.id;
+                    targetPkgPrice = subPkg;
+                    await tx.customerOrderManagement.update({
+                        where: { id: order.id },
+                        data: { package: subPkg.id }
+                    });
+                }
+            }
+
+            const pkgLineItems = targetPkgPrice
+                ? await resolvePackageLineItemsFromConfig(tx, targetPkgPrice, {
+                    isRenewal: isRenewalOrder,
+                    dropWireMeters,
+                    isFree: Boolean(order.customer?.isFree)
+                })
                 : [];
 
             const nonTaxItems = order.items.filter(it => !isTaxLineItem(it.itemName));
-            const chargeRefSet = new Set(linkedCharges.filter(c => c.referenceId).map(c => String(c.referenceId).trim().toUpperCase()));
+            const hasManualDiscountOrAdjustment = nonTaxItems.some(it => Number(it.itemPrice || 0) < 0);
+            const pkgChanged = Number(targetPkgId || 0) !== Number(order.package || 0);
+            const chargeRefSet = new Set(pkgLineItems.filter(c => c.referenceId).map(c => String(c.referenceId).trim().toUpperCase()));
             const isLegacySinglePackageRow =
-                linkedCharges.length > 0 &&
+                pkgLineItems.length > 0 &&
                 nonTaxItems.length === 1 &&
                 !(nonTaxItems[0].referenceId && chargeRefSet.has(String(nonTaxItems[0].referenceId).trim().toUpperCase())) &&
                 (
@@ -530,51 +590,40 @@ async function recalculateOrder(req, res, next) {
                     (order.packagePrice?.packageName && String(nonTaxItems[0].itemName || '').trim().toLowerCase() === String(order.packagePrice.packageName).trim().toLowerCase())
                 );
 
-            if (order.package && (nonTaxItems.length === 0 || isLegacySinglePackageRow) && linkedCharges.length > 0) {
-                // Replace legacy single-row summary (or empty items) with itemized package add-ons
+            if (targetPkgId && pkgLineItems.length > 0 && (nonTaxItems.length === 0 || isLegacySinglePackageRow || (pkgChanged && !hasManualDiscountOrAdjustment))) {
                 await tx.orderDetail.deleteMany({ where: { orderId: order.id } });
-                for (const c of linkedCharges) {
-                    const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
-                    const isDw = isDropWireCharge(c);
-                    const qty = isDw && dropWireMeters > 0 ? dropWireMeters : 1;
-                    const lineTotal = order.customer?.isFree ? 0 : Math.round(unitRate * qty * 100) / 100;
+                for (const it of pkgLineItems) {
                     await tx.orderDetail.create({
                         data: {
                             orderId: order.id,
-                            itemName: isDw && dropWireMeters > 0 ? `${c.name} (${dropWireMeters}m x ${unitRate})` : (c.name || 'One-Time Charge'),
-                            referenceId: c.referenceId || null,
-                            itemPrice: lineTotal
+                            itemName: it.itemName,
+                            referenceId: it.referenceId,
+                            itemPrice: it.itemPrice
                         }
                     });
                 }
-            } else if (order.package && dropWireMeters > 0 && !order.customer?.isFree && linkedCharges.length > 0) {
-                // Sync Drop Wire item quantity/price from customer.dropWireMeters on initial order
-                const dwCharge = linkedCharges.find(c => isDropWireCharge(c));
-                if (dwCharge) {
-                    const unitRate = Number(customPrices[String(dwCharge.id)] !== undefined ? customPrices[String(dwCharge.id)] : (dwCharge.amount || 0));
-                    if (unitRate > 0) {
-                        const expectedPrice = Math.round(unitRate * dropWireMeters * 100) / 100;
-                        const expectedLabel = `${dwCharge.name || 'Drop Wire'} (${dropWireMeters}m x ${unitRate})`;
-                        const existingDwItem = order.items.find(it => isDropWireCharge(it));
-                        if (existingDwItem) {
-                            await tx.orderDetail.update({
-                                where: { id: existingDwItem.id },
-                                data: {
-                                    itemName: expectedLabel,
-                                    referenceId: existingDwItem.referenceId || dwCharge.referenceId || null,
-                                    itemPrice: expectedPrice
-                                }
-                            });
-                        } else {
-                            await tx.orderDetail.create({
-                                data: {
-                                    orderId: order.id,
-                                    itemName: expectedLabel,
-                                    referenceId: dwCharge.referenceId || null,
-                                    itemPrice: expectedPrice
-                                }
-                            });
-                        }
+            } else if (targetPkgId && dropWireMeters > 0 && !order.customer?.isFree && !isRenewalOrder && pkgLineItems.length > 0) {
+                const dwLine = pkgLineItems.find(c => isDropWireCharge(c));
+                if (dwLine && dwLine.itemPrice > 0) {
+                    const existingDwItem = order.items.find(it => isDropWireCharge(it));
+                    if (existingDwItem) {
+                        await tx.orderDetail.update({
+                            where: { id: existingDwItem.id },
+                            data: {
+                                itemName: dwLine.itemName,
+                                referenceId: existingDwItem.referenceId || dwLine.referenceId || null,
+                                itemPrice: dwLine.itemPrice
+                            }
+                        });
+                    } else {
+                        await tx.orderDetail.create({
+                            data: {
+                                orderId: order.id,
+                                itemName: dwLine.itemName,
+                                referenceId: dwLine.referenceId || null,
+                                itemPrice: dwLine.itemPrice
+                            }
+                        });
                     }
                 }
             }
@@ -1482,30 +1531,44 @@ async function renewSubscription(req, res, next) {
                 }
             });
 
-            // Create order for renewal
+            // Create order for renewal/initial recharge using exact Package Creation add-on items & addonPricesJson
             const basePrice = customer.isFree ? 0 : (pkgPrice.price || 0);
-            const renewalItems = customer.isFree ? [] : pkgPrice.oneTimeCharges.map(item => ({
-                itemName: item.name || 'Renewal Item',
-                referenceId: item.referenceId,
-                itemPrice: Number(item.amount || 0)
-            }));
-            const renewalItemsTotal = renewalItems.reduce((sum, item) => sum + item.itemPrice, 0);
-            
+            const configuredPkgItems = customer.isFree
+                ? []
+                : await resolvePackageLineItemsFromConfig(tx, pkgPrice, {
+                    isRenewal: Boolean(customer.isRechargeable),
+                    dropWireMeters: Number(customer.dropWireMeters || 0),
+                    isFree: Boolean(customer.isFree)
+                });
             const orderItems = [];
-            const remainder = Math.max(0, basePrice - renewalItemsTotal);
-            if (remainder > 0 || renewalItems.length === 0) {
+            if (configuredPkgItems.length > 0) {
+                orderItems.push(...configuredPkgItems.map(it => ({
+                    itemName: it.itemName,
+                    referenceId: it.referenceId,
+                    itemPrice: it.itemPrice
+                })));
+            } else {
                 orderItems.push({
                     itemName: pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName || 'Package Renewal',
                     referenceId: pkgPrice.referenceId,
-                    itemPrice: remainder
+                    itemPrice: basePrice
                 });
             }
-            orderItems.push(...renewalItems);
             if (discountAmount > 0) {
                 orderItems.push({
                     itemName: discountLabel,
                     referenceId: 'DISCOUNT',
                     itemPrice: -discountAmount
+                });
+            }
+            const finalOrderTotal = amount !== undefined ? Number(amount) : expectedAmount;
+            const nonTaxSum = orderItems.reduce((sum, item) => sum + Number(item.itemPrice || 0), 0);
+            const taxRemainder = Math.max(0, Math.round((finalOrderTotal - nonTaxSum) * 100) / 100);
+            if (!customer.isFree && taxRemainder > 0) {
+                orderItems.push({
+                    itemName: 'Taxes & VAT',
+                    referenceId: null,
+                    itemPrice: taxRemainder
                 });
             }
 
@@ -2388,27 +2451,28 @@ async function createCustomInvoice(req, res, next) {
                     : Number(pkgPrice.price || 0);
             packageTotalWithTax = customer.isFree ? 0 : (customer.isRechargeable ? renewPkgAmt : newPkgAmt);
 
-            const relevantCharges = customer.isFree
+            const resolvedPkgCharges = customer.isFree
                 ? []
-                : (pkgPrice.oneTimeCharges || []).filter((c) => (customer.isRechargeable ? c.isRenewal === true : true));
-            const chargeItems = relevantCharges.map((item) => ({
-                itemName: item.name || 'Package Charge',
-                referenceId: item.referenceId || null,
-                itemPrice: Math.round(Number(item.amount || 0) * 100) / 100
-            }));
-            const chargeSum = chargeItems.reduce((s, i) => s + i.itemPrice, 0);
-            const basePrice = customer.isFree ? 0 : Number(pkgPrice.price || 0);
-            const remainder = Math.max(0, Math.round((basePrice - chargeSum) * 100) / 100);
+                : await resolvePackageLineItemsFromConfig(prisma, pkgPrice, {
+                    isRenewal: Boolean(customer.isRechargeable),
+                    dropWireMeters: Number(customer.dropWireMeters || 0),
+                    isFree: Boolean(customer.isFree)
+                });
             const pkgLabel = `${pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName}${pkgPrice.packageDuration ? ` (${pkgPrice.packageDuration})` : ''}`;
-
-            if (remainder > 0 || chargeItems.length === 0) {
+            if (resolvedPkgCharges.length > 0) {
+                packageLineItems.push(...resolvedPkgCharges.map((item) => ({
+                    itemName: item.itemName,
+                    referenceId: item.referenceId,
+                    itemPrice: item.itemPrice
+                })));
+            } else {
+                const basePrice = customer.isFree ? 0 : Number(pkgPrice.price || 0);
                 packageLineItems.push({
                     itemName: pkgLabel,
                     referenceId: pkgPrice.referenceId || null,
-                    itemPrice: remainder
+                    itemPrice: basePrice
                 });
             }
-            packageLineItems.push(...chargeItems);
         }
 
         const isCredit = String(invoiceType || 'cash').trim().toLowerCase() === 'credit';

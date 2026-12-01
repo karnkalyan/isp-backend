@@ -3353,24 +3353,61 @@ async function getCustomerById(req, res, next) {
         });
 
       let hydratedOrder = order;
-      // Auto-heal legacy unpaid initial orders that only saved a single package summary row
-      // (caused by the old tx.packageonetimecharges alias bug) so order.items & order.totalAmount
-      // always match Subtotal + TSC + VAT (and Drop Wire meters) in UI, Pay Invoice, and Payment Gateways.
-      if (!order.isPaid && !isTrialOrder && !isRenewalOrder && packageItems.length > 0 && !customer.isFree) {
+      // Auto-heal unpaid initial orders that either:
+      // (a) only saved a single legacy package summary row, OR
+      // (b) saved package items without Taxes & VAT (causing totalAmount mismatch like 12656.25 vs 18613.25), OR
+      // (c) point to an older package after the customer's subscribedPkgId was changed before payment.
+      if (!order.isPaid && !isTrialOrder && !isRenewalOrder && !customer.isFree) {
         const nonTaxItems = (order.items || []).filter(it => !isTaxItemName(it.itemName));
-        const pkgItemRefs = new Set(packageItems.filter(p => p.referenceId).map(p => String(p.referenceId).trim().toUpperCase()));
-        const isLegacySinglePkgRow =
-          nonTaxItems.length === 0 ||
-          (
-            nonTaxItems.length === 1 &&
-            !(nonTaxItems[0].referenceId && pkgItemRefs.has(String(nonTaxItems[0].referenceId).trim().toUpperCase())) &&
-            (
-              (order.packagePrice?.referenceId && String(nonTaxItems[0].referenceId || '').trim().toUpperCase() === String(order.packagePrice.referenceId).trim().toUpperCase()) ||
-              (order.packagePrice?.packageName && String(nonTaxItems[0].itemName || '').trim().toLowerCase() === String(order.packagePrice.packageName).trim().toLowerCase())
-            )
-          );
+        const hasTaxRow = (order.items || []).some(it => isTaxItemName(it.itemName));
+        const hasManualDiscount = nonTaxItems.some(it => Number(it.itemPrice || 0) < 0);
 
-        if (isLegacySinglePkgRow) {
+        // If the customer's current subscribedPkgId differs from this unpaid initial order's package (and no manual discount was applied),
+        // align packageItems to the customer's active subscribedPkgId so the invoice matches Package Creation.
+        let effectivePkgId = order.package;
+        let effectivePackageItems = packageItems;
+        if (!hasManualDiscount && customer.subscribedPkgId && Number(customer.subscribedPkgId) !== Number(order.package)) {
+          const subLinks = await req.prisma.packageOneTimeCharge.findMany({ where: { A: Number(customer.subscribedPkgId) } }).catch(() => []);
+          const subChargeIds = subLinks.map(l => Number(l.B)).filter(Boolean);
+          const subCharges = subChargeIds.length
+            ? await req.prisma.oneTimeCharge.findMany({ where: { id: { in: subChargeIds }, isDeleted: false }, orderBy: { id: 'asc' } }).catch(() => [])
+            : [];
+          if (subCharges.length > 0 && customer.subscribedPkg) {
+            const subCustomPrices = customer.subscribedPkg.addonPricesJson
+              ? (typeof customer.subscribedPkg.addonPricesJson === 'string'
+                  ? JSON.parse(customer.subscribedPkg.addonPricesJson)
+                  : customer.subscribedPkg.addonPricesJson)
+              : {};
+            effectivePkgId = Number(customer.subscribedPkgId);
+            effectivePackageItems = subCharges.map(item => {
+              const unitRate = Number(subCustomPrices[String(item.id)] !== undefined ? subCustomPrices[String(item.id)] : (item.amount || 0));
+              const isDw = customerDropWireMeters > 0 && isDropWireOtc(item);
+              const qty = isDw ? customerDropWireMeters : 1;
+              return {
+                ...item,
+                name: isDw ? `${item.name || 'Drop Wire'} (${customerDropWireMeters}m x ${unitRate})` : item.name,
+                qty,
+                unitPrice: unitRate,
+                amount: Math.round(unitRate * qty * 100) / 100
+              };
+            });
+          }
+        }
+
+        if (effectivePackageItems.length > 0) {
+          const pkgItemRefs = new Set(effectivePackageItems.filter(p => p.referenceId).map(p => String(p.referenceId).trim().toUpperCase()));
+          const isLegacySinglePkgRow =
+            nonTaxItems.length === 0 ||
+            (
+              nonTaxItems.length === 1 &&
+              !(nonTaxItems[0].referenceId && pkgItemRefs.has(String(nonTaxItems[0].referenceId).trim().toUpperCase())) &&
+              (
+                (order.packagePrice?.referenceId && String(nonTaxItems[0].referenceId || '').trim().toUpperCase() === String(order.packagePrice.referenceId).trim().toUpperCase()) ||
+                (order.packagePrice?.packageName && String(nonTaxItems[0].itemName || '').trim().toLowerCase() === String(order.packagePrice.packageName).trim().toLowerCase())
+              )
+            );
+          const pkgOutOfSync = Number(effectivePkgId || 0) !== Number(order.package || 0);
+
           if (tscRateForHeal === null) {
             const tscSetting = await req.prisma.iSPSettings.findFirst({
               where: { ispId: req.ispId, key: 'tscPercentage' },
@@ -3379,11 +3416,12 @@ async function getCustomerById(req, res, next) {
             const parsedTsc = parseFloat(tscSetting?.value);
             tscRateForHeal = !isNaN(parsedTsc) && parsedTsc >= 0 ? parsedTsc : 10;
           }
+
           let itemsSubtotal = 0;
           let itemsTsc = 0;
           let taxableAmount = 0;
           const nextDetails = [];
-          for (const pItem of packageItems) {
+          for (const pItem of effectivePackageItems) {
             const amt = Number(pItem.amount || 0);
             const itemTsc = pItem.isTscApplicable === true && amt > 0 ? (amt * tscRateForHeal) / 100 : 0;
             itemsSubtotal += amt;
@@ -3402,21 +3440,29 @@ async function getCustomerById(req, res, next) {
             nextDetails.push({ itemName: 'Taxes & VAT', referenceId: null, itemPrice: totalTax });
           }
 
-          try {
-            const healed = await req.prisma.$transaction(async (tx) => {
-              await tx.orderDetail.deleteMany({ where: { orderId: order.id } });
-              await tx.orderDetail.createMany({
-                data: nextDetails.map(d => ({ orderId: order.id, ...d }))
+          const isMissingTaxWithMismatch = !hasTaxRow && !hasManualDiscount && Math.abs(computedGrandTotal - Number(order.totalAmount || 0)) > 0.5;
+
+          if (isLegacySinglePkgRow || pkgOutOfSync || isMissingTaxWithMismatch) {
+            try {
+              const healed = await req.prisma.$transaction(async (tx) => {
+                await tx.orderDetail.deleteMany({ where: { orderId: order.id } });
+                await tx.orderDetail.createMany({
+                  data: nextDetails.map(d => ({ orderId: order.id, ...d }))
+                });
+                return await tx.customerOrderManagement.update({
+                  where: { id: order.id },
+                  data: {
+                    ...(pkgOutOfSync ? { package: effectivePkgId } : {}),
+                    totalAmount: computedGrandTotal
+                  },
+                  include: { items: { orderBy: { id: 'asc' } }, packagePrice: { include: { packagePlanDetails: true } } }
+                });
               });
-              return await tx.customerOrderManagement.update({
-                where: { id: order.id },
-                data: { totalAmount: computedGrandTotal },
-                include: { items: { orderBy: { id: 'asc' } }, packagePrice: { include: { packagePlanDetails: true } } }
-              });
-            });
-            hydratedOrder = healed;
-          } catch (healErr) {
-            console.warn('[getCustomerById] Failed to auto-heal legacy order:', order.id, healErr.message);
+              hydratedOrder = healed;
+              packageItems.splice(0, packageItems.length, ...effectivePackageItems);
+            } catch (healErr) {
+              console.warn('[getCustomerById] Failed to auto-heal unpaid initial order:', order.id, healErr.message);
+            }
           }
         }
       }
