@@ -21,10 +21,19 @@ function isNumericExtension(val) {
   return Boolean(val && /^\d{2,6}$/.test(String(val).trim()));
 }
 
+function isValidCallerNumber(val, selfExt = '') {
+  if (!val) return false;
+  const s = String(val).trim();
+  if (!s || s === '-' || s === 's' || s.toLowerCase() === 'unknown' || s === '<unknown>') return false;
+  if (selfExt && s === String(selfExt).trim()) return false;
+  return true;
+}
+
 /**
  * AsteriskListenerService
  * Manages the persistent AMI event listener for an ISP tenant.
  * - Subscribes to raw AMI events (Asterisk 11 / 13 / 16+ compatible)
+ * - Correlates Caller ID across trunk, Local/, and SIP/ channels via Linkedid
  * - Normalizes incoming & outgoing call lifecycle (Dial, AgentCalled, Newchannel, Newstate, Bridge, Hangup)
  * - Broadcasts events through global.wsManager rooms: isp_<ispId>, asterisk_calls, etc.
  * - Records active call events with proper caller, called, and extension fields in DB
@@ -39,8 +48,10 @@ class AsteriskListenerService extends EventEmitter {
   #reconnectCount = 0;
   #eventsBuffer = [];
   #lastError = null;
-  // Track channel metadata across multi-event call setup (Newchannel -> Dial -> Newstate -> Hangup)
+  // Track channel metadata across multi-event call setup
   #channelState = new Map();
+  // Track true originating CallerID by Linkedid across trunk -> queue/Local -> SIP extension legs
+  #callersByLinkedId = new Map();
 
   constructor(ispId, amiClient, prisma) {
     super();
@@ -91,6 +102,13 @@ class AsteriskListenerService extends EventEmitter {
       this.#status = 'active';
       this.#attachListeners();
 
+      // Purge stale active call rows left over from previous sessions/crashes
+      if (this.#prisma) {
+        await this.#prisma.asteriskActiveCall.deleteMany({
+          where: { ispId: this.#ispId }
+        }).catch(() => { });
+      }
+
       this.#broadcast('asterisk.listener.started', {
         ispId: this.#ispId,
         startedAt: this.#startedAt,
@@ -117,6 +135,7 @@ class AsteriskListenerService extends EventEmitter {
   stop() {
     this.#status = 'stopped';
     this.#channelState.clear();
+    this.#callersByLinkedId.clear();
     if (this.#amiClient) {
       this.#amiClient.disconnect();
     }
@@ -155,6 +174,28 @@ class AsteriskListenerService extends EventEmitter {
     });
   }
 
+  #rememberCaller(linkedId, callerNum, direction = null) {
+    if (!linkedId || !isValidCallerNumber(callerNum)) return;
+    const existing = this.#callersByLinkedId.get(linkedId) || {};
+    this.#callersByLinkedId.set(linkedId, {
+      caller: String(callerNum).trim(),
+      direction: direction || existing.direction || (isNumericExtension(callerNum) ? 'internal' : 'inbound')
+    });
+  }
+
+  #resolveCaller(linkedId, fallbackCandidates = [], selfExt = '') {
+    if (linkedId && this.#callersByLinkedId.has(linkedId)) {
+      const saved = this.#callersByLinkedId.get(linkedId).caller;
+      if (isValidCallerNumber(saved, selfExt)) return saved;
+    }
+    for (const candidate of fallbackCandidates) {
+      if (isValidCallerNumber(candidate, selfExt)) {
+        return String(candidate).trim();
+      }
+    }
+    return '';
+  }
+
   async #processAmiEvent(event) {
     const eventName = event.Event;
     if (!eventName) return;
@@ -174,21 +215,33 @@ class AsteriskListenerService extends EventEmitter {
     if (lower === 'newchannel') {
       const channel = event.Channel || '';
       const chanExt = extractExtensionFromChannel(channel);
-      const callerId = event.CallerIDNum || event.CallerID || '';
+      const rawCallerId = event.CallerIDNum || event.CallerID || '';
       const exten = event.Exten || event.ConnectedLineNum || '';
-      const uniqueid = event.Linkedid || event.Uniqueid || channel;
+      const linkedId = event.Linkedid || event.Uniqueid || channel;
 
-      // Cache initial channel info; note: for destination leg SIP/1007-xxx, CallerIDNum is often "1007" and Exten is empty
+      // Capture originating caller ID from trunk channel (e.g. SIP/NT-000024a3 -> CallerIDNum: 9851188274)
+      // or originating internal extension (e.g. SIP/1112-000024a5 -> CallerIDNum: 1112)
+      const isTrunkChannel = /^SIP\/[^0-9]/i.test(channel) || /^PJSIP\/[^0-9]/i.test(channel) || /^DAHDI\//i.test(channel);
+      if (isTrunkChannel && isValidCallerNumber(rawCallerId)) {
+        this.#rememberCaller(linkedId, rawCallerId, 'inbound');
+      } else if (isNumericExtension(chanExt) && isValidCallerNumber(rawCallerId) && rawCallerId === chanExt && exten && exten !== 's') {
+        // Outbound or internal call initiated by this extension
+        const dir = isNumericExtension(exten) ? 'internal' : 'outbound';
+        this.#rememberCaller(linkedId, rawCallerId, dir);
+      }
+
+      const resolvedCaller = this.#resolveCaller(linkedId, [rawCallerId], chanExt);
+
       this.#channelState.set(channel, {
-        uniqueid,
-        caller: callerId,
+        uniqueid: linkedId,
+        caller: resolvedCaller,
         called: exten,
         extension: isNumericExtension(chanExt) ? chanExt : '',
-        direction: isNumericExtension(chanExt) && isNumericExtension(exten) ? 'internal' : 'inbound'
+        direction: isTrunkChannel ? 'inbound' : (isNumericExtension(chanExt) && isNumericExtension(exten) ? 'internal' : 'inbound')
       });
 
-      // Only broadcast immediate call.start on Newchannel if we already know both caller & called (e.g., outbound from extension)
-      if (callerId && exten && exten !== 's') {
+      // Broadcast immediate call.start on Newchannel if outbound/internal caller + destination are already known
+      if (resolvedCaller && exten && exten !== 's' && !isTrunkChannel) {
         const direction = isNumericExtension(chanExt)
           ? (isNumericExtension(exten) ? 'internal' : 'outbound')
           : 'inbound';
@@ -196,18 +249,18 @@ class AsteriskListenerService extends EventEmitter {
         this.#broadcast('asterisk.call.start', {
           ispId: this.#ispId,
           channel,
-          caller: callerId,
+          caller: resolvedCaller,
           called: exten,
           extension: isNumericExtension(chanExt) ? chanExt : exten,
           direction,
-          uniqueid,
+          uniqueid: linkedId,
           status: 'Ringing'
         });
 
         await this.#upsertActiveCall({
-          callid: uniqueid,
+          callid: linkedId,
           channelid: channel,
-          caller: callerId,
+          caller: resolvedCaller,
           called: exten,
           extension: isNumericExtension(chanExt) ? chanExt : exten,
           direction,
@@ -224,14 +277,25 @@ class AsteriskListenerService extends EventEmitter {
       const srcExt = extractExtensionFromChannel(srcChannel);
       const destExt = extractExtensionFromChannel(destChannel);
       const srcCached = this.#channelState.get(srcChannel) || {};
-      const callerId = event.CallerIDNum || event.CallerID || srcCached.caller || srcExt || '';
+      const linkedId = srcCached.uniqueid || event.Linkedid || event.DestUniqueID || event.Uniqueid || destChannel || srcChannel;
+
+      const callerId = this.#resolveCaller(
+        linkedId,
+        [event.CallerIDNum, event.CallerID, event.ConnectedLineNum, srcCached.caller, srcExt],
+        destExt
+      ) || 'Unknown';
+
       const calledExt = destExt || event.Dialstring || '';
-      const uniqueid = srcCached.uniqueid || event.Linkedid || event.DestUniqueID || event.Uniqueid || destChannel || srcChannel;
-      const direction = isNumericExtension(srcExt) ? 'internal' : 'inbound';
+      const linkedMeta = this.#callersByLinkedId.get(linkedId);
+      const direction = (linkedMeta && linkedMeta.direction) || (isNumericExtension(callerId) ? 'internal' : 'inbound');
+
+      if (isValidCallerNumber(callerId, destExt)) {
+        this.#rememberCaller(linkedId, callerId, direction);
+      }
 
       if (destChannel) {
         this.#channelState.set(destChannel, {
-          uniqueid,
+          uniqueid: linkedId,
           caller: callerId,
           called: calledExt,
           extension: destExt || calledExt,
@@ -247,12 +311,12 @@ class AsteriskListenerService extends EventEmitter {
         called: calledExt,
         extension: destExt || calledExt,
         direction,
-        uniqueid,
+        uniqueid: linkedId,
         status: 'Ringing'
       });
 
       await this.#upsertActiveCall({
-        callid: uniqueid,
+        callid: linkedId,
         channelid: destChannel || srcChannel,
         caller: callerId,
         called: calledExt,
@@ -264,21 +328,28 @@ class AsteriskListenerService extends EventEmitter {
       // Queue incoming call ringing an agent extension (e.g. Local/1007@from-queue-...)
       const agentChannel = event.AgentCalled || event.MemberName || '';
       const destExt = extractExtensionFromChannel(agentChannel) || String(event.MemberName || '').replace(/\D/g, '');
-      const callerId = event.CallerIDNum || event.CallerID || '';
-      const uniqueid = event.Linkedid || event.Uniqueid || agentChannel;
+      const linkedId = event.Linkedid || event.Uniqueid || agentChannel;
+      const callerId = this.#resolveCaller(
+        linkedId,
+        [event.CallerIDNum, event.CallerID, event.ConnectedLineNum],
+        destExt
+      ) || 'Unknown';
+
+      if (isValidCallerNumber(callerId, destExt)) {
+        this.#rememberCaller(linkedId, callerId, 'inbound');
+      }
 
       if (destExt) {
         this.#channelState.set(agentChannel, {
-          uniqueid,
+          uniqueid: linkedId,
           caller: callerId,
           called: destExt,
           extension: destExt,
           direction: 'inbound'
         });
-        // Also map ;2 local leg so subsequent Dial event shares the exact same callid
         if (agentChannel.endsWith(';1')) {
           this.#channelState.set(agentChannel.replace(/;1$/, ';2'), {
-            uniqueid,
+            uniqueid: linkedId,
             caller: callerId,
             called: destExt,
             extension: destExt,
@@ -293,12 +364,12 @@ class AsteriskListenerService extends EventEmitter {
           called: destExt,
           extension: destExt,
           direction: 'inbound',
-          uniqueid,
+          uniqueid: linkedId,
           status: 'Ringing'
         });
 
         await this.#upsertActiveCall({
-          callid: uniqueid,
+          callid: linkedId,
           channelid: agentChannel,
           caller: callerId,
           called: destExt,
@@ -312,17 +383,21 @@ class AsteriskListenerService extends EventEmitter {
       const channel = event.Channel || '';
       const chanExt = extractExtensionFromChannel(channel);
       const cached = this.#channelState.get(channel) || {};
+      const linkedId = cached.uniqueid || event.Linkedid || event.Uniqueid || channel;
 
       if (stateDesc === 'ringing') {
-        // Destination extension channel is actively ringing
-        const callerId = cached.caller || event.ConnectedLineNum || event.CallerIDNum || '';
+        const callerId = this.#resolveCaller(
+          linkedId,
+          [cached.caller, event.ConnectedLineNum, event.CallerIDNum],
+          chanExt
+        ) || 'Unknown';
         const calledExt = cached.called || chanExt || event.Exten || '';
-        const uniqueid = cached.uniqueid || event.Linkedid || event.Uniqueid || channel;
-        const direction = cached.direction || (isNumericExtension(callerId) ? 'internal' : 'inbound');
+        const linkedMeta = this.#callersByLinkedId.get(linkedId);
+        const direction = cached.direction || (linkedMeta && linkedMeta.direction) || (isNumericExtension(callerId) ? 'internal' : 'inbound');
 
         this.#channelState.set(channel, {
           ...cached,
-          uniqueid,
+          uniqueid: linkedId,
           caller: callerId,
           called: calledExt,
           extension: chanExt || calledExt,
@@ -336,12 +411,12 @@ class AsteriskListenerService extends EventEmitter {
           called: calledExt,
           extension: chanExt || calledExt,
           direction,
-          uniqueid,
+          uniqueid: linkedId,
           status: 'Ringing'
         });
 
         await this.#upsertActiveCall({
-          callid: uniqueid,
+          callid: linkedId,
           channelid: channel,
           caller: callerId,
           called: calledExt,
@@ -350,9 +425,13 @@ class AsteriskListenerService extends EventEmitter {
           status: 'Ringing'
         });
       } else if (stateDesc === 'up') {
-        const callerId = cached.caller || event.CallerIDNum || event.CallerID || '';
+        if (!cached.caller && event.CallerIDNum === chanExt) return;
+        const callerId = this.#resolveCaller(
+          linkedId,
+          [cached.caller, event.ConnectedLineNum, event.CallerIDNum],
+          chanExt
+        ) || 'Unknown';
         const calledExt = cached.called || chanExt || event.Exten || event.ConnectedLineNum || '';
-        const uniqueid = cached.uniqueid || event.Linkedid || event.Uniqueid || channel;
 
         this.#broadcast('asterisk.call.answered', {
           ispId: this.#ispId,
@@ -364,7 +443,7 @@ class AsteriskListenerService extends EventEmitter {
         });
 
         await this.#upsertActiveCall({
-          callid: uniqueid,
+          callid: linkedId,
           channelid: channel,
           caller: callerId,
           called: calledExt,
@@ -385,6 +464,7 @@ class AsteriskListenerService extends EventEmitter {
       const cached = this.#channelState.get(channel);
       const uniqueid = (cached && cached.uniqueid) || event.Linkedid || event.Uniqueid || channel;
       this.#channelState.delete(channel);
+      this.#callersByLinkedId.delete(uniqueid);
 
       this.#broadcast('asterisk.call.end', {
         ispId: this.#ispId,
@@ -413,7 +493,7 @@ class AsteriskListenerService extends EventEmitter {
     if (!this.#prisma) return;
     const safeCallId = callid || channelid || `chan_${Date.now()}`;
     const safeChannelId = channelid || safeCallId;
-    const safeCaller = caller || '-';
+    const safeCaller = caller || 'Unknown';
     const safeCalled = called || extension || '-';
     const safeExtension = extension || (isNumericExtension(safeCalled) ? safeCalled : safeCaller);
 

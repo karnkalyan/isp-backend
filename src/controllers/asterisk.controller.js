@@ -125,7 +125,6 @@ class AsteriskController {
       const extVal = String(extension || caller || assignedExtension).trim();
       const destVal = String(callee || number || destination || '').trim();
 
-      // Ensure user doesn't spoof caller extension if assigned
       if (assignedExtension && extVal && extVal !== assignedExtension) {
         return res.status(403).json({
           success: false,
@@ -405,10 +404,15 @@ class AsteriskController {
         });
       }
 
-      // Fast path: read active calls from DB first, and cap live AMI/ARI query at 1500ms
+      // Ignore any stale DB rows older than 2 hours
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
       const dbActiveCalls = await this.prisma.asteriskActiveCall.findMany({
-        where: { ispId, isActive: true },
-        orderBy: { startTime: 'desc' }
+        where: {
+          ispId,
+          isActive: true,
+          updatedAt: { gte: twoHoursAgo }
+        },
+        orderBy: { updatedAt: 'desc' }
       }).catch(() => []);
 
       let calls = dbActiveCalls;
@@ -439,7 +443,22 @@ class AsteriskController {
 
       // Build member structures compatible with InquiryDialog
       const numbercalls = matchingCalls.map(c => {
-        const isOutbound = String(c.caller || '') === assignedExtension;
+        const callerStr = String(c.caller || '').trim();
+        const calledStr = String(c.called || '').trim();
+        const dirStr = String(c.direction || '').toLowerCase();
+
+        // Treat as inbound whenever direction is 'inbound' OR called matches assignedExtension while caller differs
+        const isInbound =
+          dirStr === 'inbound' ||
+          (calledStr === assignedExtension && callerStr !== assignedExtension);
+
+        const isOutbound = !isInbound && callerStr === assignedExtension && calledStr && calledStr !== '-';
+
+        // Resolve remote party number cleanly
+        const remoteParty = isInbound
+          ? (callerStr && callerStr !== assignedExtension && callerStr !== '-' ? callerStr : 'Unknown')
+          : (calledStr && calledStr !== '-' ? calledStr : 'Unknown');
+
         const members = [
           {
             ext: {
@@ -454,7 +473,7 @@ class AsteriskController {
           members.push({
             outbound: {
               from: assignedExtension,
-              to: String(c.called || ''),
+              to: remoteParty,
               trunkname: c.trunkname || 'Asterisk',
               channelid: c.channelid || '',
               memberstatus: c.status === 'Up' ? 'ANSWER' : 'RING',
@@ -464,7 +483,7 @@ class AsteriskController {
         } else {
           members.push({
             inbound: {
-              from: String(c.caller || ''),
+              from: remoteParty,
               to: assignedExtension,
               trunkname: c.trunkname || 'Asterisk',
               channelid: c.channelid || '',
@@ -480,17 +499,6 @@ class AsteriskController {
           note: ''
         };
       });
-
-      // Attach any notes from DB
-      if (numbercalls.length > 0) {
-        const callIds = numbercalls.map(nc => nc.callid).filter(Boolean);
-        if (callIds.length > 0) {
-          const dbCalls = await this.prisma.asteriskActiveCall.findMany({
-            where: { callid: { in: callIds } },
-            select: { callid: true }
-          }).catch(() => []);
-        }
-      }
 
       const calllist = numbercalls.length > 0 ? [
         {
@@ -532,7 +540,6 @@ class AsteriskController {
       let result = null;
 
       if (targetExtension) {
-        // Blind transfer / redirect incoming channel to assigned extension
         result = await service.transferCall(targetChannel, targetExtension).catch(err => ({ success: false, error: err.message }));
       }
 
@@ -558,13 +565,12 @@ class AsteriskController {
         return res.status(400).json({ success: false, error: 'Call ID is required' });
       }
 
-      // Upsert note if active call record exists
       try {
         await this.prisma.asteriskActiveCall.updateMany({
           where: { ispId, callid },
           data: { updatedAt: new Date() }
         });
-      } catch (e) {}
+      } catch (e) { }
 
       res.json({ success: true, message: 'Note saved successfully' });
     } catch (error) {
@@ -719,7 +725,6 @@ class AsteriskController {
     try {
       const ispId = req.ispId;
       const { number } = req.params;
-      // Fast path: read active calls from DB first, and cap live AMI/ARI query at 1500ms
       const dbActiveCalls = await this.prisma.asteriskActiveCall.findMany({
         where: { ispId, isActive: true },
         orderBy: { startTime: 'desc' }
