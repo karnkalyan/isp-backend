@@ -15,7 +15,6 @@ function roundMoney(val) {
 async function validateAndDeductWalletForRecharge(tx, {
   ispId,
   customer,
-  selectedBranchId = null,
   amount,
   paymentMethod = 'CASH',
   referenceNumber = null,
@@ -29,55 +28,26 @@ async function validateAndDeductWalletForRecharge(tx, {
   }
 
   const numericIspId = Number(ispId);
-  let effectiveBranchId = customer?.subBranchId
+  const effectiveBranchId = customer?.subBranchId
     ? Number(customer.subBranchId)
     : (customer?.branchId ? Number(customer.branchId) : null);
-
-  // If customer only has parent organization set (subBranchId is null) and caller is scoped to a child sub-branch,
-  // prefer the caller's active sub-branch when it belongs to that organization.
-  if (!customer?.subBranchId && selectedBranchId && Number(selectedBranchId) !== effectiveBranchId) {
-    const selRows = await tx.$queryRawUnsafe(
-      'SELECT id, parentId FROM `branches` WHERE id = ? AND ispId = ? AND isDeleted = 0 LIMIT 1',
-      Number(selectedBranchId),
-      numericIspId
-    );
-    const sel = selRows?.[0];
-    if (sel && sel.parentId && (!effectiveBranchId || Number(sel.parentId) === effectiveBranchId)) {
-      effectiveBranchId = Number(sel.id);
-    }
-  }
 
   const methodCode = String(paymentMethod || 'CASH').trim().toUpperCase().slice(0, 60);
   const refStr = referenceNumber ? String(referenceNumber).trim().slice(0, 120) : null;
   const notesStr = notes ? String(notes).trim() : null;
 
   if (effectiveBranchId) {
-    let branchRows = await tx.$queryRawUnsafe(
+    const branchRows = await tx.$queryRawUnsafe(
       'SELECT id, name, code, parentId, walletBalance FROM `branches` WHERE id = ? AND ispId = ? AND isDeleted = 0 FOR UPDATE',
       effectiveBranchId,
       numericIspId
     );
-    let branch = branchRows?.[0];
+    const branch = branchRows?.[0];
     if (!branch) {
       throw Object.assign(
         new Error('Customer branch/organization not found for wallet validation.'),
         { statusCode: 404 }
       );
-    }
-
-    // If customer is linked only to a parent Organization whose own wallet is insufficient,
-    // and that organization has a single active sub-branch (common when org & branch share the same name),
-    // resolve to that sub-branch wallet automatically.
-    if (!branch.parentId && !customer?.subBranchId && roundMoney(branch.walletBalance) < numericAmount) {
-      const childRows = await tx.$queryRawUnsafe(
-        'SELECT id, name, code, parentId, walletBalance FROM `branches` WHERE parentId = ? AND ispId = ? AND isDeleted = 0 FOR UPDATE',
-        Number(branch.id),
-        numericIspId
-      );
-      if (Array.isArray(childRows) && childRows.length === 1) {
-        branch = childRows[0];
-        effectiveBranchId = Number(branch.id);
-      }
     }
 
     const isSubBranch = Boolean(branch.parentId);
