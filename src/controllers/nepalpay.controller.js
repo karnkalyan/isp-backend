@@ -504,7 +504,13 @@ async function listTransactions(req, res) {
     await ensureNepalPaySchema(prisma);
     const ispId = Number(req.ispId);
     const rows = await prisma.$queryRawUnsafe(
-      'SELECT id, customerId, orderId, packagePriceId, traceId, billNumber, amount, status, paymentRef, completedOrderId, paidAt, createdAt FROM `nepalpay_qr_transactions` WHERE ispId = ? ORDER BY id DESC LIMIT 100',
+      `SELECT t.id, t.customerId, t.orderId, t.packagePriceId, t.traceId, t.billNumber, t.amount, t.status, t.paymentRef, t.payerMobile, t.completedOrderId, t.paidAt, t.createdAt,
+              c.customerUniqueId, c.firstName, c.lastName
+       FROM \`nepalpay_qr_transactions\` t
+       LEFT JOIN \`Customer\` c ON c.id = t.customerId
+       WHERE t.ispId = ?
+       ORDER BY t.id DESC
+       LIMIT 200`,
       ispId
     );
     return res.json({ success: true, data: rows || [] });

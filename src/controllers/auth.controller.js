@@ -142,6 +142,14 @@ async function login(req, res) {
   const user = await findUserByLoginIdentifier(email);
   if (!user) return res.status(401).json({ error: 'Invalid credentials.' });
 
+  const userStatus = String(user.status || '').toLowerCase();
+  if (userStatus === 'inactive' || userStatus === 'disabled') {
+    return res.status(403).json({ error: 'Your account is inactive or disabled. Please contact your administrator.' });
+  }
+  if (user.role && user.role.isActive === false) {
+    return res.status(403).json({ error: 'Your role is currently deactivated. Please contact your administrator.' });
+  }
+
   // Alias logins never use the ConnectionUser/Radius password.
   const valid = await bcrypt.compare(password, user.passwordHash);
   if (!valid) return res.status(401).json({ error: 'Invalid credentials.' });

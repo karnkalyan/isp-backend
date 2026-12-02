@@ -72,6 +72,7 @@ const isAuthenticatedMiddleware = (prisma) => {
         email: true,
         ispId: true,
         branchId: true,
+        status: true,
         isDeleted: true,
         yeastarExt: true,
         customerId: true,
@@ -95,6 +96,11 @@ const isAuthenticatedMiddleware = (prisma) => {
 
     if (!user || user.isDeleted) {
       return res.status(401).json({ error: 'Unauthorized: User not found or deleted' });
+    }
+
+    const userStatus = String(user.status || '').toLowerCase();
+    if (userStatus === 'inactive' || userStatus === 'disabled') {
+      return res.status(403).json({ error: 'Unauthorized: Your account is currently inactive or disabled' });
     }
 
     if (user.role && user.role.isActive === false) {

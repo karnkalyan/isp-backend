@@ -257,13 +257,21 @@ async function listPackagePrices(req, res, next) {
         allowedPlanIds = assignments.map(row => row.packagePlanId);
       }
     }
+    const filterActivePlans = req.query.online === 'true' || req.query.active === 'true' || req.query.forRenew === 'true' || Boolean(req.query.customerId);
     const list = await req.prisma.PackagePrice.findMany({
       where: {
         isDeleted: false,
         ispId: req.ispId,
         ...(allowedPlanIds !== null ? { planId: { in: allowedPlanIds } } : {}),
         ...(req.query.online === 'true' ? { isOnline: true, isActive: true } : {}),
-        ...(req.query.active === 'true' ? { isActive: true } : {})
+        ...(req.query.active === 'true' || req.query.forRenew === 'true' ? { isActive: true } : {}),
+        ...(filterActivePlans ? {
+          packagePlanDetails: {
+            isDeleted: false,
+            isActive: true,
+            ...(req.query.forRenew === 'true' ? { onlyRenewal: true } : {})
+          }
+        } : {})
       },
       select: {
         id: true,
@@ -279,7 +287,7 @@ async function listPackagePrices(req, res, next) {
         referenceId: true,
         isTrial: true,
         addonPricesJson: true,
-        packagePlanDetails: { select: { id: true, planName: true, downSpeed: true, upSpeed: true, upgradePlanIds: true } }
+        packagePlanDetails: { select: { id: true, planName: true, downSpeed: true, upSpeed: true, upgradePlanIds: true, isActive: true, onlyRenewal: true } }
       }
     });
 

@@ -1,4 +1,6 @@
 const express = require('express');
+const multer = require('multer');
+const upload = multer({ storage: multer.memoryStorage() });
 const {
     importBranches,
     importPlans,
@@ -9,6 +11,7 @@ const {
     importUsers,
     getSampleTemplate
 } = require('../controllers/import.controller');
+const { importTempCollectionExcel } = require('../controllers/tempCollectionImport.controller');
 
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkAnyPermission = require('../middlewares/checkAnyPermission');
@@ -75,6 +78,9 @@ module.exports = (prisma) => {
     router.post('/olts', checkAnyPermission(['olt_create', 'olts_create', 'olt_manage', 'olts_manage', 'devices_manage', 'settings_manage', 'admin', 'administrator']), importOlts);
     router.post('/olt', checkAnyPermission(['olt_create', 'olts_create', 'olt_manage', 'olts_manage', 'devices_manage', 'settings_manage', 'admin', 'administrator']), importOlts);
     router.post('/users', checkAnyPermission(['users_create', 'user_create', 'users_manage', 'user_manage', 'settings_manage', 'admin', 'administrator']), importUsers);
+
+    // Temporary collection Excel import (skips same plan + expiry, updates billing + RADIUS)
+    router.post('/temp-collection-excel', checkAnyPermission(['billing_create', 'billing_update', 'customers_manage', 'settings_manage', 'admin', 'administrator']), upload.single('file'), importTempCollectionExcel);
 
     return router;
 };

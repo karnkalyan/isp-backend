@@ -30,12 +30,12 @@ async function validateAndDeductWalletForRecharge(tx, {
   const numericIspId = Number(ispId);
   let resolvedSubBranchId = customer?.subBranchId || customer?.lead?.subBranchId || null;
   if (!resolvedSubBranchId && customer?.leadId) {
-    const leadRows = await tx.$queryRawUnsafe(
-      'SELECT subBranchId FROM `leads` WHERE id = ? LIMIT 1',
-      Number(customer.leadId)
-    );
-    if (leadRows?.[0]?.subBranchId) {
-      resolvedSubBranchId = Number(leadRows[0].subBranchId);
+    const leadRecord = await tx.lead.findUnique({
+      where: { id: Number(customer.leadId) },
+      select: { subBranchId: true }
+    });
+    if (leadRecord?.subBranchId) {
+      resolvedSubBranchId = Number(leadRecord.subBranchId);
     }
   }
   const effectiveBranchId = resolvedSubBranchId

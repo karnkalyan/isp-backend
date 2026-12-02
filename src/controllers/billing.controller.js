@@ -169,10 +169,20 @@ async function extendSubscription(req, res, next) {
                     isDeleted: false,
                     ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
                 },
-                include: { connectionUsers: true }
+                include: {
+                    connectionUsers: true,
+                    lead: { select: { interestedPackageId: true } },
+                    orders: { where: { isDeleted: false }, orderBy: { id: 'desc' }, take: 1, select: { package: true } }
+                }
             });
             if (!customerRecord) return res.status(404).json({ error: 'Customer not found' });
-            const pkgId = customerRecord.subscribedPkgId || customerRecord.assignedPkg;
+            let pkgId =
+                customerRecord.subscribedPkgId ||
+                customerRecord.packagePriceId ||
+                customerRecord.assignedPkg ||
+                customerRecord.lead?.interestedPackageId ||
+                customerRecord.orders?.[0]?.package ||
+                null;
             if (!pkgId) {
                 return res.status(400).json({ error: 'Customer has no subscribed package assigned' });
             }
@@ -189,6 +199,12 @@ async function extendSubscription(req, res, next) {
                 },
                 include: { customer: { include: { connectionUsers: true } } }
             });
+            if (!customerRecord.subscribedPkgId) {
+                await prisma.customer.update({
+                    where: { id: customerRecord.id },
+                    data: { subscribedPkgId: Number(pkgId) }
+                }).catch(() => {});
+            }
         }
         if (subscription.isTrial && !isAdmin && !canSetExpiry) {
             return res.status(403).json({ error: 'Only an administrator or authorized role can extend a trial subscription.' });
@@ -509,15 +525,17 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
 
         const roundedSubtotal = Math.max(0, Math.round(itemsSubtotal * 100) / 100);
         // When discounts bring subtotal to 0 (e.g. 100% discount), all taxes (TSC & VAT) must also be 0.
-        // When a partial discount reduces subtotal below grossPositiveNonTax, scale TSC proportionally.
+        // When a partial discount reduces subtotal below grossPositiveNonTax, scale TSC proportionally and adjust taxableBase.
         if (roundedSubtotal <= 0) {
             tscAmount = 0;
             taxableBase = 0;
         } else if (grossPositiveNonTax > 0 && roundedSubtotal < grossPositiveNonTax) {
+            const rawTsc = tscAmount;
             const scaleRatio = roundedSubtotal / grossPositiveNonTax;
-            tscAmount = Math.round(tscAmount * scaleRatio * 100) / 100;
+            tscAmount = Math.round(rawTsc * scaleRatio * 100) / 100;
+            taxableBase = Math.max(0, taxableBase - (rawTsc - tscAmount));
         }
-        const vatAmount = roundedSubtotal > 0 ? Math.max(0, taxableBase) * 0.13 : 0;
+        const vatAmount = roundedSubtotal > 0 ? Math.round(Math.max(0, taxableBase) * 0.13 * 100) / 100 : 0;
         const recalculatedTax = roundedSubtotal > 0
             ? Math.max(0, Math.round((tscAmount + vatAmount) * 100) / 100)
             : 0;
@@ -1749,12 +1767,14 @@ async function renewSubscription(req, res, next) {
         const pkgPrice = await prisma.packagePrice.findUnique({
             where: { id: Number(packageId) },
             include: {
-                packagePlanDetails: { select: { planName: true } },
+                packagePlanDetails: { select: { planName: true, isActive: true, onlyRenewal: true } },
                 oneTimeCharges: { where: { isDeleted: false, isRenewal: true } }
             }
         });
 
         if (!pkgPrice || pkgPrice.isDeleted || !pkgPrice.isActive || pkgPrice.ispId !== req.ispId) return res.status(404).json({ error: 'Package Price not found' });
+        if (pkgPrice.packagePlanDetails?.isActive === false) return res.status(400).json({ error: 'Selected internet plan is inactive and cannot be renewed.' });
+        if (pkgPrice.packagePlanDetails?.onlyRenewal === false) return res.status(400).json({ error: 'Renewal is disabled (Allow Renew = No) for this internet plan.' });
 
         const customer = await prisma.customer.findFirst({
             where: { 
