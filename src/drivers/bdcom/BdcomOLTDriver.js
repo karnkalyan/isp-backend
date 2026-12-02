@@ -77,256 +77,183 @@ class BdcomOLTDriver {
     async getOntInfoWithOptical() {
         return this.runSession(async (send) => {
             const serviceBoardType = await this.serviceBoardType();
-
-            if (serviceBoardType !== 'epon') {
-                throw new Error('This parser currently supports BDCOM EPON only');
-            }
-
-            const rawInfo = await send(`show ${serviceBoardType} onu-information detail`);
-            const rawActive = await send(`show ${serviceBoardType} active-onu`);
-            const rawInactive = await send(`show ${serviceBoardType} inactive-onu`);
-
-            console.log('RAW ONU OUTPUT:', rawInfo);
-            console.log('RAW ACTIVE OUTPUT:', rawActive);
-            console.log('RAW INACTIVE OUTPUT:', rawInactive);
-
-            const onuList = this.parseOntTable(rawInfo);
-            const activeMap = this.parseActiveOnu(rawActive);
-            const inactiveMap = this.parseInactiveOnu(rawInactive);
+            const { onuList, activeMap, inactiveMap } = await this._fetchBoardState(send, serviceBoardType);
 
             const interfaces = [...new Set(onuList.map(o => o.interface).filter(Boolean))];
             const opticalMap = {};
-            const onuCtcOpticalMap = {};
+            const onuOpticalMap = {};
 
             for (const intf of interfaces) {
-                const match = intf.match(/^EPON(\d+)\/(\d+)$/i);
-                if (!match) continue;
-
-                const frame = match[1];
-                const port = match[2];
-
-                try {
-                    const rawOptical = await send(`show ${serviceBoardType} optical-transceiver-diagnosis interface epon ${frame}/${port}`);
-                    opticalMap[intf.toUpperCase()] = this.parseOpticalPort(rawOptical);
-                } catch (e) {
-                    console.log(`Optical fetch failed for ${intf}:`, e.message);
-                    opticalMap[intf.toUpperCase()] = {
-                        olt: {
-                            interface: intf.toUpperCase(),
-                            temperature: null,
-                            voltage: null,
-                            current: null,
-                            tx_power: null
-                        },
-                        onus: {}
-                    };
-                }
-
-                try {
-                    const rawOnuCtcOptical = await send(`show ${serviceBoardType} onu-ctc-optical-transceiver-diagnosis interface epon ${frame}/${port}`);
-                    onuCtcOpticalMap[intf.toUpperCase()] = this.parseOnuCtcOpticalPort(rawOnuCtcOptical);
-                } catch (e) {
-                    console.log(`ONU CTC optical fetch failed for ${intf}:`, e.message);
-                    onuCtcOpticalMap[intf.toUpperCase()] = {};
-                }
+                const { optical, onuOptical } = await this._fetchInterfaceOptical(send, intf);
+                opticalMap[intf.toUpperCase()] = optical;
+                onuOpticalMap[intf.toUpperCase()] = onuOptical;
             }
 
-            return onuList.map((onu) => {
-                const key = (onu.full_name || '').toUpperCase();
-                const intf = (onu.interface || '').toUpperCase();
-
-                const active = activeMap[key] || null;
-                const inactive = inactiveMap[key] || null;
-                const optical = opticalMap[intf] || { olt: {}, onus: {} };
-                const onuOptical = optical.onus[key] || {};
-                const onuCtcOptical = (onuCtcOpticalMap[intf] || {})[key] || {};
-
-                let run_state = 'unknown';
-                const lowerStatus = (onu.status || '').toLowerCase();
-                if (['auto-configured', 'authenticated', 'registered', 'online', 'active', 'binding', 'ready'].includes(lowerStatus) || active) {
-                    run_state = 'online';
-                } else if (['deregistered', 'lost', 'power-off', 'wire-down'].includes(lowerStatus)) {
-                    run_state = 'offline';
-                }
-
-                return {
-                    ...onu,
-                    control_flag: onu.bind_type ? 'active' : 'inactive',
-                    run_state,
-                    config_state: run_state === 'online' ? 'normal' : 'initial',
-                    match_state: run_state === 'online' ? 'match' : 'initial',
-                    protect_side: 'no',
-
-                    oam_status: active?.oam_status || null,
-                    distance: active?.distance ?? null,
-                    rtt: active?.rtt ?? null,
-                    alive_time: active?.alive_time || null,
-                    absent_time: inactive?.absent_time || null,
-
-                    last_reg_time: active?.last_reg_time || inactive?.last_reg_time || null,
-                    last_dereg_time: active?.last_dereg_time || inactive?.last_dereg_time || null,
-                    last_dereg_reason: active?.last_dereg_reason || inactive?.last_dereg_reason || onu.dereg_reason || null,
-
-                    offline_reason: run_state === 'offline'
-                        ? (active?.last_dereg_reason || inactive?.last_dereg_reason || onu.dereg_reason || null)
-                        : null,
-
-                    rx_power: onuCtcOptical.rx_power ?? onuOptical.rx_power ?? null,
-                    tx_power: onuCtcOptical.tx_power ?? null,
-                    temperature: onuCtcOptical.temperature ?? null,
-                    voltage: onuCtcOptical.voltage ?? null,
-                    current: onuCtcOptical.current ?? null,
-
-                    olt_temperature: optical.olt?.temperature ?? null,
-                    olt_voltage: optical.olt?.voltage ?? null,
-                    olt_current: optical.olt?.current ?? null,
-                    olt_tx_power: optical.olt?.tx_power ?? null,
-
-                    optical_diagnostics: {
-                        rx_power: onuCtcOptical.rx_power ?? onuOptical.rx_power ?? null,
-                        tx_power: onuCtcOptical.tx_power ?? null,
-                        temperature: onuCtcOptical.temperature ?? null,
-                        voltage: onuCtcOptical.voltage ?? null,
-                        current: onuCtcOptical.current ?? null,
-                        olt_temperature: optical.olt?.temperature ?? null,
-                        olt_voltage: optical.olt?.voltage ?? null,
-                        olt_current: optical.olt?.current ?? null,
-                        olt_tx_power: optical.olt?.tx_power ?? null
-                    }
-                };
-            });
+            return onuList.map((onu) => this._buildOntRecord(onu, activeMap, inactiveMap, opticalMap, onuOpticalMap));
         });
     }
 
-    async getOntInfoBySN(serial) {
+    async _fetchBoardState(send, serviceBoardType) {
+        const infoCmd = serviceBoardType === 'gpon'
+            ? 'show gpon onu-information'
+            : `show ${serviceBoardType} onu-information detail`;
+        const rawInfo = await send(infoCmd, 2500);
+        const rawActive = await send(`show ${serviceBoardType} active-onu`, 2500);
+        const rawInactive = await send(`show ${serviceBoardType} inactive-onu`, 2500);
+
+        return {
+            onuList: this.parseOntTable(rawInfo),
+            activeMap: this.parseActiveOnu(rawActive),
+            inactiveMap: this.parseInactiveOnu(rawInactive)
+        };
+    }
+
+    async _fetchInterfaceOptical(send, intf) {
+        const upperIntf = String(intf || '').toUpperCase();
+        const emptyOptical = {
+            olt: { interface: upperIntf, temperature: null, voltage: null, current: null, tx_power: null },
+            onus: {}
+        };
+        const match = upperIntf.match(/^(EPON|GPON)(\d+)\/(\d+)$/i);
+        if (!match) return { optical: emptyOptical, onuOptical: {} };
+
+        const board = match[1].toLowerCase();
+        const frame = match[2];
+        const port = match[3];
+        let optical = emptyOptical;
+        let onuOptical = {};
+
+        try {
+            const rawOptical = await send(`show ${board} optical-transceiver-diagnosis interface ${board} ${frame}/${port}`, 3000);
+            optical = this.parseOpticalPort(rawOptical);
+        } catch (e) {
+            console.log(`Optical fetch failed for ${intf}:`, e.message);
+        }
+
+        try {
+            if (board === 'gpon') {
+                const rawOnuOptical = await send(`show gpon onu-optical-transceiver-diagnosis interface gpon ${frame}/${port}`, 3500);
+                onuOptical = this.parseGponOnuOpticalPort(rawOnuOptical);
+            } else {
+                const rawOnuCtcOptical = await send(`show ${board} onu-ctc-optical-transceiver-diagnosis interface ${board} ${frame}/${port}`, 2500);
+                onuOptical = this.parseOnuCtcOpticalPort(rawOnuCtcOptical);
+            }
+        } catch (e) {
+            console.log(`ONU optical fetch failed for ${intf}:`, e.message);
+        }
+
+        return { optical, onuOptical };
+    }
+
+    _buildOntRecord(onu, activeMap, inactiveMap, opticalMap, onuOpticalMap) {
+        const key = (onu.full_name || '').toUpperCase();
+        const intf = (onu.interface || '').toUpperCase();
+
+        const active = activeMap[key] || null;
+        const inactive = inactiveMap[key] || null;
+        const optical = opticalMap[intf] || { olt: {}, onus: {} };
+        const onuOptical = optical.onus[key] || {};
+        const onuDetailOptical = (onuOpticalMap[intf] || {})[key] || {};
+
+        let run_state = 'unknown';
+        const lowerStatus = (onu.status || '').toLowerCase();
+        if (['auto-configured', 'authenticated', 'registered', 'online', 'active', 'binding', 'ready'].includes(lowerStatus) || active) {
+            run_state = 'online';
+        } else if (['deregistered', 'lost', 'power-off', 'wire-down', 'off-line', 'offline', 'inactive'].includes(lowerStatus)) {
+            run_state = 'offline';
+        }
+
+        const rx_power = onuDetailOptical.rx_power ?? onuOptical.rx_power ?? null;
+        const tx_power = onuDetailOptical.tx_power ?? null;
+        const temperature = onuDetailOptical.temperature ?? null;
+        const voltage = onuDetailOptical.voltage ?? null;
+        const current = onuDetailOptical.current ?? null;
+        const olt_temperature = optical.olt?.temperature ?? null;
+        const olt_voltage = optical.olt?.voltage ?? null;
+        const olt_current = optical.olt?.current ?? null;
+        const olt_tx_power = optical.olt?.tx_power ?? null;
+
+        return {
+            ...onu,
+            control_flag: (onu.bind_type || lowerStatus === 'active' || lowerStatus === 'off-line') ? 'active' : 'inactive',
+            run_state,
+            config_state: run_state === 'online' ? 'normal' : 'initial',
+            match_state: run_state === 'online' ? 'match' : 'initial',
+            protect_side: 'no',
+
+            oam_status: active?.oam_status || null,
+            distance: active?.distance ?? null,
+            rtt: active?.rtt ?? null,
+            alive_time: active?.alive_time || null,
+            absent_time: inactive?.absent_time || null,
+
+            last_reg_time: active?.last_reg_time || inactive?.last_reg_time || onu.active_time || null,
+            last_dereg_time: active?.last_dereg_time || inactive?.last_dereg_time || null,
+            last_dereg_reason: active?.last_dereg_reason || inactive?.last_dereg_reason || onu.dereg_reason || null,
+
+            offline_reason: run_state === 'offline'
+                ? (active?.last_dereg_reason || inactive?.last_dereg_reason || onu.dereg_reason || null)
+                : null,
+
+            rx_power,
+            tx_power,
+            temperature,
+            voltage,
+            current,
+
+            olt_temperature,
+            olt_voltage,
+            olt_current,
+            olt_tx_power,
+
+            optical_diagnostics: {
+                rx_power,
+                tx_power,
+                temperature,
+                voltage,
+                current,
+                olt_temperature,
+                olt_voltage,
+                olt_current,
+                olt_tx_power
+            }
+        };
+    }
+
+    async getOntInfoBySN(serialInput) {
+        const serial = (serialInput && typeof serialInput === 'object') ? serialInput.serial : serialInput;
         return this.runSession(async (send) => {
             const serviceBoardType = await this.serviceBoardType();
-
-            if (serviceBoardType !== 'epon') {
-                throw new Error('This parser currently supports BDCOM EPON only');
-            }
-
-            const formattedMac = this._formatMac(serial).toLowerCase();
-            const rawSerial = String(serial || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-
-            const rawInfo = await send(`show ${serviceBoardType} onu-information detail`);
-            const rawActive = await send(`show ${serviceBoardType} active-onu`);
-            const rawInactive = await send(`show ${serviceBoardType} inactive-onu`);
-
-            const onuList = this.parseOntTable(rawInfo);
-            const activeMap = this.parseActiveOnu(rawActive);
-            const inactiveMap = this.parseInactiveOnu(rawInactive);
+            const targetCandidates = this._normalizeSerialCandidates(serial);
+            const { onuList, activeMap, inactiveMap } = await this._fetchBoardState(send, serviceBoardType);
 
             const onu = onuList.find(item => {
-                const itemMac = (item.mac_address || item.sn || '').toLowerCase();
-                const itemRaw = itemMac.replace(/[^0-9a-fA-F]/g, '');
-                return itemMac === formattedMac || itemRaw === rawSerial;
+                const itemCandidates = [
+                    ...this._normalizeSerialCandidates(item.sn),
+                    ...this._normalizeSerialCandidates(item.mac_address)
+                ];
+                return itemCandidates.some(c => targetCandidates.includes(c));
             });
 
             if (!onu) return null;
 
-            let optical = {
-                olt: {
-                    interface: onu.interface,
-                    temperature: null,
-                    voltage: null,
-                    current: null,
-                    tx_power: null
-                },
-                onus: {}
-            };
-
-            let onuCtcOpticalMap = {};
-
-            const match = (onu.interface || '').match(/^EPON(\d+)\/(\d+)$/i);
-            if (match) {
-                const frame = match[1];
-                const port = match[2];
-
-                try {
-                    const rawOptical = await send(`show ${serviceBoardType} optical-transceiver-diagnosis interface epon ${frame}/${port}`);
-                    optical = this.parseOpticalPort(rawOptical);
-                } catch (e) {
-                    console.log('Error getting optical info:', e.message);
-                }
-
-                try {
-                    const rawOnuCtcOptical = await send(`show ${serviceBoardType} onu-ctc-optical-transceiver-diagnosis interface epon ${frame}/${port}`);
-                    onuCtcOpticalMap = this.parseOnuCtcOpticalPort(rawOnuCtcOptical);
-                } catch (e) {
-                    console.log('Error getting ONU CTC optical info:', e.message);
-                }
-            }
-
-            const active = activeMap[(onu.full_name || '').toUpperCase()] || null;
-            const inactive = inactiveMap[(onu.full_name || '').toUpperCase()] || null;
-            const onuOptical = optical.onus[(onu.full_name || '').toUpperCase()] || {};
-            const onuCtcOptical = onuCtcOpticalMap[(onu.full_name || '').toUpperCase()] || {};
-
-            let run_state = 'unknown';
-            if ((onu.status || '').toLowerCase() === 'auto-configured') {
-                run_state = 'online';
-            } else if (['deregistered', 'lost'].includes((onu.status || '').toLowerCase())) {
-                run_state = 'offline';
-            }
-
-            return {
-                ...onu,
-                control_flag: onu.bind_type ? 'active' : 'inactive',
-                run_state,
-                config_state: run_state === 'online' ? 'normal' : 'initial',
-                match_state: run_state === 'online' ? 'match' : 'initial',
-                protect_side: 'no',
-
-                oam_status: active?.oam_status || null,
-                distance: active?.distance ?? null,
-                rtt: active?.rtt ?? null,
-                alive_time: active?.alive_time || null,
-                absent_time: inactive?.absent_time || null,
-
-                last_reg_time: active?.last_reg_time || inactive?.last_reg_time || null,
-                last_dereg_time: active?.last_dereg_time || inactive?.last_dereg_time || null,
-                last_dereg_reason: active?.last_dereg_reason || inactive?.last_dereg_reason || onu.dereg_reason || null,
-
-                offline_reason: run_state === 'offline'
-                    ? (active?.last_dereg_reason || inactive?.last_dereg_reason || onu.dereg_reason || null)
-                    : null,
-
-                rx_power: onuCtcOptical.rx_power ?? onuOptical.rx_power ?? null,
-                tx_power: onuCtcOptical.tx_power ?? null,
-                temperature: onuCtcOptical.temperature ?? null,
-                voltage: onuCtcOptical.voltage ?? null,
-                current: onuCtcOptical.current ?? null,
-
-                olt_temperature: optical.olt?.temperature ?? null,
-                olt_voltage: optical.olt?.voltage ?? null,
-                olt_current: optical.olt?.current ?? null,
-                olt_tx_power: optical.olt?.tx_power ?? null,
-
-                service_ports: [],
-                optical_diagnostics: {
-                    rx_power: onuCtcOptical.rx_power ?? onuOptical.rx_power ?? null,
-                    tx_power: onuCtcOptical.tx_power ?? null,
-                    temperature: onuCtcOptical.temperature ?? null,
-                    voltage: onuCtcOptical.voltage ?? null,
-                    current: onuCtcOptical.current ?? null,
-                    olt_temperature: optical.olt?.temperature ?? null,
-                    olt_voltage: optical.olt?.voltage ?? null,
-                    olt_current: optical.olt?.current ?? null,
-                    olt_tx_power: optical.olt?.tx_power ?? null
-                }
-            };
+            const intf = (onu.interface || '').toUpperCase();
+            const { optical, onuOptical } = await this._fetchInterfaceOptical(send, intf);
+            const record = this._buildOntRecord(onu, activeMap, inactiveMap, { [intf]: optical }, { [intf]: onuOptical });
+            return { ...record, service_ports: [] };
         });
     }
 
     async autofindall(slot) {
         return this.runSession(async (send) => {
             const serviceBoardType = await this.serviceBoardType(slot);
-            const cmd = `show ${serviceBoardType} rejected-onu`;
+            const cmd = serviceBoardType === 'gpon'
+                ? 'show gpon onu-rejected-information'
+                : `show ${serviceBoardType} rejected-onu`;
             console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll | board=${serviceBoardType} | slot=${slot ?? 'all'} | cmd="${cmd}"`);
             let raw = await send(cmd);
-            if (serviceBoardType === 'gpon' && (/unknown command|invalid input|incomplete command/i.test(raw || '') || !String(raw || '').trim())) {
-                const fallbackCmd = `show gpon onu-rejected`;
+            if (serviceBoardType === 'gpon' && /unknown command|invalid input|incomplete command/i.test(raw || '')) {
+                const fallbackCmd = 'show gpon rejected-onu';
                 console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll fallback cmd="${fallbackCmd}"`);
                 raw = await send(fallbackCmd);
             }
@@ -340,11 +267,13 @@ class BdcomOLTDriver {
     async autofind(frame, slot, port) {
         return this.runSession(async (send) => {
             const serviceBoardType = await this.serviceBoardType(slot);
-            const cmd = `show ${serviceBoardType} rejected-onu interface ${serviceBoardType} ${slot}/${port}`;
+            const cmd = serviceBoardType === 'gpon'
+                ? `show gpon onu-rejected-information interface gpon ${slot}/${port}`
+                : `show ${serviceBoardType} rejected-onu interface ${serviceBoardType} ${slot}/${port}`;
             console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFind | board=${serviceBoardType} | interface=${frame}/${slot}/${port} | cmd="${cmd}"`);
             let raw = await send(cmd);
-            if (serviceBoardType === 'gpon' && (/unknown command|invalid input|incomplete command/i.test(raw || '') || !String(raw || '').trim())) {
-                const fallbackCmd = `show gpon rejected-onu`;
+            if (serviceBoardType === 'gpon' && /unknown command|invalid input|incomplete command/i.test(raw || '')) {
+                const fallbackCmd = 'show gpon onu-rejected-information';
                 console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFind fallback cmd="${fallbackCmd}"`);
                 raw = await send(fallbackCmd);
             }
@@ -386,12 +315,13 @@ class BdcomOLTDriver {
         return this.runSession(async (send) => {
             const processLogs = { ont_deletion: "" };
             const serviceBoardType = await this.serviceBoardType(slot);
+            const registerParam = serviceBoardType === 'epon' ? 'mac' : 'sn';
             const formattedSerial = (serviceBoardType === 'epon')
                 ? this._formatMac(serial)
                 : serial;
 
             await send(`interface ${serviceBoardType} ${slot}/${port}`);
-            const deleteOutput = await send(`no ${serviceBoardType} bind-onu mac ${formattedSerial}`);
+            const deleteOutput = await send(`no ${serviceBoardType} bind-onu ${registerParam} ${formattedSerial}`);
             processLogs.ont_deletion = deleteOutput.trim();
 
             await send('quit');
@@ -422,13 +352,47 @@ class BdcomOLTDriver {
         return String(text || '')
             .replace(/\r/g, '')
             .replace(/\x1B\[[0-9;]*[A-Za-z]/g, '')
-            .replace(/[^\x20-\x7E\n]/g, '');
+            .replace(/[^\x20-\x7E\n]/g, '')
+            .replace(/\s*[A-Za-z0-9_.-]+(?:_config(?:_(?:gpon|epon)\S*)?)?[>#]\s*$/gm, '');
+    }
+
+    _normalizeSerialCandidates(serial) {
+        const raw = String(serial || '').trim().toLowerCase();
+        if (!raw) return [];
+        const candidates = new Set([raw]);
+        const alnum = raw.replace(/[^0-9a-z]/g, '');
+        if (alnum) candidates.add(alnum);
+
+        // EPON MAC format
+        const formattedMac = this._formatMac(raw);
+        if (formattedMac) candidates.add(formattedMac.toLowerCase());
+
+        // GPON 16-hex SN (e.g. 48575443455f949a) -> Vendor:Suffix (hwtc:455f949a)
+        if (/^[0-9a-f]{16}$/.test(alnum)) {
+            let vendor = '';
+            for (let i = 0; i < 8; i += 2) {
+                vendor += String.fromCharCode(parseInt(alnum.slice(i, i + 2), 16));
+            }
+            const suffix = alnum.slice(8);
+            candidates.add(`${vendor.toLowerCase()}:${suffix}`);
+            candidates.add(`${vendor.toLowerCase()}${suffix}`);
+        }
+
+        // GPON Vendor:Suffix (e.g. hwtc:455f949a or hwtc455f949a) -> 16-hex SN
+        const vendorMatch = alnum.match(/^([a-z]{4})([0-9a-f]{8})$/);
+        if (vendorMatch) {
+            const hexVendor = vendorMatch[1].toUpperCase().split('').map(c => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+            candidates.add(`${hexVendor}${vendorMatch[2]}`.toLowerCase());
+        }
+
+        return [...candidates];
     }
 
     _mergeWrappedRows(text, rowStartRegex) {
         const lines = this._normalizeOutput(text).split('\n');
         const merged = [];
         let current = '';
+        let prevEndedAtWrap = false;
 
         for (const rawLine of lines) {
             const line = rawLine.trimRight();
@@ -439,6 +403,9 @@ class BdcomOLTDriver {
                 line.includes('IntfName') ||
                 line.includes('--------') ||
                 line.startsWith('Bind Flag:') ||
+                line.startsWith('Status   Config Status') ||
+                line.startsWith('Time       Deactive Reason') ||
+                line.startsWith('ive Duration Distance') ||
                 line.startsWith('lS -') ||
                 line.startsWith('fS -') ||
                 line.startsWith('HO-')
@@ -448,6 +415,7 @@ class BdcomOLTDriver {
                     current = '';
                 }
                 merged.push(line);
+                prevEndedAtWrap = false;
                 continue;
             }
 
@@ -458,11 +426,12 @@ class BdcomOLTDriver {
                 current = line.trim();
             } else {
                 if (current) {
-                    current += ' ' + line.trim();
+                    current += (prevEndedAtWrap ? '' : ' ') + line.trim();
                 } else {
                     merged.push(line.trim());
                 }
             }
+            prevEndedAtWrap = rawLine.length >= 79 && !/\s$/.test(rawLine);
         }
 
         if (current) {
@@ -474,7 +443,7 @@ class BdcomOLTDriver {
 
     _convertInterfaceToFSP(interfaceStr) {
         if (!interfaceStr) return interfaceStr;
-        const match = interfaceStr.match(/EPON(\d+)\/(\d+)/i);
+        const match = interfaceStr.match(/(?:EPON|GPON)(\d+)\/(\d+)/i);
         if (match) {
             const frame = match[1];
             const slot = match[2];
@@ -497,7 +466,7 @@ class BdcomOLTDriver {
 
     parseOntTable(text) {
         const onuList = [];
-        const lines = this._mergeWrappedRows(text, /^EPON\d+\/\d+:\d+/i);
+        const lines = this._mergeWrappedRows(text, /^(?:EPON|GPON)\d+\/\d+:\d+/i);
 
         for (const line of lines) {
             if (!line) continue;
@@ -508,6 +477,40 @@ class BdcomOLTDriver {
                 line.includes('--------') ||
                 line.startsWith('Bind Flag:')
             ) {
+                continue;
+            }
+
+            if (/^GPON\d+\/\d+:\d+/i.test(line)) {
+                const match = line.match(
+                    /^(GPON\d+\/\d+:\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$/i
+                );
+                if (!match) {
+                    console.log('Skipping unparsable GPON ONU row:', line);
+                    continue;
+                }
+
+                const full_name = match[1].toUpperCase();
+                const [interfaceName, ontIdStr] = full_name.split(':');
+                const activeTime = match[8].trim();
+
+                onuList.push({
+                    fsp: this._convertInterfaceToFSP(interfaceName),
+                    interface: interfaceName.toUpperCase(),
+                    full_name,
+                    ont_id: parseInt(ontIdStr, 10),
+                    sn: match[4],
+                    mac_address: match[4].toLowerCase(),
+                    vendor_id: match[2] === 'N/A' ? null : match[2],
+                    model_id: match[3] === 'N/A' ? null : match[3],
+                    loid: match[5] === 'N/A' ? null : match[5],
+                    description: null,
+                    bind_type: 'static(sn)',
+                    bind_details: { type: 'static', method: 'sn', is_static: true, is_dynamic: false, raw: 'sn' },
+                    status: match[6],
+                    config_status: match[7] === 'N/A' ? null : match[7],
+                    active_time: activeTime === 'N/A' ? null : activeTime,
+                    dereg_reason: null
+                });
                 continue;
             }
 
@@ -558,7 +561,7 @@ class BdcomOLTDriver {
 
     parseActiveOnu(text) {
         const result = {};
-        const lines = this._mergeWrappedRows(text, /^EPON\d+\/\d+:\d+/i);
+        const lines = this._mergeWrappedRows(text, /^(?:EPON|GPON)\d+\/\d+:\d+/i);
 
         for (const line of lines) {
             if (!line) continue;
@@ -568,6 +571,32 @@ class BdcomOLTDriver {
                 line.includes('IntfName') ||
                 line.includes('--------')
             ) {
+                continue;
+            }
+
+            if (/^GPON\d+\/\d+:\d+/i.test(line)) {
+                const cleanLine = line.replace(/\s+[A-Za-z0-9._-]+(?:_config(?:_[^\s#>]*)?)?[>#]\s*$/, '');
+                const match = cleanLine.match(
+                    /^(GPON\d+\/\d+:\d+)\s+(\S+)\s+(\S+)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|N\/A)\s+(\S+)\s+([\d.]+|N\/A)$/i
+                );
+                if (!match) {
+                    console.log('Skipping unparsable GPON ACTIVE row:', line);
+                    continue;
+                }
+
+                result[match[1].toUpperCase()] = {
+                    full_name: match[1].toUpperCase(),
+                    sn: match[2],
+                    mac_address: match[2].toLowerCase(),
+                    status: 'active',
+                    oam_status: 'success',
+                    distance: match[6] === 'N/A' ? null : parseFloat(match[6]),
+                    rtt: null,
+                    last_reg_time: match[4] === 'N/A' ? null : match[4],
+                    last_dereg_time: null,
+                    last_dereg_reason: null,
+                    alive_time: match[5] === 'N/A' ? null : match[5]
+                };
                 continue;
             }
 
@@ -601,7 +630,7 @@ class BdcomOLTDriver {
 
     parseInactiveOnu(text) {
         const result = {};
-        const lines = this._mergeWrappedRows(text, /^EPON\d+\/\d+:\d+/i);
+        const lines = this._mergeWrappedRows(text, /^(?:EPON|GPON)\d+\/\d+:\d+/i);
 
         for (const line of lines) {
             if (!line) continue;
@@ -611,6 +640,29 @@ class BdcomOLTDriver {
                 line.includes('IntfName') ||
                 line.includes('--------')
             ) {
+                continue;
+            }
+
+            if (/^GPON\d+\/\d+:\d+/i.test(line)) {
+                const match = line.match(
+                    /^(GPON\d+\/\d+:\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}|N\/A)\s+(.+)$/i
+                );
+                if (!match) {
+                    console.log('Skipping unparsable GPON INACTIVE row:', line);
+                    continue;
+                }
+
+                const deregReason = match[6].trim();
+                result[match[1].toUpperCase()] = {
+                    full_name: match[1].toUpperCase(),
+                    sn: match[2],
+                    mac_address: match[2].toLowerCase(),
+                    status: match[4],
+                    last_reg_time: null,
+                    last_dereg_time: match[5] === 'N/A' ? null : match[5],
+                    last_dereg_reason: deregReason === 'N/A' ? null : deregReason,
+                    absent_time: null
+                };
                 continue;
             }
 
@@ -660,24 +712,50 @@ class BdcomOLTDriver {
             if (line.includes('RxPower(dBm)')) continue;
             if (line.includes('-----------')) continue;
 
-            let m = line.match(/^epon(\d+\/\d+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)$/i);
+            let m = line.match(/^(epon|gpon)(\d+\/\d+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)$/i);
             if (m) {
                 result.olt = {
-                    interface: `EPON${m[1]}`.toUpperCase(),
-                    temperature: this._toFloat(m[2]),
-                    voltage: this._toFloat(m[3]),
-                    current: this._toFloat(m[4]),
-                    tx_power: this._toFloat(m[5])
+                    interface: `${m[1]}${m[2]}`.toUpperCase(),
+                    temperature: this._toFloat(m[3]),
+                    voltage: this._toFloat(m[4]),
+                    current: this._toFloat(m[5]),
+                    tx_power: this._toFloat(m[6])
                 };
                 continue;
             }
 
-            m = line.match(/^epon(\d+\/\d+:\d+)\s+([-\d.]+)$/i);
+            m = line.match(/^(epon|gpon)(\d+\/\d+:\d+)\s+([-\d.]+)$/i);
             if (m) {
-                result.onus[`EPON${m[1]}`.toUpperCase()] = {
-                    rx_power: this._toFloat(m[2])
+                result.onus[`${m[1]}${m[2]}`.toUpperCase()] = {
+                    rx_power: this._toFloat(m[3])
                 };
             }
+        }
+
+        return result;
+    }
+
+    parseGponOnuOpticalPort(text) {
+        const result = {};
+        const lines = this._normalizeOutput(text).split('\n');
+
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            if (line.includes('IntfName') || line.includes('Temp(degree)') || line.includes('------------')) continue;
+
+            const match = line.match(
+                /^gpon(\d+\/\d+:\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)$/i
+            );
+            if (!match) continue;
+
+            result[`GPON${match[1]}`.toUpperCase()] = {
+                temperature: this._toFloat(match[2]),
+                voltage: this._toFloat(match[3]),
+                current: this._toFloat(match[4]),
+                rx_power: this._toFloat(match[5]),
+                tx_power: this._toFloat(match[6])
+            };
         }
 
         return result;
