@@ -3602,28 +3602,42 @@ async function getCustomerById(req, res, next) {
 async function getCustomerByPhoneNumber(req, res, next) {
   try {
     const { phoneNumber } = req.body;
-    if (!phoneNumber) return res.status(400).json({ error: "Phone number is required" });
-
-    const cleanPhoneNumber = phoneNumber
-      .replace(/^\+977/, '')
-      .replace(/^977/, '')
-      .replace(/\D/g, '');
-
-    if (cleanPhoneNumber.length < 10) {
-      return res.status(400).json({ error: "Invalid phone number format" });
+    if (!phoneNumber || !String(phoneNumber).trim()) {
+      return res.status(400).json({ error: "Phone number is required" });
     }
+
+    const rawDigits = String(phoneNumber).replace(/\D/g, '');
+    // Strip international (00977 / 977) and domestic trunk (0) prefixes to normalize landlines & mobiles
+    let cleanPhoneNumber = rawDigits.replace(/^00977/, '').replace(/^977/, '');
+    if (cleanPhoneNumber.startsWith('0') && cleanPhoneNumber.length >= 8) {
+      cleanPhoneNumber = cleanPhoneNumber.slice(1);
+    }
+
+    // Internal PBX extensions (< 7 digits) or non-numeric caller IDs should not throw 400
+    if (cleanPhoneNumber.length < 7) {
+      return res.status(404).json({
+        error: "Customer not found",
+        message: `No customer found with phone number: ${phoneNumber}`
+      });
+    }
+
+    const candidates = [...new Set([
+      cleanPhoneNumber,
+      `0${cleanPhoneNumber}`,
+      `+977${cleanPhoneNumber}`,
+      `977${cleanPhoneNumber}`,
+      rawDigits,
+      ...(cleanPhoneNumber.length > 10 ? [cleanPhoneNumber.slice(-10)] : []),
+      ...(cleanPhoneNumber.length > 9 ? [cleanPhoneNumber.slice(-9)] : [])
+    ].filter(c => c && c.length >= 7))];
 
     const customer = await req.prisma.customer.findFirst({
       where: {
         lead: {
-          OR: [
-            { phoneNumber: { contains: cleanPhoneNumber } },
-            { phoneNumber: { contains: `+977${cleanPhoneNumber}` } },
-            { phoneNumber: { contains: `977${cleanPhoneNumber}` } },
-            { secondaryContactNumber: { contains: cleanPhoneNumber } },
-            { secondaryContactNumber: { contains: `+977${cleanPhoneNumber}` } },
-            { secondaryContactNumber: { contains: `977${cleanPhoneNumber}` } }
-          ]
+          OR: candidates.flatMap((val) => ([
+            { phoneNumber: { contains: val } },
+            { secondaryContactNumber: { contains: val } }
+          ]))
         },
         isDeleted: false,
         ispId: req.ispId
