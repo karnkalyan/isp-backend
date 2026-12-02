@@ -1655,6 +1655,7 @@ async function payOrder(req, res, next) {
                 : await validateAndDeductWalletForRecharge(tx, {
                     ispId: req.ispId,
                     customer,
+                    selectedBranchId: req.selectedBranchId || req.branchId || null,
                     amount: Number(order.totalAmount || 0),
                     paymentMethod: payMethodCode,
                     referenceNumber: hasInvoiceId ? invoiceId.toString() : (order.invoiceId || `ORD-${order.id}`),
@@ -1989,6 +1990,7 @@ async function renewSubscription(req, res, next) {
                 walletDeduction = await validateAndDeductWalletForRecharge(tx, {
                     ispId: req.ispId,
                     customer,
+                    selectedBranchId: req.selectedBranchId || req.branchId || null,
                     amount: finalOrderTotal,
                     paymentMethod: isCredit ? 'CREDIT' : (paymentMethod?.code || 'CASH'),
                     referenceNumber: isCredit
@@ -3083,6 +3085,7 @@ async function createCustomInvoice(req, res, next) {
                 walletDeduction = await validateAndDeductWalletForRecharge(tx, {
                     ispId: req.ispId,
                     customer,
+                    selectedBranchId: req.selectedBranchId || req.branchId || null,
                     amount: totalAmount,
                     paymentMethod: isCredit ? 'CREDIT' : (paymentMethod?.code || 'CASH'),
                     referenceNumber: isCredit
