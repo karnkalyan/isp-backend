@@ -54,7 +54,7 @@ async function resolveFiscalYearId(prisma, ispId) {
 }
 
 async function resolveNepalPayMethodId(prisma, ispId) {
-  const existing = await prisma.paymentMethod.findFirst({
+  const existing = await prisma.billingPaymentMethod.findFirst({
     where: {
       ispId: Number(ispId),
       isDeleted: false,
@@ -93,22 +93,21 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef = null, 
 
   if (completedOrderId) {
     // Pay existing unpaid order
-    const order = await prisma.order.findUnique({ where: { id: completedOrderId } });
+    const order = await prisma.customerOrderManagement.findUnique({ where: { id: completedOrderId } });
     if (order && !order.isPaid) {
-      await prisma.order.update({
+      await prisma.customerOrderManagement.update({
         where: { id: completedOrderId },
         data: {
           isPaid: true,
           paymentId: paymentRef || txnRow.traceId,
           paymentMethodId: paymentMethodId || order.paymentMethodId,
-          paymentStatus: 'paid',
           updatedAt: new Date()
         }
       });
     }
   } else {
     // Renewal / Package payment
-    const pkgId = txnRow.packagePriceId ? Number(txnRow.packagePriceId) : (customer.subscribedPkgId || customer.packagePriceId);
+    const pkgId = txnRow.packagePriceId ? Number(txnRow.packagePriceId) : (customer.subscribedPkgId || customer.assignedPkg);
     const pkgPrice = pkgId
       ? await prisma.packagePrice.findUnique({
           where: { id: pkgId },
@@ -125,33 +124,31 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef = null, 
       const { newEndDate, deductedGraceDays } = calculateExpiryWithGraceDeduction(
         baseStart,
         pkgPrice.packageDuration || '1 month',
-        currentSub?.graceDays || 0,
+        currentSub?.graceDaysBalance || 0,
         now
       );
 
       const fiscalYearId = await resolveFiscalYearId(prisma, ispId);
       const planTitle = pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName || 'Internet Package';
-      const order = await prisma.order.create({
+      const order = await prisma.customerOrderManagement.create({
         data: {
           ispId,
           customerId,
           package: pkgPrice.id,
           fiscalYearId: fiscalYearId || undefined,
           totalAmount: amount,
-          discountAmount: 0,
           isPaid: true,
+          isActive: true,
           paymentId: paymentRef || txnRow.traceId,
           paymentMethodId: paymentMethodId || undefined,
-          paymentStatus: 'paid',
           orderDate: now,
           packageStart: baseStart,
           packageEnd: newEndDate,
           items: {
             create: [
               {
-                itemName: `${planTitle} (${pkgPrice.packageDuration || '1 Month'}) - NEPALPAY QR`,
-                referenceId: pkgPrice.referenceId || `NPQR-${pkgPrice.id}`,
-                quantity: 1,
+                itemName: `Internet (${planTitle} - ${pkgPrice.packageDuration || '1 Month'})`,
+                referenceId: pkgPrice.referenceId || 'INT-INT',
                 itemPrice: amount
               }
             ]
@@ -164,27 +161,24 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef = null, 
         await prisma.customerSubscription.update({
           where: { id: currentSub.id },
           data: {
-            packagePriceId: pkgPrice.id,
+            package: pkgPrice.id,
             planStart: baseStart,
             planEnd: newEndDate,
             isActive: true,
             isTrial: false,
-            isGrace: false,
-            graceDays: Math.max(0, Number(currentSub.graceDays || 0) - Number(deductedGraceDays || 0)),
-            status: 'ACTIVE',
-            updatedAt: now
+            graceDaysBalance: Math.max(0, Number(currentSub.graceDaysBalance || 0) - Number(deductedGraceDays || 0))
           }
         });
       } else {
         await prisma.customerSubscription.create({
           data: {
             customerId,
-            packagePriceId: pkgPrice.id,
+            package: pkgPrice.id,
             planStart: baseStart,
             planEnd: newEndDate,
             isActive: true,
             isTrial: false,
-            status: 'ACTIVE'
+            isInvoicing: true
           }
         });
       }
@@ -194,7 +188,6 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef = null, 
         data: {
           status: 'ACTIVE',
           subscribedPkgId: pkgPrice.id,
-          packagePriceId: pkgPrice.id,
           isRechargeable: true
         }
       });
@@ -265,7 +258,7 @@ async function generateDynamicQr(req, res) {
     let resolvedDesc = description || '';
 
     if (resolvedOrderId) {
-      const order = await prisma.order.findFirst({
+      const order = await prisma.customerOrderManagement.findFirst({
         where: { id: resolvedOrderId, customerId, ispId, isDeleted: false }
       });
       if (!order) {

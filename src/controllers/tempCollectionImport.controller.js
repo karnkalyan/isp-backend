@@ -66,7 +66,7 @@ async function importTempCollectionExcel(req, res) {
         where: { ispId, isDeleted: false },
         include: { packagePlanDetails: { select: { id: true, planName: true } } }
       }),
-      prisma.paymentMethod.findMany({
+      prisma.billingPaymentMethod.findMany({
         where: { ispId, isDeleted: false }
       }),
       prisma.fiscalYear.findFirst({
