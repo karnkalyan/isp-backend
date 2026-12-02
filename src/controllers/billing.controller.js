@@ -1767,14 +1767,14 @@ async function renewSubscription(req, res, next) {
         const pkgPrice = await prisma.packagePrice.findUnique({
             where: { id: Number(packageId) },
             include: {
-                packagePlanDetails: { select: { planName: true, isActive: true, onlyRenewal: true } },
+                packagePlanDetails: { select: { planName: true, isActive: true, allowRenew: true } },
                 oneTimeCharges: { where: { isDeleted: false, isRenewal: true } }
             }
         });
 
         if (!pkgPrice || pkgPrice.isDeleted || !pkgPrice.isActive || pkgPrice.ispId !== req.ispId) return res.status(404).json({ error: 'Package Price not found' });
         if (pkgPrice.packagePlanDetails?.isActive === false) return res.status(400).json({ error: 'Selected internet plan is inactive and cannot be renewed.' });
-        if (pkgPrice.packagePlanDetails?.onlyRenewal === false) return res.status(400).json({ error: 'Renewal is disabled (Allow Renew = No) for this internet plan.' });
+        if (pkgPrice.packagePlanDetails?.allowRenew === false) return res.status(400).json({ error: 'Renewal is disabled (Allow Renew = No) for this internet plan.' });
 
         const customer = await prisma.customer.findFirst({
             where: { 

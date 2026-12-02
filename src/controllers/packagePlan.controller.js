@@ -321,7 +321,7 @@ async function updatePackagePlan(req, res, next) {
       'isPopular', 'description', 'deviceLimit', 'isActive',
       'nasType', 'service', 'priority', 'vendorProfiles',
       'packageType', 'allowRename', 'fupApply', 'fupLimitGb', 'fupPenaltyPlanId',
-      'isFupPackage', 'onlyRenewal', 'applyFramedPool',
+      'isFupPackage', 'onlyRenewal', 'allowRenew', 'applyFramedPool',
       'framedPoolValue', 'customRadiusAttributes',
       'maxDiscountPercentage', 'maxDiscountCount', 'highPriority'
     ];
@@ -336,7 +336,7 @@ async function updatePackagePlan(req, res, next) {
       if (req.body[f] !== undefined) {
         if (['downSpeed', 'upSpeed', 'intUpload', 'firDownload', 'localUpload', 'localDownload', 'dataLimit', 'fupLimitGb', 'fupPenaltyPlanId', 'maxDiscountPercentage', 'maxDiscountCount'].includes(f)) {
           data[f] = req.body[f] === null ? null : Number(req.body[f]);
-        } else if (['isPopular', 'isActive', 'allowRename', 'fupApply', 'isFupPackage', 'onlyRenewal', 'applyFramedPool', 'highPriority'].includes(f)) {
+        } else if (['isPopular', 'isActive', 'allowRename', 'fupApply', 'isFupPackage', 'onlyRenewal', 'allowRenew', 'applyFramedPool', 'highPriority'].includes(f)) {
           data[f] = Boolean(req.body[f]);
         } else {
           data[f] = req.body[f];

@@ -83,7 +83,7 @@ async function fetchPlanPackagesForCustomer(prisma, customer, basePkg) {
     packagePlanDetails: {
       isDeleted: false,
       isActive: true,
-      onlyRenewal: true
+      allowRenew: true
     }
   };
 
@@ -95,7 +95,7 @@ async function fetchPlanPackagesForCustomer(prisma, customer, basePkg) {
     where: whereClause,
     include: {
       packagePlanDetails: {
-        select: { id: true, planName: true, downSpeed: true, upSpeed: true, isActive: true, onlyRenewal: true }
+        select: { id: true, planName: true, downSpeed: true, upSpeed: true, isActive: true, allowRenew: true }
       },
       oneTimeCharges: {
         where: { isDeleted: false },
@@ -111,7 +111,7 @@ async function fetchPlanPackagesForCustomer(prisma, customer, basePkg) {
     !basePkg.isDeleted &&
     basePkg.isActive !== false &&
     basePkg.packagePlanDetails?.isActive !== false &&
-    basePkg.packagePlanDetails?.onlyRenewal !== false
+    basePkg.packagePlanDetails?.allowRenew !== false
   ) {
     pricesMap.set(basePkg.id, basePkg);
   }
