@@ -56,11 +56,11 @@ const DEFAULT_RULES = [
     eventKey: 'before_expiry',
     daysOffset: 3,
     sendSms: true,
-    sendEmail: true,
+    sendEmail: false,
     smsTemplate: 'Dear {{customerName}}, your {{planName}} internet package expires on {{expiryDate}} (in 3 days). Please renew to avoid interruption.',
     emailSubject: 'Reminder: Your Internet Plan Expires in 3 Days',
     emailTemplate: 'Dear {{customerName}},\n\nYour {{planName}} subscription (ID: {{customerId}}) will expire on {{expiryDate}}. Please renew on time to enjoy uninterrupted service.',
-    isActive: true
+    isActive: false
   },
   {
     name: '1 Day Before Expiry',
@@ -71,40 +71,40 @@ const DEFAULT_RULES = [
     smsTemplate: 'Dear {{customerName}}, your {{planName}} internet expires tomorrow ({{expiryDate}}). Renew today to stay connected.',
     emailSubject: 'Urgent: Your Internet Plan Expires Tomorrow',
     emailTemplate: 'Dear {{customerName}},\n\nYour {{planName}} subscription expires tomorrow ({{expiryDate}}).',
-    isActive: true
+    isActive: false
   },
   {
     name: 'On Subscription Expiry',
     eventKey: 'on_expiry',
     daysOffset: 0,
     sendSms: true,
-    sendEmail: true,
+    sendEmail: false,
     smsTemplate: 'Dear {{customerName}}, your {{planName}} internet subscription expired on {{expiryDate}}. Renew now to restore service.',
     emailSubject: 'Your Internet Subscription Has Expired',
     emailTemplate: 'Dear {{customerName}},\n\nYour {{planName}} subscription expired on {{expiryDate}}. Please renew to restore your internet connection.',
-    isActive: true
+    isActive: false
   },
   {
     name: 'Package Renewed',
     eventKey: 'on_renew',
     daysOffset: 0,
     sendSms: true,
-    sendEmail: true,
+    sendEmail: false,
     smsTemplate: 'Dear {{customerName}}, your {{planName}} has been renewed successfully. New expiry: {{expiryDate}}. Thank you!',
     emailSubject: 'Internet Package Renewed Successfully',
     emailTemplate: 'Dear {{customerName}},\n\nYour {{planName}} has been renewed. New expiry date: {{expiryDate}}.',
-    isActive: true
+    isActive: false
   },
   {
     name: 'New Customer Welcome',
     eventKey: 'new_customer',
     daysOffset: 0,
     sendSms: true,
-    sendEmail: true,
+    sendEmail: false,
     smsTemplate: 'Welcome {{customerName}}! Your internet account (ID: {{customerId}}, Username: {{username}}) is ready.',
     emailSubject: 'Welcome to Our Internet Service',
     emailTemplate: 'Dear {{customerName}},\n\nWelcome! Your account ID is {{customerId}} and username is {{username}}.',
-    isActive: true
+    isActive: false
   },
   {
     name: 'Grace Period Activated',
@@ -115,7 +115,7 @@ const DEFAULT_RULES = [
     smsTemplate: 'Dear {{customerName}}, a grace period has been applied. Your service is active until {{expiryDate}}.',
     emailSubject: 'Grace Period Applied to Your Account',
     emailTemplate: 'Dear {{customerName}},\n\nA grace period has been applied. Your service is active until {{expiryDate}}.',
-    isActive: true
+    isActive: false
   }
 ];
 
@@ -169,6 +169,23 @@ async function resolveActiveSmsClient(prisma, ispId) {
   return ServiceFactory.getClient(preferred.service.code, Number(ispId));
 }
 
+async function getNotificationChannelFlags(prisma, ispId) {
+  const rows = await prisma.iSPSettings.findMany({
+    where: {
+      ispId: Number(ispId),
+      key: { in: ['enableSmsService', 'smsNotifications', 'enableEmailService', 'emailNotifications'] }
+    }
+  });
+  const map = rows.reduce((acc, r) => {
+    acc[r.key] = String(r.value || '').trim().toLowerCase();
+    return acc;
+  }, {});
+  return {
+    smsAllowed: map.enableSmsService === 'true' && map.smsNotifications === 'true',
+    emailAllowed: map.enableEmailService === 'true' && map.emailNotifications === 'true'
+  };
+}
+
 async function sendAndLogNotification(prisma, {
   ispId,
   customerId,
@@ -183,6 +200,15 @@ async function sendAndLogNotification(prisma, {
   await ensureNotificationEventSchema(prisma);
   const cleanRecipient = String(recipient || '').trim();
   if (!cleanRecipient || !message) return { skipped: true, reason: 'MISSING_RECIPIENT_OR_MESSAGE' };
+
+  const channelUpper = String(channel || '').toUpperCase();
+  const flags = await getNotificationChannelFlags(prisma, ispId);
+  if (channelUpper === 'SMS' && !flags.smsAllowed) {
+    return { skipped: true, reason: 'SMS_NOTIFICATIONS_DISABLED' };
+  }
+  if (channelUpper === 'EMAIL' && !flags.emailAllowed) {
+    return { skipped: true, reason: 'EMAIL_NOTIFICATIONS_DISABLED' };
+  }
 
   const finalDedupKey = String(
     dedupKey ||
@@ -248,6 +274,10 @@ async function sendAndLogNotification(prisma, {
 
 async function runScheduledNotificationEvents(prisma, ispId) {
   await seedDefaultRulesIfEmpty(prisma, ispId);
+  const flags = await getNotificationChannelFlags(prisma, ispId);
+  if (!flags.smsAllowed && !flags.emailAllowed) {
+    return { rulesEvaluated: 0, smsSent: 0, emailSent: 0, skipped: 0, reason: 'NOTIFICATIONS_DISABLED' };
+  }
   const rules = await prisma.$queryRawUnsafe(
     `SELECT * FROM \`notification_event_rules\`
      WHERE ispId = ? AND isActive = 1 AND eventKey IN ('before_expiry', 'on_expiry', 'after_expiry')`,

@@ -66,8 +66,8 @@ const smsHelper = {
                 acc[setting.key] = setting.value;
                 return acc;
             }, {});
-            if (settingsObj.enableSmsService === 'false' || settingsObj.smsNotifications === 'false') {
-                console.log('[smsHelper] SMS skipped because SMS service or SMS notifications are disabled', {
+            if (settingsObj.enableSmsService !== 'true' || settingsObj.smsNotifications !== 'true') {
+                console.log('[smsHelper] SMS skipped because SMS service or SMS notifications are not explicitly enabled', {
                     ispId,
                     eventType,
                     enableSmsService: settingsObj.enableSmsService,

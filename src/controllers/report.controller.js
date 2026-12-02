@@ -995,6 +995,51 @@ async function getSmsLogsReport(req, res, next) {
             };
         });
 
+        // Also include automated/event SMS logs from customer_notification_logs
+        try {
+            const notifParams = [Number(req.ispId)];
+            let notifWhere = "l.ispId = ? AND l.channel = 'SMS'";
+            if (status && status !== 'ALL') {
+                notifWhere += ' AND UPPER(l.status) = ?';
+                notifParams.push(String(status).toUpperCase());
+            }
+            if (startDate) {
+                notifWhere += ' AND l.sentAt >= ?';
+                notifParams.push(new Date(startDate));
+            }
+            if (endDate) {
+                const end = new Date(endDate);
+                end.setHours(23, 59, 59, 999);
+                notifWhere += ' AND l.sentAt <= ?';
+                notifParams.push(end);
+            }
+            const autoRows = await req.prisma.$queryRawUnsafe(
+                `SELECT l.id, l.eventKey, l.recipient, l.message, l.status, l.providerResponse, l.sentAt,
+                        c.firstName, c.lastName, c.customerUniqueId
+                 FROM \`customer_notification_logs\` l
+                 LEFT JOIN \`Customer\` c ON c.id = l.customerId
+                 WHERE ${notifWhere}
+                 ORDER BY l.id DESC
+                 LIMIT 500`,
+                ...notifParams
+            );
+            for (const ar of (autoRows || [])) {
+                data.push({
+                    id: `AUTO-${ar.id}`,
+                    provider: `AUTO (${ar.eventKey})`,
+                    recipient: ar.recipient || '',
+                    fullName: `${ar.firstName || ''} ${ar.lastName || ''}`.trim() || ar.customerUniqueId || '',
+                    assignedTo: 'Automated Event',
+                    status: ar.status || 'SENT',
+                    message: ar.message || '',
+                    error: ar.status === 'FAILED' ? (ar.providerResponse || '') : '',
+                    createdAt: ar.sentAt ? new Date(ar.sentAt).toLocaleString() : ''
+                });
+            }
+        } catch {
+            // Table may not exist yet
+        }
+
         let reportTitle = 'SMS Logs Report';
         if (userId && userId !== 'ALL') {
             const user = await req.prisma.user.findUnique({
