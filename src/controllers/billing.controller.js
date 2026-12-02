@@ -1770,13 +1770,8 @@ async function renewSubscription(req, res, next) {
 
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
 
-        if (packagePriceId) {
-            const existingTrialSub = await prisma.customerSubscription.findFirst({
-                where: { customerId: customer.id, isActive: true },
-                orderBy: { createdAt: 'desc' },
-                select: { isTrial: true }
-            });
-            const trialCheck = await assertCanConvertTrialToActive(prisma, { req, customer, subscription: existingTrialSub });
+        if (packageId) {
+            const trialCheck = await assertCanConvertTrialToActive(prisma, { req, customer, subscription });
             if (!trialCheck.ok) {
                 return res.status(trialCheck.status || 403).json({ error: trialCheck.error });
             }
@@ -2832,7 +2827,7 @@ async function createCustomInvoice(req, res, next) {
         });
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
 
-        if (packagePriceId) {
+        if (hasPackageId) {
             const existingTrialSub = await prisma.customerSubscription.findFirst({
                 where: { customerId: customer.id, isActive: true },
                 orderBy: { createdAt: 'desc' },
