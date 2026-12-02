@@ -1015,9 +1015,10 @@ async function getSmsLogsReport(req, res, next) {
             }
             const autoRows = await req.prisma.$queryRawUnsafe(
                 `SELECT l.id, l.eventKey, l.recipient, l.message, l.status, l.providerResponse, l.sentAt,
-                        c.firstName, c.lastName, c.customerUniqueId
+                        ld.firstName, ld.lastName, c.customerUniqueId
                  FROM \`customer_notification_logs\` l
                  LEFT JOIN \`Customer\` c ON c.id = l.customerId
+                 LEFT JOIN \`Lead\` ld ON ld.id = c.leadId
                  WHERE ${notifWhere}
                  ORDER BY l.id DESC
                  LIMIT 500`,

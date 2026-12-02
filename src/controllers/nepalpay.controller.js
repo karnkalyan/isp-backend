@@ -498,9 +498,10 @@ async function listTransactions(req, res) {
     const ispId = Number(req.ispId);
     const rows = await prisma.$queryRawUnsafe(
       `SELECT t.id, t.customerId, t.orderId, t.packagePriceId, t.traceId, t.billNumber, t.amount, t.status, t.paymentRef, t.payerMobile, t.completedOrderId, t.paidAt, t.createdAt,
-              c.customerUniqueId, c.firstName, c.lastName
+              c.customerUniqueId, ld.firstName, ld.lastName
        FROM \`nepalpay_qr_transactions\` t
        LEFT JOIN \`Customer\` c ON c.id = t.customerId
+       LEFT JOIN \`Lead\` ld ON ld.id = c.leadId
        WHERE t.ispId = ?
        ORDER BY t.id DESC
        LIMIT 200`,

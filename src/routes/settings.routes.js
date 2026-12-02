@@ -89,9 +89,10 @@ module.exports = (prisma) => {
             if (customerId) { where += ' AND l.customerId = ?'; params.push(customerId); }
             if (channel) { where += ' AND l.channel = ?'; params.push(channel); }
             const rows = await req.prisma.$queryRawUnsafe(
-                `SELECT l.*, c.customerUniqueId, c.firstName, c.lastName
+                `SELECT l.*, c.customerUniqueId, ld.firstName, ld.lastName
                  FROM \`customer_notification_logs\` l
                  LEFT JOIN \`Customer\` c ON c.id = l.customerId
+                 LEFT JOIN \`Lead\` ld ON ld.id = c.leadId
                  WHERE ${where}
                  ORDER BY l.id DESC
                  LIMIT 200`,
