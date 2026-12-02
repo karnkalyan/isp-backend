@@ -375,6 +375,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'finance_approve_payouts', menuName: 'special_finance', legacy: ['billing_update'] },
   { name: 'finance_delete_payouts', menuName: 'special_finance', legacy: ['billing_delete'] },
   { name: 'finance_show_balance_header', menuName: 'special_finance', legacy: ['billing_read'] },
+  { name: 'sms_show_credit_header', menuName: 'special_finance', legacy: [] },
   { name: 'finance_request_approvals', menuName: 'special_finance', legacy: ['billing_update'] },
 
   // Special Permissions - Tickets, ACS, Inventory, Network, Workforce & Customer Tabs

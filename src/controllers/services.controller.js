@@ -230,6 +230,7 @@ class ServiceController {
       for (const coreSvc of [
         { name: 'eSewa', code: 'ESEWA', description: 'eSewa token payment and ePay v2 gateway', category: 'PAYMENT', iconUrl: '/icons/esewa.svg' },
         { name: 'Khalti', code: 'KHALTI', description: 'Khalti ePayment v2 digital payment gateway', category: 'PAYMENT', iconUrl: '/icons/khalti.svg' },
+        { name: 'NEPALPAY QR', code: 'NEPALPAY_QR', description: 'NEPALPAY Dynamic QR real-time payment integration (NCHL / connectIPS)', category: 'PAYMENT', iconUrl: '/icons/nepalpay.svg' },
         { name: 'External Payment', code: 'EXTERNAL_PAYMENT', description: 'External payment gateway & automated recharge push API', category: 'PAYMENT', iconUrl: '/icons/externalpayment.svg' }
       ]) {
         await this.prisma.service.upsert({

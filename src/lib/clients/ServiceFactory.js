@@ -7,6 +7,7 @@ const { NetTVClient } = require('../../services/nettvClient');
 const { MikrotikClient } = require('../../services/mikrotikClient');
 const { EsewaClient } = require('../../services/esewa.services');
 const { KhaltiClient } = require('../../services/khalti.services');
+const { NepalPayQrClient } = require('../../services/nepalpay.service');
 const { GenieACSClient } = require('../../services/genieacs.service');
 const { AakashSmsClient } = require('../../services/akashsms.service');
 const { SparrowSmsClient } = require('../../services/sparrowsms.service');
@@ -55,6 +56,9 @@ class ServiceFactory {
 
                 case SERVICE_CODES.KHALTI:
                     return await KhaltiClient.create(ispId);
+
+                case SERVICE_CODES.NEPALPAY_QR:
+                    return await NepalPayQrClient.create(ispId);
 
                 case SERVICE_CODES.GENIEACS: // Added
                     return await GenieACSClient.create(ispId, prismaClient);
@@ -115,6 +119,9 @@ class ServiceFactory {
 
                 case SERVICE_CODES.KHALTI:
                     return await KhaltiClient.getServiceStatus(ispId);
+
+                case SERVICE_CODES.NEPALPAY_QR:
+                    return await NepalPayQrClient.getServiceStatus(ispId);
 
                 case SERVICE_CODES.GENIEACS: // Added
                     return await GenieACSClient.getServiceStatus(ispId, prismaClient);
@@ -544,6 +551,13 @@ class ServiceFactory {
                 description: 'Digital payment gateway',
                 icon: '💸',
                 documentation: 'https://khalti.com'
+            },
+            NEPALPAY_QR: {
+                name: 'NEPALPAY QR',
+                category: 'PAYMENT',
+                description: 'NEPALPAY Dynamic QR (NCHL / connectIPS)',
+                icon: '📱',
+                documentation: 'https://doc.connectips.com/docs/category/-2-nepalpay-qr'
             }
         };
 

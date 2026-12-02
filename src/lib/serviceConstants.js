@@ -4,6 +4,7 @@ module.exports = {
         RADIUS: 'RADIUS',
         ESEWA: 'ESEWA',
         KHALTI: 'KHALTI',
+        NEPALPAY_QR: 'NEPALPAY_QR',
         NETTV: 'NETTV',
         VIANET: 'VIANET',
         YEASTAR: 'YEASTAR',
@@ -68,6 +69,18 @@ module.exports = {
             { credentialType: 'api_key', key: 'public_key', label: 'Public Key', required: true },
             { credentialType: 'api_key', key: 'secret_key', label: 'Secret Key', isEncrypted: true, required: true },
             { credentialType: 'api_key', key: 'base_url', label: 'Base URL', required: true }
+        ],
+        NEPALPAY_QR: [
+            { credentialType: 'api_key', key: 'merchant_id', label: 'Merchant ID', required: true },
+            { credentialType: 'api_key', key: 'merchant_name', label: 'Merchant Name', required: true },
+            { credentialType: 'api_key', key: 'terminal_id', label: 'Terminal ID', required: false },
+            { credentialType: 'api_key', key: 'acquirer_id', label: 'Acquirer ID', required: false },
+            { credentialType: 'api_key', key: 'merchant_category_code', label: 'MCC (Default 4814)', required: false },
+            { credentialType: 'api_key', key: 'merchant_city', label: 'Merchant City', required: false },
+            { credentialType: 'username_password', key: 'username', label: 'NCHL API Username (Optional)', required: false },
+            { credentialType: 'username_password', key: 'password', label: 'NCHL API Password (Optional)', isEncrypted: true, required: false },
+            { credentialType: 'api_key', key: 'private_key_pem', label: 'RSA Private Key PEM (Optional)', isEncrypted: true, required: false },
+            { credentialType: 'api_key', key: 'base_url', label: 'NCHL API Base URL (Optional)', required: false }
         ],
         EXTERNAL_PAYMENT: [
             { credentialType: 'username_password', key: 'username', label: 'API Username', required: true },
@@ -234,6 +247,7 @@ module.exports = {
         MIKROTIK: ['get_resources', 'get_interfaces', 'get_dhcp_leases', 'create_user', 'get_firewall_rules'],
         ESEWA: ['initiate_payment', 'verify_payment', 'get_transaction_status'],
         KHALTI: ['initiate_payment', 'verify_payment', 'lookup_transaction'],
+        NEPALPAY_QR: ['generate_dynamic_qr', 'check_status', 'confirm_payment'],
         EXTERNAL_PAYMENT: ['process_payment', 'verify_payment', 'inquiry', 'get_transaction_status'],
         GENIEACS: [
             'get_devices',

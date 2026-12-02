@@ -185,10 +185,10 @@ module.exports = (prisma) => {
     router.post('/genieacs/devices/:serialNumber/update-wifi', checkPermission('services_manage'), serviceController.updateSpecificSSID.bind(serviceController));
 
     // ==================== SMS OPERATIONS ====================
-    router.get('/aakashsms/credit', checkPermission('services_read'), serviceController.getSmsCredit.bind(serviceController));
+    router.get('/aakashsms/credit', checkAnyPermission(['services_read', 'sms_show_credit_header']), serviceController.getSmsCredit.bind(serviceController));
     router.post('/aakashsms/send-bulk', checkPermission('services_manage'), serviceController.sendBulkSms.bind(serviceController));
 
-    router.get('/sms/credit', checkPermission('services_read'), serviceController.getSmsCredit.bind(serviceController));
+    router.get('/sms/credit', checkAnyPermission(['services_read', 'sms_show_credit_header']), serviceController.getSmsCredit.bind(serviceController));
     router.post('/sms/send-bulk', checkPermission('services_manage'), serviceController.sendBulkSms.bind(serviceController));
     router.post('/sms/campaigns', checkPermission('services_manage'), serviceController.enqueueSmsCampaign.bind(serviceController));
     router.get('/sms/campaigns', checkPermission('services_read'), serviceController.getSmsCampaigns.bind(serviceController));
