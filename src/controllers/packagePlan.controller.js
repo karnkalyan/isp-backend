@@ -310,6 +310,42 @@ async function getPackagePlanById(req, res, next) {
   } catch (err) { return next(err); }
 }
 
+async function syncGroupReplyAttributes(client, oldGroupname, newGroupname, replyAttrs) {
+  const existingMap = new Map();
+  const oldReplies = await client.getRadgroupreplyByGroupname(oldGroupname).catch(() => []);
+  for (const r of (Array.isArray(oldReplies) ? oldReplies : [])) {
+    if (r?.id) existingMap.set(r.id, r);
+  }
+  if (newGroupname && newGroupname !== oldGroupname) {
+    const newReplies = await client.getRadgroupreplyByGroupname(newGroupname).catch(() => []);
+    for (const r of (Array.isArray(newReplies) ? newReplies : [])) {
+      if (r?.id) existingMap.set(r.id, r);
+    }
+  }
+
+  const existingList = Array.from(existingMap.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  let firstId = null;
+
+  for (let i = 0; i < replyAttrs.length; i++) {
+    const attr = replyAttrs[i];
+    const payload = { groupname: newGroupname, ...attr };
+    if (i < existingList.length) {
+      const target = existingList[i];
+      await client.updateRadgroupreply(target.id, payload);
+      if (!firstId) firstId = target.id;
+    } else {
+      const result = await client.createRadgroupreply(payload);
+      if (!firstId) firstId = result.id;
+    }
+  }
+
+  for (let i = replyAttrs.length; i < existingList.length; i++) {
+    await client.deleteRadgroupreply(existingList[i].id).catch(() => {});
+  }
+
+  return firstId;
+}
+
 async function updatePackagePlan(req, res, next) {
   try {
     const id = Number(req.params.id);
@@ -373,42 +409,6 @@ async function updatePackagePlan(req, res, next) {
         });
       }
     }
-
-async function syncGroupReplyAttributes(client, oldGroupname, newGroupname, replyAttrs) {
-  const existingMap = new Map();
-  const oldReplies = await client.getRadgroupreplyByGroupname(oldGroupname).catch(() => []);
-  for (const r of (Array.isArray(oldReplies) ? oldReplies : [])) {
-    if (r?.id) existingMap.set(r.id, r);
-  }
-  if (newGroupname && newGroupname !== oldGroupname) {
-    const newReplies = await client.getRadgroupreplyByGroupname(newGroupname).catch(() => []);
-    for (const r of (Array.isArray(newReplies) ? newReplies : [])) {
-      if (r?.id) existingMap.set(r.id, r);
-    }
-  }
-
-  const existingList = Array.from(existingMap.values()).sort((a, b) => Number(a.id) - Number(b.id));
-  let firstId = null;
-
-  for (let i = 0; i < replyAttrs.length; i++) {
-    const attr = replyAttrs[i];
-    const payload = { groupname: newGroupname, ...attr };
-    if (i < existingList.length) {
-      const target = existingList[i];
-      await client.updateRadgroupreply(target.id, payload);
-      if (!firstId) firstId = target.id;
-    } else {
-      const result = await client.createRadgroupreply(payload);
-      if (!firstId) firstId = result.id;
-    }
-  }
-
-  for (let i = replyAttrs.length; i < existingList.length; i++) {
-    await client.deleteRadgroupreply(existingList[i].id).catch(() => {});
-  }
-
-  return firstId;
-}
 
     try {
       const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
