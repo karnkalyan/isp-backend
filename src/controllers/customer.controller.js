@@ -14,6 +14,51 @@ const { syncOrderToAccounting } = require('../services/accountingInvoice.service
 const { atPlanBoundary, getDeductibleRenewalBase } = require('../utils/dateHelper');
 const { syncCustomerRadius: radiusSync } = require('../utils/customerRadiusHelper');
 
+async function releaseSoftDeletedConnectionUsername(prismaClient, username, excludeId = null) {
+  const deletedHolder = await prismaClient.connectionUser.findFirst({
+    where: {
+      username,
+      isDeleted: true,
+      ...(excludeId ? { id: { not: excludeId } } : {})
+    },
+    select: { id: true }
+  });
+  if (deletedHolder) {
+    await prismaClient.connectionUser.update({
+      where: { id: deletedHolder.id },
+      data: { username: `${username}__deleted_${deletedHolder.id}` }
+    }).catch(() => {});
+  }
+}
+
+function getPortalEmailCandidates(normalizedEmail) {
+  if (!normalizedEmail) return [];
+  const candidates = [normalizedEmail];
+  if (!normalizedEmail.includes('@')) {
+    candidates.push(`${normalizedEmail}@customer.local`);
+  } else if (normalizedEmail.endsWith('@customer.local')) {
+    candidates.push(normalizedEmail.replace(/@customer\.local$/i, ''));
+  }
+  return [...new Set(candidates)];
+}
+
+async function releaseSoftDeletedPortalEmail(prismaClient, email, excludeId = null) {
+  const deletedHolder = await prismaClient.user.findFirst({
+    where: {
+      email,
+      isDeleted: true,
+      ...(excludeId ? { id: { not: excludeId } } : {})
+    },
+    select: { id: true }
+  });
+  if (deletedHolder) {
+    await prismaClient.user.update({
+      where: { id: deletedHolder.id },
+      data: { email: `${email}__deleted_${deletedHolder.id}` }
+    }).catch(() => {});
+  }
+}
+
 function getSubscriptionRenewalBase(subscription, now = new Date()) {
   return getDeductibleRenewalBase(subscription, now);
 }
@@ -3939,40 +3984,43 @@ async function updateCustomer(req, res, next) {
 
     // Update Connection User (PPPoE / Radius Credentials)
     if (connectionUsername !== undefined && connectionPassword !== undefined) {
-      if (connectionUsername || connectionPassword) {
+      const trimmedConnUsername = typeof connectionUsername === 'string' ? connectionUsername.trim() : '';
+      if (trimmedConnUsername || connectionPassword) {
         // Validate required fields if one is provided
-        if (!connectionUsername || !connectionPassword) {
+        if (!trimmedConnUsername || !connectionPassword) {
           return res.status(400).json({ error: "Both connection username and password are required to update credentials." });
-        }
-
-        // Check duplicate
-        const duplicateUser = await req.prisma.connectionUser.findFirst({
-          where: {
-            username: connectionUsername,
-            customerId: { not: id },
-            isDeleted: false
-          }
-        });
-        if (duplicateUser) {
-          return res.status(400).json({ error: `Connection username '${connectionUsername}' is already in use by another customer.` });
         }
 
         const existingConnectionUser = await req.prisma.connectionUser.findFirst({
           where: { customerId: id, isDeleted: false }
         });
 
+        // Check duplicate across active ConnectionUser records
+        const duplicateUser = await req.prisma.connectionUser.findFirst({
+          where: {
+            username: trimmedConnUsername,
+            customerId: { not: id },
+            isDeleted: false
+          }
+        });
+        if (duplicateUser) {
+          return res.status(409).json({ error: `Username '${trimmedConnUsername}' already exists.` });
+        }
+
+        await releaseSoftDeletedConnectionUsername(req.prisma, trimmedConnUsername, existingConnectionUser?.id || null);
+
         const oldUsername = existingConnectionUser?.username;
 
         if (existingConnectionUser) {
           await req.prisma.connectionUser.update({
             where: { id: existingConnectionUser.id },
-            data: { username: connectionUsername, password: connectionPassword }
+            data: { username: trimmedConnUsername, password: connectionPassword }
           });
         } else {
           await req.prisma.connectionUser.create({
             data: {
               customerId: id,
-              username: connectionUsername,
+              username: trimmedConnUsername,
               password: connectionPassword,
               branchId: existing.branchId,
               ispId: req.ispId
@@ -4673,9 +4721,12 @@ async function changeUsername(req, res, next) {
     if (!connectionUser) return res.status(404).json({ error: "Connection user not found" });
 
     const existing = await req.prisma.connectionUser.findFirst({
-      where: { username: newUsername, isDeleted: false, ispId: req.ispId, id: { not: connectionUserId } }
+      where: { username: newUsername, isDeleted: false, id: { not: connectionUserId } }
     });
     if (existing) return res.status(409).json({ error: "Username already exists" });
+
+    // If a soft-deleted ConnectionUser holds this globally unique username, release it before rename
+    await releaseSoftDeletedConnectionUsername(req.prisma, newUsername, connectionUserId);
 
     if (connectionUser.username === newUsername) {
       return res.json({ success: true, message: "Radius username is already up to date" });
@@ -4762,9 +4813,10 @@ async function changePortalPassword(req, res, next) {
       if (requestedEmail) {
         const normalizedEmail = toCustomerLoginEmail(requestedEmail);
         if (!normalizedEmail) return res.status(400).json({ error: "Portal email/username is required" });
+        const emailCandidates = getPortalEmailCandidates(normalizedEmail);
         const existing = await req.prisma.user.findFirst({
           where: {
-            email: normalizedEmail,
+            email: { in: emailCandidates },
             isDeleted: false,
             id: { not: portalUser.id }
           }
@@ -4772,6 +4824,7 @@ async function changePortalPassword(req, res, next) {
         if (existing) {
           return res.status(409).json({ error: "Email/username is already used by another user" });
         }
+        await releaseSoftDeletedPortalEmail(req.prisma, normalizedEmail, portalUser.id);
         updateData.email = normalizedEmail;
       }
 
@@ -4788,10 +4841,17 @@ async function changePortalPassword(req, res, next) {
       }
       let email = requestedEmail ? toCustomerLoginEmail(requestedEmail) : getCustomerPortalLoginEmail(customer);
       if (!email) return res.status(400).json({ error: "Unable to build portal login email/username" });
-      const existing = await req.prisma.user.findUnique({ where: { email } });
-      if (existing && existing.isDeleted === false) {
+      const emailCandidates = getPortalEmailCandidates(email);
+      const existing = await req.prisma.user.findFirst({
+        where: {
+          email: { in: emailCandidates },
+          isDeleted: false
+        }
+      });
+      if (existing) {
         return res.status(409).json({ error: "Portal login email is already used by another user" });
       }
+      await releaseSoftDeletedPortalEmail(req.prisma, email);
       const passwordHash = await bcrypt.hash(newPassword, 10);
       updatedUser = await req.prisma.user.create({
         data: {
@@ -6201,34 +6261,37 @@ async function reprovisionRadius(req, res, next) {
 
     if (!customer) return res.status(404).json({ error: 'Customer not found' });
 
-    let finalUsername = username;
+    const trimmedUsername = typeof username === 'string' ? username.trim() : '';
+    let finalUsername = trimmedUsername || username;
     let finalPassword = password;
     let finalSubscribedPkgId = subscribedPkgId ? Number(subscribedPkgId) : customer.subscribedPkgId;
 
     // If username and password are provided, validate and update/insert ConnectionUser
-    if (username && password) {
-      // Check duplicate username
+    if (trimmedUsername && password) {
+      // Check duplicate username across active ConnectionUser records
       const duplicateUser = await prisma.connectionUser.findFirst({
         where: {
-          username: username,
+          username: trimmedUsername,
           customerId: { not: customerId },
           isDeleted: false
         }
       });
       if (duplicateUser) {
-        return res.status(400).json({ error: `Username '${username}' is already in use by another customer.` });
+        return res.status(409).json({ error: `Username '${trimmedUsername}' already exists.` });
       }
 
       // Update or create connection user
       const existingConnectionUser = customer.connectionUsers[0];
+      await releaseSoftDeletedConnectionUsername(prisma, trimmedUsername, existingConnectionUser?.id || null);
+
       if (existingConnectionUser) {
         await prisma.connectionUser.update({
           where: { id: existingConnectionUser.id },
-          data: { username, password }
+          data: { username: trimmedUsername, password }
         });
       } else {
         await prisma.connectionUser.upsert({
-          where: { username },
+          where: { username: trimmedUsername },
           update: {
             password,
             customerId,
@@ -6238,7 +6301,7 @@ async function reprovisionRadius(req, res, next) {
           },
           create: {
             customerId,
-            username,
+            username: trimmedUsername,
             password,
             branchId: customer.branchId,
             ispId: req.ispId
@@ -7432,6 +7495,9 @@ async function checkUsernameAvailability(req, res, next) {
   try {
     const raw = String(req.query.username || '').trim();
     const type = String(req.query.type || 'radius').trim().toLowerCase();
+    const excludeCustomerId = Number(req.query.excludeCustomerId || 0) || null;
+    const excludeConnectionUserId = Number(req.query.excludeConnectionUserId || 0) || null;
+
     if (!raw) {
       return res.json({ available: false, reason: 'Username is required' });
     }
@@ -7440,26 +7506,50 @@ async function checkUsernameAvailability(req, res, next) {
       if (!normalized) {
         return res.json({ available: false, reason: 'Invalid portal username' });
       }
-      const loginEmail = toCustomerLoginEmail(normalized);
-      const existingPortal = await req.prisma.user.findUnique({
-        where: { email: loginEmail },
-        select: { id: true }
+      const emailCandidates = [...new Set([
+        normalized,
+        ...(!normalized.includes('@') ? [`${normalized}@customer.local`] : [])
+      ])];
+      const existingPortal = await req.prisma.user.findFirst({
+        where: {
+          email: { in: emailCandidates },
+          isDeleted: false
+        },
+        select: { id: true, customerId: true }
       });
+      const ownedByCurrent = Boolean(
+        existingPortal &&
+        excludeCustomerId &&
+        Number(existingPortal.customerId) === excludeCustomerId
+      );
+      const conflict = Boolean(existingPortal && !ownedByCurrent);
       return res.json({
-        available: !existingPortal,
+        available: !conflict,
+        isCurrent: ownedByCurrent,
         username: normalized,
-        reason: existingPortal ? 'Portal login username already exists' : 'Available'
+        reason: conflict
+          ? 'Username already exists'
+          : (ownedByCurrent ? 'Current username (available)' : 'Username available')
       });
     }
 
     const existingConn = await req.prisma.connectionUser.findFirst({
       where: { username: raw, isDeleted: false },
-      select: { id: true }
+      select: { id: true, customerId: true }
     });
+    const ownedByCurrent = Boolean(
+      existingConn &&
+      ((excludeConnectionUserId && Number(existingConn.id) === excludeConnectionUserId) ||
+       (excludeCustomerId && Number(existingConn.customerId) === excludeCustomerId))
+    );
+    const conflict = Boolean(existingConn && !ownedByCurrent);
     return res.json({
-      available: !existingConn,
+      available: !conflict,
+      isCurrent: ownedByCurrent,
       username: raw,
-      reason: existingConn ? 'RADIUS / PPPoE username already exists' : 'Available'
+      reason: conflict
+        ? 'Username already exists'
+        : (ownedByCurrent ? 'Current username (available)' : 'Username available')
     });
   } catch (err) {
     return next(err);
