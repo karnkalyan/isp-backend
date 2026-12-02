@@ -123,9 +123,14 @@ class SparrowSmsClient {
                 }
             }).catch(e => console.error('Failed to save service log', e));
 
+            const errData = error.response?.data;
+            const detail = errData?.response
+                ? `Sparrow SMS (${errData.response_code || error.response?.status || 'ERR'}): ${errData.response}${errData.requested_ip ? ` (Requested IP: ${errData.requested_ip})` : ''}`
+                : (errData?.message || error.message);
+
             return { 
                 connected: false, 
-                message: error.response?.data?.message || error.message 
+                message: detail 
             };
         }
     }
