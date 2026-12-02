@@ -269,7 +269,8 @@ async function listPackagePrices(req, res, next) {
           packagePlanDetails: {
             isDeleted: false,
             isActive: true,
-            ...(req.query.forRenew === 'true' ? { allowRenew: true } : {})
+            ...(req.query.forRenew === 'true' ? { allowRenew: true } : {}),
+            ...(req.query.online === 'true' ? { listOnOnlineGw: true } : {})
           }
         } : {})
       },
@@ -287,7 +288,7 @@ async function listPackagePrices(req, res, next) {
         referenceId: true,
         isTrial: true,
         addonPricesJson: true,
-        packagePlanDetails: { select: { id: true, planName: true, downSpeed: true, upSpeed: true, upgradePlanIds: true, isActive: true, allowRenew: true, onlyRenewal: true } }
+        packagePlanDetails: { select: { id: true, planName: true, downSpeed: true, upSpeed: true, upgradePlanIds: true, isActive: true, allowRenew: true, listOnOnlineGw: true, onlyRenewal: true } }
       }
     });
 

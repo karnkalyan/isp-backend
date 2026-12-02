@@ -202,7 +202,7 @@ async function createPackagePlan(req, res, next) {
       intUpload, firDownload, localUpload, localDownload, isPopular,
       description, deviceLimit, nasType, service, priority,
       packageType, allowRename, fupApply, fupLimitGb, fupPenaltyPlanId, isFupPackage,
-      onlyRenewal, allowRenew, applyFramedPool, framedPoolValue, customRadiusAttributes,
+      onlyRenewal, allowRenew, listOnOnlineGw, applyFramedPool, framedPoolValue, customRadiusAttributes,
       vendorProfiles, maxDiscountPercentage, maxDiscountCount, highPriority,
       branchIds, upgradePlanIds, isActive
     } = req.body;
@@ -237,6 +237,7 @@ async function createPackagePlan(req, res, next) {
       isFupPackage: Boolean(isFupPackage),
       onlyRenewal: Boolean(onlyRenewal),
       allowRenew: allowRenew !== undefined ? Boolean(allowRenew) : true,
+      listOnOnlineGw: listOnOnlineGw !== undefined ? Boolean(listOnOnlineGw) : true,
       applyFramedPool: applyFramedPool !== undefined ? Boolean(applyFramedPool) : Boolean(extractPoolValue(framedPoolValue)),
       framedPoolValue: extractPoolValue(framedPoolValue),
       customRadiusAttributes: customRadiusAttributes || null,
@@ -322,7 +323,7 @@ async function updatePackagePlan(req, res, next) {
       'isPopular', 'description', 'deviceLimit', 'isActive',
       'nasType', 'service', 'priority', 'vendorProfiles',
       'packageType', 'allowRename', 'fupApply', 'fupLimitGb', 'fupPenaltyPlanId',
-      'isFupPackage', 'onlyRenewal', 'allowRenew', 'applyFramedPool',
+      'isFupPackage', 'onlyRenewal', 'allowRenew', 'listOnOnlineGw', 'applyFramedPool',
       'framedPoolValue', 'customRadiusAttributes',
       'maxDiscountPercentage', 'maxDiscountCount', 'highPriority'
     ];
@@ -337,7 +338,7 @@ async function updatePackagePlan(req, res, next) {
       if (req.body[f] !== undefined) {
         if (['downSpeed', 'upSpeed', 'intUpload', 'firDownload', 'localUpload', 'localDownload', 'dataLimit', 'fupLimitGb', 'fupPenaltyPlanId', 'maxDiscountPercentage', 'maxDiscountCount'].includes(f)) {
           data[f] = req.body[f] === null ? null : Number(req.body[f]);
-        } else if (['isPopular', 'isActive', 'allowRename', 'fupApply', 'isFupPackage', 'onlyRenewal', 'allowRenew', 'applyFramedPool', 'highPriority'].includes(f)) {
+        } else if (['isPopular', 'isActive', 'allowRename', 'fupApply', 'isFupPackage', 'onlyRenewal', 'allowRenew', 'listOnOnlineGw', 'applyFramedPool', 'highPriority'].includes(f)) {
           data[f] = Boolean(req.body[f]);
         } else {
           data[f] = req.body[f];

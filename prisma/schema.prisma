@@ -338,6 +338,7 @@ model PackagePlan {
   isFupPackage           Boolean @default(false)
   onlyRenewal            Boolean @default(false)
   allowRenew             Boolean @default(true)
+  listOnOnlineGw         Boolean @default(true)
   applyFramedPool        Boolean @default(false)
   framedPoolValue        String?
   customRadiusAttributes Json?

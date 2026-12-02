@@ -83,7 +83,8 @@ async function fetchPlanPackagesForCustomer(prisma, customer, basePkg) {
     packagePlanDetails: {
       isDeleted: false,
       isActive: true,
-      allowRenew: true
+      allowRenew: true,
+      listOnOnlineGw: true
     }
   };
 
@@ -95,7 +96,7 @@ async function fetchPlanPackagesForCustomer(prisma, customer, basePkg) {
     where: whereClause,
     include: {
       packagePlanDetails: {
-        select: { id: true, planName: true, downSpeed: true, upSpeed: true, isActive: true, allowRenew: true }
+        select: { id: true, planName: true, downSpeed: true, upSpeed: true, isActive: true, allowRenew: true, listOnOnlineGw: true }
       },
       oneTimeCharges: {
         where: { isDeleted: false },
@@ -104,14 +105,22 @@ async function fetchPlanPackagesForCustomer(prisma, customer, basePkg) {
     }
   });
 
+  const basePlanFlags = basePkg.planId && prisma.packagePlan?.findUnique
+    ? await prisma.packagePlan.findUnique({
+        where: { id: Number(basePkg.planId) },
+        select: { isActive: true, allowRenew: true, listOnOnlineGw: true }
+      }).catch(() => null)
+    : null;
+
   const pricesMap = new Map();
-  // Include basePkg only if it is online-enabled and its plan is active & allows renewal
+  // Include basePkg only if it is online-enabled and its plan is active, allows renewal, and lists on Online GW
   if (
     basePkg.isOnline === true &&
     !basePkg.isDeleted &&
     basePkg.isActive !== false &&
-    basePkg.packagePlanDetails?.isActive !== false &&
-    basePkg.packagePlanDetails?.allowRenew !== false
+    (basePlanFlags?.isActive ?? basePkg.packagePlanDetails?.isActive) !== false &&
+    (basePlanFlags?.allowRenew ?? basePkg.packagePlanDetails?.allowRenew) !== false &&
+    (basePlanFlags?.listOnOnlineGw ?? basePkg.packagePlanDetails?.listOnOnlineGw) !== false
   ) {
     pricesMap.set(basePkg.id, basePkg);
   }
