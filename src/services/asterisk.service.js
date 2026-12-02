@@ -649,25 +649,49 @@ class AsteriskService {
           for (const ev of events) {
             if (ev.Event && (ev.Event === 'CoreShowChannel' || ev.Event === 'Status')) {
               const channel = ev.Channel || ev.Channel1 || '';
-              const caller = ev.CallerIDNum || ev.CallerID || ev.ConnectedLineNum || '-';
-              const called = ev.Exten || ev.ConnectedLineNum || ev.Context || '-';
+              const chanExt = AsteriskListenerService.extractExtensionFromChannel(channel);
+              const rawCaller = ev.CallerIDNum || ev.CallerID || '';
+              const connLine = ev.ConnectedLineNum || '';
+              // When CallerIDNum equals the extension leg's own number, prefer ConnectedLineNum as caller
+              const resolvedCaller = AsteriskListenerService.isValidCallerNumber(rawCaller, chanExt)
+                ? String(rawCaller).trim()
+                : (AsteriskListenerService.isValidCallerNumber(connLine, chanExt) ? String(connLine).trim() : (rawCaller || connLine || '-'));
+              const resolvedCalled = chanExt || ev.Exten || connLine || ev.Context || '-';
+              const resolvedExt = chanExt || (AsteriskListenerService.isNumericExtension(resolvedCalled) ? resolvedCalled : resolvedCaller);
               const status = ev.ChannelStateDesc || ev.State || 'Up';
-              const uniqueid = ev.Uniqueid || channel;
-              const linkedid = ev.Linkedid || uniqueid;
+              const uniqueid = ev.Uniqueid || ev.UniqueID || channel;
+              const linkedid = ev.Linkedid || ev.LinkedID || uniqueid;
+              const isTrunkLeg = !chanExt && /^(?:PJSIP|SIP)\/[^0-9]/i.test(channel);
+              const direction = isTrunkLeg || (resolvedCaller !== '-' && chanExt && resolvedCaller !== chanExt && !AsteriskListenerService.isNumericExtension(resolvedCaller))
+                ? 'inbound'
+                : 'internal';
 
               if (!callsMap.has(linkedid)) {
                 callsMap.set(linkedid, {
                   callid: linkedid,
                   channelid: channel,
-                  caller,
-                  called,
-                  extension: caller,
+                  caller: resolvedCaller,
+                  called: resolvedCalled,
+                  extension: resolvedExt,
                   status,
-                  direction: 'internal',
+                  direction,
                   startTime: ev.CreationTime || new Date().toISOString(),
                   duration: parseInt(ev.Duration || ev.Seconds || '0', 10),
                   uniqueid,
                   linkedid
+                });
+              } else {
+                // Merge destination extension info into an existing call without letting a destination leg overwrite a valid trunk caller
+                const existing = callsMap.get(linkedid);
+                const keepExistingCaller = AsteriskListenerService.isValidCallerNumber(existing.caller, chanExt);
+                callsMap.set(linkedid, {
+                  ...existing,
+                  caller: keepExistingCaller ? existing.caller : resolvedCaller,
+                  called: chanExt || existing.called,
+                  extension: chanExt || existing.extension,
+                  channelid: chanExt ? channel : existing.channelid,
+                  status: status || existing.status,
+                  direction: existing.direction === 'inbound' ? 'inbound' : direction
                 });
               }
             }
