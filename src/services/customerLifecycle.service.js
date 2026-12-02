@@ -62,7 +62,7 @@ async function reconcilePausedRadiusUsers(prisma, ispId) {
   }
 }
 
-async function runCustomerLifecycle(prisma) {
+async function runCustomerLifecycle(prisma, options = {}) {
   const isps = await prisma.iSP.findMany({ select: { id: true } });
   const now = Date.now();
   for (const isp of isps) {
@@ -90,12 +90,14 @@ async function runCustomerLifecycle(prisma) {
       console.log(`[CUSTOMER LIFECYCLE] ${action} applied to ${ids.length} customer(s) for ISP ${isp.id}`);
     }
 
-    // Run configured SMS & Email notification events (deduplicated per customer/rule/expiry)
-    try {
-      const { runScheduledNotificationEvents } = require('./notificationEvents.service');
-      await runScheduledNotificationEvents(prisma, isp.id);
-    } catch (err) {
-      console.error('[LIFECYCLE NOTIFICATION EVENTS ERROR]', err.message);
+    // Run configured SMS & Email notification events (skipped on backend startup/restart)
+    if (!options.skipNotifications) {
+      try {
+        const { runScheduledNotificationEvents } = require('./notificationEvents.service');
+        await runScheduledNotificationEvents(prisma, isp.id);
+      } catch (err) {
+        console.error('[LIFECYCLE NOTIFICATION EVENTS ERROR]', err.message);
+      }
     }
   }
 }

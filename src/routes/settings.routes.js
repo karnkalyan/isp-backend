@@ -83,7 +83,7 @@ module.exports = (prisma) => {
     });
     router.post('/notification-events/run', auth, checkPermission('settings_update'), async (req, res) => {
         try {
-            const summary = await runScheduledNotificationEvents(req.prisma, req.ispId);
+            const summary = await runScheduledNotificationEvents(req.prisma, req.ispId, { manual: true });
             res.json({ success: true, data: summary });
         } catch (err) {
             res.status(500).json({ success: false, error: err.message });

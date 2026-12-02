@@ -316,7 +316,8 @@ server.listen(PORT, '0.0.0.0', () => {
     });
 
     const { runCustomerLifecycle } = require('./services/customerLifecycle.service');
-    runCustomerLifecycle(prisma).catch(error => console.error('[CUSTOMER LIFECYCLE]', error.message));
+    // Do NOT trigger notification events (auto SMS/Email) immediately on server restart
+    runCustomerLifecycle(prisma, { skipNotifications: true }).catch(error => console.error('[CUSTOMER LIFECYCLE]', error.message));
     const lifecycleTimer = setInterval(() => runCustomerLifecycle(prisma).catch(error => console.error('[CUSTOMER LIFECYCLE]', error.message)), 6 * 60 * 60 * 1000);
     lifecycleTimer.unref();
 

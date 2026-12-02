@@ -224,7 +224,11 @@ async function sendAndLogNotification(prisma, {
   return { sent: status === 'SENT', status, dedupKey: finalDedupKey };
 }
 
-async function runScheduledNotificationEvents(prisma, ispId) {
+async function runScheduledNotificationEvents(prisma, ispId, options = {}) {
+  if (!options.manual && process.uptime() < 120) {
+    console.log(`[NOTIFICATION EVENTS] Skipping scheduled SMS/Email run during backend startup cooldown (${Math.round(process.uptime())}s uptime) for ISP ${ispId}`);
+    return { rulesEvaluated: 0, smsSent: 0, emailSent: 0, skipped: 0, reason: 'STARTUP_COOLDOWN' };
+  }
   await seedDefaultRulesIfEmpty(prisma, ispId);
   const flags = await getNotificationChannelFlags(prisma, ispId);
   if (!flags.smsAllowed && !flags.emailAllowed) {
