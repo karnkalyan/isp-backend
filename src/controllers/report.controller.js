@@ -995,41 +995,42 @@ async function getSmsLogsReport(req, res, next) {
             };
         });
 
-        // Also include automated/event SMS logs from customer_notification_logs
+        // Also include automated/event SMS logs via Prisma Client
         try {
-            const notifParams = [Number(req.ispId)];
-            let notifWhere = "l.ispId = ? AND l.channel = 'SMS'";
-            if (status && status !== 'ALL') {
-                notifWhere += ' AND UPPER(l.status) = ?';
-                notifParams.push(String(status).toUpperCase());
+            const notifWhere = {
+                ispId: Number(req.ispId),
+                channel: 'SMS',
+                ...(status && status !== 'ALL' ? { status: String(status).toUpperCase() } : {})
+            };
+            if (startDate || endDate) {
+                notifWhere.sentAt = {};
+                if (startDate) notifWhere.sentAt.gte = new Date(startDate);
+                if (endDate) {
+                    const end = new Date(endDate);
+                    end.setHours(23, 59, 59, 999);
+                    notifWhere.sentAt.lte = end;
+                }
             }
-            if (startDate) {
-                notifWhere += ' AND l.sentAt >= ?';
-                notifParams.push(new Date(startDate));
-            }
-            if (endDate) {
-                const end = new Date(endDate);
-                end.setHours(23, 59, 59, 999);
-                notifWhere += ' AND l.sentAt <= ?';
-                notifParams.push(end);
-            }
-            const autoRows = await req.prisma.$queryRawUnsafe(
-                `SELECT l.id, l.eventKey, l.recipient, l.message, l.status, l.providerResponse, l.sentAt,
-                        ld.firstName, ld.lastName, c.customerUniqueId
-                 FROM \`customer_notification_logs\` l
-                 LEFT JOIN \`Customer\` c ON c.id = l.customerId
-                 LEFT JOIN \`Lead\` ld ON ld.id = c.leadId
-                 WHERE ${notifWhere}
-                 ORDER BY l.id DESC
-                 LIMIT 500`,
-                ...notifParams
-            );
-            for (const ar of (autoRows || [])) {
+            const autoRows = await req.prisma.customerNotificationLog.findMany({
+                where: notifWhere,
+                orderBy: { id: 'desc' },
+                take: 500
+            });
+            const autoCustIds = [...new Set(autoRows.map((ar) => ar.customerId).filter(Boolean))];
+            const autoCustomers = autoCustIds.length
+                ? await req.prisma.customer.findMany({
+                      where: { id: { in: autoCustIds } },
+                      select: { id: true, customerUniqueId: true, lead: { select: { firstName: true, lastName: true } } }
+                  })
+                : [];
+            const autoCustMap = new Map(autoCustomers.map((c) => [c.id, c]));
+            for (const ar of autoRows) {
+                const c = autoCustMap.get(ar.customerId);
                 data.push({
                     id: `AUTO-${ar.id}`,
                     provider: `AUTO (${ar.eventKey})`,
                     recipient: ar.recipient || '',
-                    fullName: `${ar.firstName || ''} ${ar.lastName || ''}`.trim() || ar.customerUniqueId || '',
+                    fullName: `${c?.lead?.firstName || ''} ${c?.lead?.lastName || ''}`.trim() || c?.customerUniqueId || '',
                     assignedTo: 'Automated Event',
                     status: ar.status || 'SENT',
                     message: ar.message || '',
@@ -1038,7 +1039,7 @@ async function getSmsLogsReport(req, res, next) {
                 });
             }
         } catch {
-            // Table may not exist yet
+            // Ignore if customerNotificationLog is unavailable
         }
 
         let reportTitle = 'SMS Logs Report';

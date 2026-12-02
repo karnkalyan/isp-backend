@@ -16,10 +16,10 @@ module.exports = (prisma) => {
     router.get('/notification-events', auth, checkPermission('settings_read'), async (req, res) => {
         try {
             await seedDefaultRulesIfEmpty(req.prisma, req.ispId);
-            const rows = await req.prisma.$queryRawUnsafe(
-                'SELECT * FROM `notification_event_rules` WHERE ispId = ? ORDER BY id ASC',
-                Number(req.ispId)
-            );
+            const rows = await req.prisma.notificationEventRule.findMany({
+                where: { ispId: Number(req.ispId) },
+                orderBy: { id: 'asc' }
+            });
             res.json({ success: true, data: rows || [] });
         } catch (err) {
             res.status(500).json({ success: false, error: err.message });
@@ -27,15 +27,22 @@ module.exports = (prisma) => {
     });
     router.post('/notification-events', auth, checkPermission('settings_update'), async (req, res) => {
         try {
-            await ensureNotificationEventSchema(req.prisma);
             const { name, eventKey, daysOffset = 0, sendSms = true, sendEmail = false, smsTemplate = '', emailSubject = '', emailTemplate = '', isActive = true } = req.body || {};
             if (!name || !eventKey) return res.status(400).json({ success: false, error: 'name and eventKey are required' });
-            await req.prisma.$executeRawUnsafe(
-                `INSERT INTO \`notification_event_rules\` (ispId, name, eventKey, daysOffset, sendSms, sendEmail, smsTemplate, emailSubject, emailTemplate, isActive)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                Number(req.ispId), String(name).trim(), String(eventKey).trim(), Number(daysOffset) || 0,
-                sendSms ? 1 : 0, sendEmail ? 1 : 0, smsTemplate, emailSubject, emailTemplate, isActive ? 1 : 0
-            );
+            await req.prisma.notificationEventRule.create({
+                data: {
+                    ispId: Number(req.ispId),
+                    name: String(name).trim(),
+                    eventKey: String(eventKey).trim(),
+                    daysOffset: Number(daysOffset) || 0,
+                    sendSms: Boolean(sendSms),
+                    sendEmail: Boolean(sendEmail),
+                    smsTemplate,
+                    emailSubject,
+                    emailTemplate,
+                    isActive: Boolean(isActive)
+                }
+            });
             res.json({ success: true });
         } catch (err) {
             res.status(500).json({ success: false, error: err.message });
@@ -43,17 +50,22 @@ module.exports = (prisma) => {
     });
     router.put('/notification-events/:id', auth, checkPermission('settings_update'), async (req, res) => {
         try {
-            await ensureNotificationEventSchema(req.prisma);
             const id = Number(req.params.id);
             const { name, eventKey, daysOffset = 0, sendSms = true, sendEmail = false, smsTemplate = '', emailSubject = '', emailTemplate = '', isActive = true } = req.body || {};
-            await req.prisma.$executeRawUnsafe(
-                `UPDATE \`notification_event_rules\`
-                 SET name = ?, eventKey = ?, daysOffset = ?, sendSms = ?, sendEmail = ?, smsTemplate = ?, emailSubject = ?, emailTemplate = ?, isActive = ?
-                 WHERE id = ? AND ispId = ?`,
-                String(name).trim(), String(eventKey).trim(), Number(daysOffset) || 0,
-                sendSms ? 1 : 0, sendEmail ? 1 : 0, smsTemplate, emailSubject, emailTemplate, isActive ? 1 : 0,
-                id, Number(req.ispId)
-            );
+            await req.prisma.notificationEventRule.updateMany({
+                where: { id, ispId: Number(req.ispId) },
+                data: {
+                    name: String(name).trim(),
+                    eventKey: String(eventKey).trim(),
+                    daysOffset: Number(daysOffset) || 0,
+                    sendSms: Boolean(sendSms),
+                    sendEmail: Boolean(sendEmail),
+                    smsTemplate,
+                    emailSubject,
+                    emailTemplate,
+                    isActive: Boolean(isActive)
+                }
+            });
             res.json({ success: true });
         } catch (err) {
             res.status(500).json({ success: false, error: err.message });
@@ -61,11 +73,9 @@ module.exports = (prisma) => {
     });
     router.delete('/notification-events/:id', auth, checkPermission('settings_update'), async (req, res) => {
         try {
-            await ensureNotificationEventSchema(req.prisma);
-            await req.prisma.$executeRawUnsafe(
-                'DELETE FROM `notification_event_rules` WHERE id = ? AND ispId = ?',
-                Number(req.params.id), Number(req.ispId)
-            );
+            await req.prisma.notificationEventRule.deleteMany({
+                where: { id: Number(req.params.id), ispId: Number(req.ispId) }
+            });
             res.json({ success: true });
         } catch (err) {
             res.status(500).json({ success: false, error: err.message });
@@ -81,24 +91,35 @@ module.exports = (prisma) => {
     });
     router.get('/notification-events/logs', auth, checkPermission('settings_read'), async (req, res) => {
         try {
-            await ensureNotificationEventSchema(req.prisma);
-            const customerId = req.query.customerId ? Number(req.query.customerId) : null;
-            const channel = req.query.channel ? String(req.query.channel).toUpperCase() : null;
-            const params = [Number(req.ispId)];
-            let where = 'l.ispId = ?';
-            if (customerId) { where += ' AND l.customerId = ?'; params.push(customerId); }
-            if (channel) { where += ' AND l.channel = ?'; params.push(channel); }
-            const rows = await req.prisma.$queryRawUnsafe(
-                `SELECT l.*, c.customerUniqueId, ld.firstName, ld.lastName
-                 FROM \`customer_notification_logs\` l
-                 LEFT JOIN \`Customer\` c ON c.id = l.customerId
-                 LEFT JOIN \`Lead\` ld ON ld.id = c.leadId
-                 WHERE ${where}
-                 ORDER BY l.id DESC
-                 LIMIT 200`,
-                ...params
-            );
-            res.json({ success: true, data: rows || [] });
+            const customerId = req.query.customerId ? Number(req.query.customerId) : undefined;
+            const channel = req.query.channel ? String(req.query.channel).toUpperCase() : undefined;
+            const logs = await req.prisma.customerNotificationLog.findMany({
+                where: {
+                    ispId: Number(req.ispId),
+                    ...(customerId ? { customerId } : {}),
+                    ...(channel ? { channel } : {})
+                },
+                orderBy: { id: 'desc' },
+                take: 200
+            });
+            const custIds = [...new Set(logs.map((l) => l.customerId).filter(Boolean))];
+            const customers = custIds.length
+                ? await req.prisma.customer.findMany({
+                      where: { id: { in: custIds } },
+                      select: { id: true, customerUniqueId: true, lead: { select: { firstName: true, lastName: true } } }
+                  })
+                : [];
+            const custMap = new Map(customers.map((c) => [c.id, c]));
+            const data = logs.map((l) => {
+                const c = custMap.get(l.customerId);
+                return {
+                    ...l,
+                    customerUniqueId: c?.customerUniqueId || null,
+                    firstName: c?.lead?.firstName || null,
+                    lastName: c?.lead?.lastName || null
+                };
+            });
+            res.json({ success: true, data });
         } catch (err) {
             res.status(500).json({ success: false, error: err.message });
         }

@@ -2,37 +2,7 @@ const { NepalPayQrClient } = require('../services/nepalpay.service');
 const { radiusSync } = require('./customer.controller');
 const { calculateExpiryWithGraceDeduction } = require('../utils/dateHelper');
 
-let schemaReady = false;
-async function ensureNepalPaySchema(prisma) {
-  if (schemaReady) return;
-  await prisma.$executeRawUnsafe(`
-    CREATE TABLE IF NOT EXISTS \`nepalpay_qr_transactions\` (
-      \`id\` INT NOT NULL AUTO_INCREMENT,
-      \`ispId\` INT NOT NULL,
-      \`customerId\` INT NOT NULL,
-      \`orderId\` INT NULL,
-      \`packagePriceId\` INT NULL,
-      \`traceId\` VARCHAR(80) NOT NULL,
-      \`billNumber\` VARCHAR(80) NOT NULL,
-      \`amount\` DECIMAL(12,2) NOT NULL,
-      \`status\` VARCHAR(32) NOT NULL DEFAULT 'PENDING',
-      \`paymentRef\` VARCHAR(120) NULL,
-      \`payerMobile\` VARCHAR(32) NULL,
-      \`qrString\` TEXT NULL,
-      \`rawPayload\` LONGTEXT NULL,
-      \`completedOrderId\` INT NULL,
-      \`createdById\` INT NULL,
-      \`paidAt\` DATETIME(3) NULL,
-      \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-      \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
-      PRIMARY KEY (\`id\`),
-      UNIQUE KEY \`uniq_nepalpay_traceId\` (\`traceId\`),
-      KEY \`idx_nepalpay_isp_cust\` (\`ispId\`, \`customerId\`),
-      KEY \`idx_nepalpay_bill\` (\`billNumber\`)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  `);
-  schemaReady = true;
-}
+// Table nepalpay_qr_transactions is managed declaratively via prisma/schema.prisma (NepalPayQrTransaction)
 
 async function resolveFiscalYearId(prisma, ispId) {
   const now = new Date();
@@ -201,16 +171,17 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef = null, 
     }
   }
 
-  await prisma.$executeRawUnsafe(
-    `UPDATE \`nepalpay_qr_transactions\`
-     SET status = 'SUCCESS', paymentRef = ?, payerMobile = ?, rawPayload = ?, completedOrderId = ?, paidAt = NOW(3)
-     WHERE id = ?`,
-    paymentRef || txnRow.traceId,
-    payerMobile || null,
-    rawPayload ? JSON.stringify(rawPayload) : null,
-    completedOrderId,
-    Number(txnRow.id)
-  );
+  await prisma.nepalPayQrTransaction.update({
+    where: { id: Number(txnRow.id) },
+    data: {
+      status: 'SUCCESS',
+      paymentRef: paymentRef || txnRow.traceId,
+      payerMobile: payerMobile || null,
+      rawPayload: rawPayload ? JSON.stringify(rawPayload) : null,
+      completedOrderId,
+      paidAt: new Date()
+    }
+  });
 
   return { alreadyCompleted: false, orderId: completedOrderId };
 }
@@ -227,7 +198,6 @@ async function getNepalPayStatus(req, res) {
 async function generateDynamicQr(req, res) {
   const prisma = req.prisma;
   try {
-    await ensureNepalPaySchema(prisma);
     const ispId = Number(req.ispId);
     const {
       customerId: bodyCustomerId,
@@ -309,20 +279,20 @@ async function generateDynamicQr(req, res) {
       description: resolvedDesc
     });
 
-    await prisma.$executeRawUnsafe(
-      `INSERT INTO \`nepalpay_qr_transactions\`
-        (ispId, customerId, orderId, packagePriceId, traceId, billNumber, amount, status, qrString, createdById)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
-      ispId,
-      customerId,
-      resolvedOrderId,
-      resolvedPackageId,
-      qrResult.traceId,
-      billNumber,
-      qrResult.amount,
-      qrResult.qrString,
-      req.user?.id ? Number(req.user.id) : null
-    );
+    await prisma.nepalPayQrTransaction.create({
+      data: {
+        ispId,
+        customerId,
+        orderId: resolvedOrderId,
+        packagePriceId: resolvedPackageId,
+        traceId: qrResult.traceId,
+        billNumber,
+        amount: qrResult.amount,
+        status: 'PENDING',
+        qrString: qrResult.qrString,
+        createdById: req.user?.id ? Number(req.user.id) : null
+      }
+    });
 
     return res.json({
       success: true,
@@ -344,19 +314,15 @@ async function generateDynamicQr(req, res) {
 async function checkQrPaymentStatus(req, res) {
   const prisma = req.prisma;
   try {
-    await ensureNepalPaySchema(prisma);
     const ispId = Number(req.ispId);
     const traceId = String(req.params.traceId || req.query.traceId || '').trim();
     if (!traceId) {
       return res.status(400).json({ success: false, error: 'traceId is required.' });
     }
 
-    const rows = await prisma.$queryRawUnsafe(
-      'SELECT * FROM `nepalpay_qr_transactions` WHERE traceId = ? AND ispId = ? LIMIT 1',
-      traceId,
-      ispId
-    );
-    const txn = rows?.[0];
+    const txn = await prisma.nepalPayQrTransaction.findFirst({
+      where: { traceId, ispId }
+    });
     if (!txn) {
       return res.status(404).json({ success: false, error: 'NEPALPAY QR transaction not found.' });
     }
@@ -411,28 +377,22 @@ async function checkQrPaymentStatus(req, res) {
 async function confirmPaymentWebhook(req, res) {
   const prisma = req.prisma;
   try {
-    await ensureNepalPaySchema(prisma);
     const payload = req.body || {};
     const traceId = String(
       payload.validationTraceId || payload.traceId || payload.paymentRef || payload.request_id || ''
     ).trim();
     const billNo = String(payload.merchantBillNo || '').trim();
 
-    let rows = [];
+    let txn = null;
     if (traceId) {
-      rows = await prisma.$queryRawUnsafe(
-        'SELECT * FROM `nepalpay_qr_transactions` WHERE traceId = ? LIMIT 1',
-        traceId
-      );
+      txn = await prisma.nepalPayQrTransaction.findUnique({ where: { traceId } });
     }
-    if ((!rows || rows.length === 0) && billNo) {
-      rows = await prisma.$queryRawUnsafe(
-        'SELECT * FROM `nepalpay_qr_transactions` WHERE billNumber = ? ORDER BY id DESC LIMIT 1',
-        billNo
-      );
+    if (!txn && billNo) {
+      txn = await prisma.nepalPayQrTransaction.findFirst({
+        where: { billNumber: billNo },
+        orderBy: { id: 'desc' }
+      });
     }
-
-    const txn = rows?.[0];
     if (!txn) {
       return res.status(404).json({ status: 'FAILED', message: 'Transaction not found' });
     }
@@ -459,19 +419,15 @@ async function confirmPaymentWebhook(req, res) {
 async function markQrPaymentPaid(req, res) {
   const prisma = req.prisma;
   try {
-    await ensureNepalPaySchema(prisma);
     const ispId = Number(req.ispId);
     const { traceId, paymentRef } = req.body || {};
     if (!traceId) {
       return res.status(400).json({ success: false, error: 'traceId is required.' });
     }
 
-    const rows = await prisma.$queryRawUnsafe(
-      'SELECT * FROM `nepalpay_qr_transactions` WHERE traceId = ? AND ispId = ? LIMIT 1',
-      String(traceId).trim(),
-      ispId
-    );
-    const txn = rows?.[0];
+    const txn = await prisma.nepalPayQrTransaction.findFirst({
+      where: { traceId: String(traceId).trim(), ispId }
+    });
     if (!txn) {
       return res.status(404).json({ success: false, error: 'Transaction not found.' });
     }
@@ -497,20 +453,31 @@ async function markQrPaymentPaid(req, res) {
 async function listTransactions(req, res) {
   const prisma = req.prisma;
   try {
-    await ensureNepalPaySchema(prisma);
     const ispId = Number(req.ispId);
-    const rows = await prisma.$queryRawUnsafe(
-      `SELECT t.id, t.customerId, t.orderId, t.packagePriceId, t.traceId, t.billNumber, t.amount, t.status, t.paymentRef, t.payerMobile, t.completedOrderId, t.paidAt, t.createdAt,
-              c.customerUniqueId, ld.firstName, ld.lastName
-       FROM \`nepalpay_qr_transactions\` t
-       LEFT JOIN \`Customer\` c ON c.id = t.customerId
-       LEFT JOIN \`Lead\` ld ON ld.id = c.leadId
-       WHERE t.ispId = ?
-       ORDER BY t.id DESC
-       LIMIT 200`,
-      ispId
-    );
-    return res.json({ success: true, data: rows || [] });
+    const txns = await prisma.nepalPayQrTransaction.findMany({
+      where: { ispId },
+      orderBy: { id: 'desc' },
+      take: 200
+    });
+    const custIds = [...new Set(txns.map((t) => t.customerId).filter(Boolean))];
+    const customers = custIds.length
+      ? await prisma.customer.findMany({
+          where: { id: { in: custIds } },
+          select: { id: true, customerUniqueId: true, lead: { select: { firstName: true, lastName: true } } }
+        })
+      : [];
+    const custMap = new Map(customers.map((c) => [c.id, c]));
+    const data = txns.map((t) => {
+      const c = custMap.get(t.customerId);
+      return {
+        ...t,
+        amount: Number(t.amount || 0),
+        customerUniqueId: c?.customerUniqueId || null,
+        firstName: c?.lead?.firstName || null,
+        lastName: c?.lead?.lastName || null
+      };
+    });
+    return res.json({ success: true, data });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }

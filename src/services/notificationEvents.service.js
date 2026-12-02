@@ -2,54 +2,6 @@ const crypto = require('crypto');
 const { ServiceFactory } = require('../lib/clients/ServiceFactory');
 const { SERVICE_CODES } = require('../lib/serviceConstants');
 
-let schemaInitialized = false;
-
-async function ensureNotificationEventSchema(prisma) {
-  if (schemaInitialized) return;
-  await prisma.$executeRawUnsafe(`
-    CREATE TABLE IF NOT EXISTS \`notification_event_rules\` (
-      \`id\` INT NOT NULL AUTO_INCREMENT,
-      \`ispId\` INT NOT NULL,
-      \`name\` VARCHAR(120) NOT NULL,
-      \`eventKey\` VARCHAR(64) NOT NULL,
-      \`daysOffset\` INT NOT NULL DEFAULT 0,
-      \`sendSms\` TINYINT(1) NOT NULL DEFAULT 1,
-      \`sendEmail\` TINYINT(1) NOT NULL DEFAULT 0,
-      \`smsTemplate\` TEXT NULL,
-      \`emailSubject\` VARCHAR(200) NULL,
-      \`emailTemplate\` TEXT NULL,
-      \`isActive\` TINYINT(1) NOT NULL DEFAULT 1,
-      \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-      \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
-      PRIMARY KEY (\`id\`),
-      KEY \`idx_notif_rules_isp\` (\`ispId\`, \`eventKey\`, \`isActive\`)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  `);
-
-  await prisma.$executeRawUnsafe(`
-    CREATE TABLE IF NOT EXISTS \`customer_notification_logs\` (
-      \`id\` INT NOT NULL AUTO_INCREMENT,
-      \`ispId\` INT NOT NULL,
-      \`customerId\` INT NOT NULL,
-      \`ruleId\` INT NULL,
-      \`eventKey\` VARCHAR(64) NOT NULL,
-      \`channel\` VARCHAR(16) NOT NULL,
-      \`recipient\` VARCHAR(160) NOT NULL,
-      \`subject\` VARCHAR(200) NULL,
-      \`message\` TEXT NOT NULL,
-      \`dedupKey\` VARCHAR(160) NOT NULL,
-      \`status\` VARCHAR(24) NOT NULL DEFAULT 'SENT',
-      \`providerResponse\` TEXT NULL,
-      \`sentAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-      PRIMARY KEY (\`id\`),
-      UNIQUE KEY \`uniq_cust_notif_dedup\` (\`ispId\`, \`customerId\`, \`channel\`, \`dedupKey\`),
-      KEY \`idx_cust_notif_customer\` (\`ispId\`, \`customerId\`, \`sentAt\`)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  `);
-
-  schemaInitialized = true;
-}
-
 const DEFAULT_RULES = [
   {
     name: '3 Days Before Expiry',
@@ -119,31 +71,31 @@ const DEFAULT_RULES = [
   }
 ];
 
-async function seedDefaultRulesIfEmpty(prisma, ispId) {
-  await ensureNotificationEventSchema(prisma);
-  const existing = await prisma.$queryRawUnsafe(
-    'SELECT COUNT(*) AS cnt FROM `notification_event_rules` WHERE ispId = ?',
-    Number(ispId)
-  );
-  if (Number(existing?.[0]?.cnt || 0) > 0) return;
+async function ensureNotificationEventSchema() {
+  // Managed declaratively via prisma/schema.prisma (NotificationEventRule & CustomerNotificationLog)
+}
 
-  for (const r of DEFAULT_RULES) {
-    await prisma.$executeRawUnsafe(
-      `INSERT INTO \`notification_event_rules\`
-        (ispId, name, eventKey, daysOffset, sendSms, sendEmail, smsTemplate, emailSubject, emailTemplate, isActive)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      Number(ispId),
-      r.name,
-      r.eventKey,
-      r.daysOffset,
-      r.sendSms ? 1 : 0,
-      r.sendEmail ? 1 : 0,
-      r.smsTemplate,
-      r.emailSubject,
-      r.emailTemplate,
-      r.isActive ? 1 : 0
-    );
-  }
+async function seedDefaultRulesIfEmpty(prisma, ispId) {
+  const numericIspId = Number(ispId);
+  const existingCount = await prisma.notificationEventRule.count({
+    where: { ispId: numericIspId }
+  });
+  if (existingCount > 0) return;
+
+  await prisma.notificationEventRule.createMany({
+    data: DEFAULT_RULES.map((r) => ({
+      ispId: numericIspId,
+      name: r.name,
+      eventKey: r.eventKey,
+      daysOffset: r.daysOffset,
+      sendSms: Boolean(r.sendSms),
+      sendEmail: Boolean(r.sendEmail),
+      smsTemplate: r.smsTemplate,
+      emailSubject: r.emailSubject,
+      emailTemplate: r.emailTemplate,
+      isActive: Boolean(r.isActive)
+    }))
+  });
 }
 
 function renderVars(template, vars = {}) {
@@ -197,7 +149,6 @@ async function sendAndLogNotification(prisma, {
   message,
   dedupKey
 }) {
-  await ensureNotificationEventSchema(prisma);
   const cleanRecipient = String(recipient || '').trim();
   if (!cleanRecipient || !message) return { skipped: true, reason: 'MISSING_RECIPIENT_OR_MESSAGE' };
 
@@ -215,14 +166,16 @@ async function sendAndLogNotification(prisma, {
     `${eventKey}:${new Date().toISOString().slice(0, 10)}:${crypto.createHash('sha1').update(message).digest('hex').slice(0, 12)}`
   ).slice(0, 155);
 
-  const dup = await prisma.$queryRawUnsafe(
-    'SELECT id FROM `customer_notification_logs` WHERE ispId = ? AND customerId = ? AND channel = ? AND dedupKey = ? LIMIT 1',
-    Number(ispId),
-    Number(customerId),
-    String(channel).toUpperCase(),
-    finalDedupKey
-  );
-  if (dup && dup.length > 0) {
+  const dup = await prisma.customerNotificationLog.findFirst({
+    where: {
+      ispId: Number(ispId),
+      customerId: Number(customerId),
+      channel: channelUpper,
+      dedupKey: finalDedupKey
+    },
+    select: { id: true }
+  });
+  if (dup) {
     return { skipped: true, reason: 'DUPLICATE_PREVENTED' };
   }
 
@@ -230,14 +183,14 @@ async function sendAndLogNotification(prisma, {
   let providerResponse = null;
 
   try {
-    if (String(channel).toUpperCase() === 'SMS') {
+    if (channelUpper === 'SMS') {
       const client = await resolveActiveSmsClient(prisma, ispId);
       if (!client) {
         return { skipped: true, reason: 'SMS_SERVICE_NOT_ENABLED' };
       }
       const res = await client.sendSms(cleanRecipient, message);
       providerResponse = JSON.stringify(res || {});
-    } else if (String(channel).toUpperCase() === 'EMAIL') {
+    } else if (channelUpper === 'EMAIL') {
       const { sendMail } = require('../utils/mailHelper');
       const res = await sendMail(ispId, {
         to: cleanRecipient,
@@ -252,22 +205,21 @@ async function sendAndLogNotification(prisma, {
     providerResponse = err.message;
   }
 
-  await prisma.$executeRawUnsafe(
-    `INSERT IGNORE INTO \`customer_notification_logs\`
-      (ispId, customerId, ruleId, eventKey, channel, recipient, subject, message, dedupKey, status, providerResponse)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    Number(ispId),
-    Number(customerId),
-    ruleId ? Number(ruleId) : null,
-    String(eventKey),
-    String(channel).toUpperCase(),
-    cleanRecipient,
-    subject ? String(subject).slice(0, 200) : null,
-    message,
-    finalDedupKey,
-    status,
-    providerResponse ? String(providerResponse).slice(0, 2000) : null
-  );
+  await prisma.customerNotificationLog.create({
+    data: {
+      ispId: Number(ispId),
+      customerId: Number(customerId),
+      ruleId: ruleId ? Number(ruleId) : null,
+      eventKey: String(eventKey),
+      channel: channelUpper,
+      recipient: cleanRecipient,
+      subject: subject ? String(subject).slice(0, 200) : null,
+      message,
+      dedupKey: finalDedupKey,
+      status,
+      providerResponse: providerResponse ? String(providerResponse).slice(0, 2000) : null
+    }
+  }).catch(() => {});
 
   return { sent: status === 'SENT', status, dedupKey: finalDedupKey };
 }
@@ -278,11 +230,14 @@ async function runScheduledNotificationEvents(prisma, ispId) {
   if (!flags.smsAllowed && !flags.emailAllowed) {
     return { rulesEvaluated: 0, smsSent: 0, emailSent: 0, skipped: 0, reason: 'NOTIFICATIONS_DISABLED' };
   }
-  const rules = await prisma.$queryRawUnsafe(
-    `SELECT * FROM \`notification_event_rules\`
-     WHERE ispId = ? AND isActive = 1 AND eventKey IN ('before_expiry', 'on_expiry', 'after_expiry')`,
-    Number(ispId)
-  );
+
+  const rules = await prisma.notificationEventRule.findMany({
+    where: {
+      ispId: Number(ispId),
+      isActive: true,
+      eventKey: { in: ['before_expiry', 'on_expiry', 'after_expiry'] }
+    }
+  });
 
   const summary = { rulesEvaluated: rules.length, smsSent: 0, emailSent: 0, skipped: 0 };
   const now = new Date();
@@ -319,7 +274,7 @@ async function runScheduledNotificationEvents(prisma, ispId) {
       if (!cust) continue;
       const customerName = cust.lead
         ? `${cust.lead.firstName || ''} ${cust.lead.lastName || ''}`.trim()
-        : `${cust.firstName || ''} ${cust.lastName || ''}`.trim() || cust.customerUniqueId || `Customer #${cust.id}`;
+        : (cust.customerUniqueId || `Customer #${cust.id}`);
       const planName = sub.packagePrice?.packagePlanDetails?.planName || sub.packagePrice?.packageName || 'Internet Package';
       const expiryDateStr = sub.planEnd ? new Date(sub.planEnd).toISOString().slice(0, 10) : '';
       const vars = {
@@ -333,7 +288,7 @@ async function runScheduledNotificationEvents(prisma, ispId) {
       const dedupKey = `${rule.eventKey}:rule-${rule.id}:${expiryDateStr}`;
 
       if (rule.sendSms && rule.smsTemplate) {
-        const phone = cust.lead?.phoneNumber || cust.phoneNumber || null;
+        const phone = cust.lead?.phoneNumber || null;
         if (phone) {
           const r = await sendAndLogNotification(prisma, {
             ispId,
@@ -351,7 +306,7 @@ async function runScheduledNotificationEvents(prisma, ispId) {
       }
 
       if (rule.sendEmail && rule.emailTemplate) {
-        const email = cust.lead?.email || cust.email || null;
+        const email = cust.lead?.email || null;
         if (email) {
           const r = await sendAndLogNotification(prisma, {
             ispId,

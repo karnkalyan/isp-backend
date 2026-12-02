@@ -13,6 +13,10 @@ function normalizeStr(v) {
   return String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+function normalizePlanSlug(v) {
+  return String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
 function normalizeDuration(v) {
   const s = normalizeStr(v);
   const m = s.match(/(\d+)\s*(day|month|year)/i);
@@ -58,7 +62,21 @@ async function importTempCollectionExcel(req, res) {
     }
 
     const sheet = wb.Sheets[wb.SheetNames[0]];
-    const rawRows = XLSX.utils.sheet_to_json(sheet, { range: 1, defval: '' });
+    const matrix = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+    const headerRowIdx = matrix.findIndex((r) =>
+      Array.isArray(r) && r.some((cell) => normalizeStr(cell) === 'username')
+    );
+    if (headerRowIdx === -1) {
+      return res.status(400).json({ success: false, error: 'Could not find "username" header column in Excel sheet.' });
+    }
+    const headers = matrix[headerRowIdx].map((h) => String(h || '').trim());
+    const rawRows = matrix.slice(headerRowIdx + 1).map((cells) => {
+      const obj = {};
+      headers.forEach((h, idx) => {
+        if (h) obj[h] = cells[idx] ?? '';
+      });
+      return obj;
+    }).filter((r) => String(r.username || '').trim() || String(r.primary_mobile || '').trim());
 
     // Preload packages, payment methods, and fiscal year for fast matching
     const [allPackages, paymentMethods, fiscalYear] = await Promise.all([
@@ -77,10 +95,19 @@ async function importTempCollectionExcel(req, res) {
 
     const pkgLookup = new Map();
     for (const p of allPackages) {
-      const planName = normalizeStr(p.packagePlanDetails?.planName || p.packageName);
       const dur = normalizeDuration(p.packageDuration || '1 month');
-      pkgLookup.set(`${planName}|${dur}`, p);
-      if (!pkgLookup.has(planName)) pkgLookup.set(planName, p);
+      const names = [
+        p.packagePlanDetails?.planName,
+        p.packageName
+      ].filter(Boolean);
+      for (const n of names) {
+        const clean = normalizeStr(n);
+        const slug = normalizePlanSlug(n);
+        pkgLookup.set(`${clean}|${dur}`, p);
+        pkgLookup.set(`${slug}|${dur}`, p);
+        if (!pkgLookup.has(clean)) pkgLookup.set(clean, p);
+        if (!pkgLookup.has(slug)) pkgLookup.set(slug, p);
+      }
     }
 
     const pmLookup = new Map();
@@ -155,12 +182,21 @@ async function importTempCollectionExcel(req, res) {
           continue;
         }
 
-        // 2. Match package price
+        // 2. Match package price (by exact normalized name or alphanumeric slug + duration)
         const planKey = normalizeStr(pkgNameRaw);
+        const slugKey = normalizePlanSlug(pkgNameRaw);
         const durKey = normalizeDuration(periodRaw || '1 month');
-        const matchedPkg = pkgLookup.get(`${planKey}|${durKey}`) || pkgLookup.get(planKey) || null;
+        const matchedPkg =
+          pkgLookup.get(`${planKey}|${durKey}`) ||
+          pkgLookup.get(`${slugKey}|${durKey}`) ||
+          pkgLookup.get(planKey) ||
+          pkgLookup.get(slugKey) ||
+          null;
         if (!matchedPkg) {
           summary.unmatchedPackages++;
+          if (summary.errors.length < 30) {
+            summary.errors.push(`Unmatched package for ${username}: "${pkgNameRaw}" (${periodRaw})`);
+          }
           continue;
         }
 
