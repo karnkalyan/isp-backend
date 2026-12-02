@@ -39,16 +39,16 @@ async function resolveFiscalYearId(prisma, ispId) {
   const active = await prisma.fiscalYear.findFirst({
     where: {
       ispId: Number(ispId),
-      isDeleted: false,
+      isEnabled: true,
       startDate: { lte: now },
       endDate: { gte: now }
     },
-    orderBy: [{ isActive: 'desc' }, { startDate: 'desc' }]
+    orderBy: [{ startDate: 'desc' }]
   });
   if (active) return active.id;
   const fallback = await prisma.fiscalYear.findFirst({
-    where: { ispId: Number(ispId), isDeleted: false },
-    orderBy: [{ isActive: 'desc' }, { startDate: 'desc' }]
+    where: { ispId: Number(ispId), isEnabled: true },
+    orderBy: [{ startDate: 'desc' }]
   });
   return fallback?.id || null;
 }
@@ -57,7 +57,7 @@ async function resolveNepalPayMethodId(prisma, ispId) {
   const existing = await prisma.billingPaymentMethod.findFirst({
     where: {
       ispId: Number(ispId),
-      isDeleted: false,
+      isEnabled: true,
       code: { in: ['NEPALPAY_QR', 'NEPALPAY', 'CONNECTIPS'] }
     }
   });
@@ -128,12 +128,41 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef = null, 
         now
       );
 
+      let activeSubId;
+      if (currentSub) {
+        await prisma.customerSubscription.update({
+          where: { id: currentSub.id },
+          data: {
+            package: pkgPrice.id,
+            planStart: baseStart,
+            planEnd: newEndDate,
+            isActive: true,
+            isTrial: false,
+            graceDaysBalance: Math.max(0, Number(currentSub.graceDaysBalance || 0) - Number(deductedGraceDays || 0))
+          }
+        });
+        activeSubId = currentSub.id;
+      } else {
+        const createdSub = await prisma.customerSubscription.create({
+          data: {
+            customerId,
+            package: pkgPrice.id,
+            planStart: baseStart,
+            planEnd: newEndDate,
+            isActive: true,
+            isTrial: false,
+            isInvoicing: true
+          }
+        });
+        activeSubId = createdSub.id;
+      }
+
       const fiscalYearId = await resolveFiscalYearId(prisma, ispId);
       const planTitle = pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName || 'Internet Package';
       const order = await prisma.customerOrderManagement.create({
         data: {
-          ispId,
           customerId,
+          subscriptionId: activeSubId,
           package: pkgPrice.id,
           fiscalYearId: fiscalYearId || undefined,
           totalAmount: amount,
@@ -156,32 +185,6 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef = null, 
         }
       });
       completedOrderId = order.id;
-
-      if (currentSub) {
-        await prisma.customerSubscription.update({
-          where: { id: currentSub.id },
-          data: {
-            package: pkgPrice.id,
-            planStart: baseStart,
-            planEnd: newEndDate,
-            isActive: true,
-            isTrial: false,
-            graceDaysBalance: Math.max(0, Number(currentSub.graceDaysBalance || 0) - Number(deductedGraceDays || 0))
-          }
-        });
-      } else {
-        await prisma.customerSubscription.create({
-          data: {
-            customerId,
-            package: pkgPrice.id,
-            planStart: baseStart,
-            planEnd: newEndDate,
-            isActive: true,
-            isTrial: false,
-            isInvoicing: true
-          }
-        });
-      }
 
       await prisma.customer.update({
         where: { id: customerId },
@@ -259,7 +262,7 @@ async function generateDynamicQr(req, res) {
 
     if (resolvedOrderId) {
       const order = await prisma.customerOrderManagement.findFirst({
-        where: { id: resolvedOrderId, customerId, ispId, isDeleted: false }
+        where: { id: resolvedOrderId, customerId, isDeleted: false }
       });
       if (!order) {
         return res.status(404).json({ success: false, error: 'Invoice/Order not found.' });

@@ -67,11 +67,11 @@ async function importTempCollectionExcel(req, res) {
         include: { packagePlanDetails: { select: { id: true, planName: true } } }
       }),
       prisma.billingPaymentMethod.findMany({
-        where: { ispId, isDeleted: false }
+        where: { ispId, isEnabled: true }
       }),
       prisma.fiscalYear.findFirst({
-        where: { ispId, isDeleted: false },
-        orderBy: [{ isActive: 'desc' }, { startDate: 'desc' }]
+        where: { ispId, isEnabled: true },
+        orderBy: [{ startDate: 'desc' }]
       })
     ]);
 
@@ -190,19 +190,49 @@ async function importTempCollectionExcel(req, res) {
           const planTitle = matchedPkg.packagePlanDetails?.planName || matchedPkg.packageName || pkgNameRaw;
           const durationLabel = matchedPkg.packageDuration || periodRaw || '1 Month';
 
+          // Update or create subscription FIRST so we have a valid subscriptionId for CustomerOrderManagement
+          let activeSubId;
+          if (latestSub) {
+            await prisma.customerSubscription.update({
+              where: { id: latestSub.id },
+              data: {
+                package: matchedPkg.id,
+                planStart: orderDate,
+                planEnd: targetExpiry,
+                isActive: targetExpiry > now,
+                isTrial: false,
+                graceDaysBalance: 0
+              }
+            });
+            activeSubId = latestSub.id;
+          } else {
+            const createdSub = await prisma.customerSubscription.create({
+              data: {
+                customerId: customer.id,
+                package: matchedPkg.id,
+                planStart: orderDate,
+                planEnd: targetExpiry,
+                isActive: targetExpiry > now,
+                isTrial: false,
+                isInvoicing: true
+              }
+            });
+            activeSubId = createdSub.id;
+          }
+
           // Avoid duplicate order if same invoiceId already exists for this customer
           let existingOrder = null;
           if (invoiceNumber) {
             existingOrder = await prisma.customerOrderManagement.findFirst({
-              where: { ispId, customerId: customer.id, invoiceId: invoiceNumber, isDeleted: false }
+              where: { customerId: customer.id, invoiceId: invoiceNumber, isDeleted: false }
             });
           }
 
           if (!existingOrder) {
             await prisma.customerOrderManagement.create({
               data: {
-                ispId,
                 customerId: customer.id,
+                subscriptionId: activeSubId,
                 package: matchedPkg.id,
                 fiscalYearId: fiscalYear?.id || undefined,
                 invoiceId: invoiceNumber || undefined,
@@ -223,32 +253,6 @@ async function importTempCollectionExcel(req, res) {
                     }
                   ]
                 }
-              }
-            });
-          }
-
-          if (latestSub) {
-            await prisma.customerSubscription.update({
-              where: { id: latestSub.id },
-              data: {
-                package: matchedPkg.id,
-                planStart: orderDate,
-                planEnd: targetExpiry,
-                isActive: targetExpiry > now,
-                isTrial: false,
-                graceDaysBalance: 0
-              }
-            });
-          } else {
-            await prisma.customerSubscription.create({
-              data: {
-                customerId: customer.id,
-                package: matchedPkg.id,
-                planStart: orderDate,
-                planEnd: targetExpiry,
-                isActive: targetExpiry > now,
-                isTrial: false,
-                isInvoicing: true
               }
             });
           }
