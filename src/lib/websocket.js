@@ -3,6 +3,7 @@ const jwt = require('jsonwebtoken');
 const cookie = require('cookie');
 const EventEmitter = require('events');
 const prisma = require('../../prisma/client');
+const { computeEffectivePermissions } = require('../utils/permissionHelper');
 const YeastarService = require('../services/yeaster.service');
 
 const ACCESS_SECRET = process.env.ACCESS_SECRET;
@@ -77,24 +78,31 @@ class WebSocketManager {
                     yeastarExt: true,
                     role: {
                         select: {
-                            name: true,                // ✅ role.name guaranteed
+                            name: true,
                             permissions: {
-                                select: { name: true }
+                                select: { id: true, name: true, menuName: true }
                             }
+                        }
+                    },
+                    userPermissions: {
+                        select: {
+                            permissionId: true,
+                            isAllowed: true,
+                            permission: { select: { id: true, name: true, menuName: true } }
                         }
                     }
                 }
             });
 
 
-            const authUser = {
+            const authUser = user ? {
                 id: user.id,
                 email: user.email,
-                role: user.role?.name ?? null, // ✅ SAFE, EXPLICIT
-                permissions: user.role?.permissions.map(p => p.name) ?? [],
+                role: user.role?.name ?? null,
+                permissions: computeEffectivePermissions(user.role?.permissions, user.userPermissions).permissionNames,
                 ispId: user.ispId,
                 extId: user.yeastarExt
-            };
+            } : null;
 
 
 
@@ -227,10 +235,17 @@ class WebSocketManager {
                 select: {
                     role: {
                         select: {
-                            name: true,                // ✅ role.name guaranteed
+                            name: true,
                             permissions: {
-                                select: { name: true }
+                                select: { id: true, name: true, menuName: true }
                             }
+                        }
+                    },
+                    userPermissions: {
+                        select: {
+                            permissionId: true,
+                            isAllowed: true,
+                            permission: { select: { id: true, name: true, menuName: true } }
                         }
                     }
                 }
@@ -238,7 +253,7 @@ class WebSocketManager {
 
             if (!user || !user.role) return [];
 
-            return user.role.permissions.map(p => p.name);
+            return computeEffectivePermissions(user.role.permissions, user.userPermissions).permissionNames;
 
         } catch (error) {
             console.error(`[WS Permissions Error] User ${userId}:`, error);
