@@ -404,13 +404,13 @@ class AsteriskController {
         });
       }
 
-      // Ignore any stale DB rows older than 2 hours
-      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      // Ignore any stale DB rows older than 30 minutes
+      const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
       const dbActiveCalls = await this.prisma.asteriskActiveCall.findMany({
         where: {
           ispId,
           isActive: true,
-          updatedAt: { gte: twoHoursAgo }
+          updatedAt: { gte: thirtyMinutesAgo }
         },
         orderBy: { updatedAt: 'desc' }
       }).catch(() => []);

@@ -204,7 +204,7 @@ class AsteriskListenerService extends EventEmitter {
     });
   }
 
-  #getRecentQueueCaller(selfExt = '', maxAgeMs = 60000) {
+  #getRecentQueueCaller(selfExt = '', maxAgeMs = 45000) {
     if (!this.#recentQueueCaller) return '';
     if (Date.now() - this.#recentQueueCaller.ts > maxAgeMs) {
       this.#recentQueueCaller = null;
@@ -216,18 +216,24 @@ class AsteriskListenerService extends EventEmitter {
     return '';
   }
 
-  #resolveCaller(callId, fallbackCandidates = [], selfExt = '') {
-    const rootId = this.#resolveRootCallId(callId);
-    for (const idCandidate of [rootId, callId]) {
+  #resolveCaller(rawCallId, directCandidates = [], selfExt = '') {
+    // 1. Prioritize direct header/state candidates (e.g. ConnectedLineNum, cached.caller, CallerIDNum)
+    for (const candidate of directCandidates) {
+      if (isValidCallerNumber(candidate, selfExt)) {
+        return String(candidate).trim();
+      }
+    }
+    // 2. Check #callersByLinkedId across rootId and rawCallId
+    const rootId = this.#resolveRootCallId(rawCallId);
+    for (const idCandidate of [rootId, rawCallId]) {
       if (idCandidate && this.#callersByLinkedId.has(idCandidate)) {
         const saved = this.#callersByLinkedId.get(idCandidate).caller;
         if (isValidCallerNumber(saved, selfExt)) return saved;
       }
     }
-    for (const candidate of fallbackCandidates) {
-      if (isValidCallerNumber(candidate, selfExt)) {
-        return String(candidate).trim();
-      }
+    // 3. Fallback to recent queue Join caller for static queue agent extension legs (within 45s)
+    if (isNumericExtension(selfExt)) {
+      return this.#getRecentQueueCaller(selfExt, 45000);
     }
     return '';
   }
@@ -272,6 +278,41 @@ class AsteriskListenerService extends EventEmitter {
           caller: isValidCallerNumber(callerNum) ? String(callerNum).trim() : (existing.caller || ''),
           direction: 'inbound'
         });
+      }
+    } else if (lower === 'newcallerid') {
+      const channel = event.Channel || '';
+      const chanExt = extractExtensionFromChannel(channel);
+      if (isNumericExtension(chanExt)) {
+        const cached = this.#channelState.get(channel) || {};
+        const rawUniqueId = event.Linkedid || event.LinkedID || event.Uniqueid || event.UniqueID || channel;
+        const rootId = this.#resolveRootCallId(cached.uniqueid || rawUniqueId);
+        const callerId = this.#resolveCaller(
+          rootId,
+          [event.ConnectedLineNum, event.CallerIDNum, event.CallerID],
+          chanExt
+        );
+        if (isValidCallerNumber(callerId, chanExt)) {
+          const direction = cached.direction || (isNumericExtension(callerId) ? 'internal' : 'inbound');
+          this.#rememberCaller(rootId, callerId, direction);
+          this.#channelState.set(channel, {
+            ...cached,
+            uniqueid: rootId,
+            caller: callerId,
+            called: cached.called || chanExt,
+            extension: chanExt,
+            direction
+          });
+          if (this.#prisma) {
+            await this.#prisma.asteriskActiveCall.updateMany({
+              where: {
+                ispId: this.#ispId,
+                OR: [{ callid: rootId }, { channelid: channel }],
+                caller: 'Unknown'
+              },
+              data: { caller: callerId, updatedAt: new Date() }
+            }).catch(() => { });
+          }
+        }
       }
     } else if (lower === 'newchannel') {
       const channel = event.Channel || '';
@@ -371,13 +412,17 @@ class AsteriskListenerService extends EventEmitter {
         }).catch(() => { });
       }
 
+      const numericCallerIdName = /^\d{3,}$/.test(String(event.CallerIDName || '').trim())
+        ? String(event.CallerIDName).trim()
+        : '';
       const callerId = this.#resolveCaller(
         rootId,
         [
-          srcCached.caller,
           event.CallerIDNum,
-          event.CallerID,
           event.ConnectedLineNum,
+          numericCallerIdName,
+          srcCached.caller,
+          event.CallerID,
           srcExt
         ],
         destExt
@@ -507,13 +552,11 @@ class AsteriskListenerService extends EventEmitter {
       const rootId = this.#resolveRootCallId(cached.uniqueid || rawUniqueId);
 
       // In Asterisk 11 queue/ringing legs, ConnectedLineNum carries the real external caller while CallerIDNum == chanExt
-      const recentQueue = !isTrunkChannelName(channel) ? this.#getRecentQueueCaller(chanExt) : '';
       const callerCandidates = [
         event.ConnectedLineNum,
         cached.caller,
         event.CallerIDNum,
-        event.CallerID,
-        recentQueue
+        event.CallerID
       ];
 
       if (stateDesc === 'ringing') {
@@ -523,7 +566,7 @@ class AsteriskListenerService extends EventEmitter {
         const direction =
           cached.direction ||
           (linkedMeta && linkedMeta.direction) ||
-          (recentQueue ? 'inbound' : (isNumericExtension(callerId) && isNumericExtension(calledExt) ? 'internal' : 'inbound'));
+          (isNumericExtension(callerId) && isNumericExtension(calledExt) ? 'internal' : 'inbound');
 
         if (isValidCallerNumber(callerId, chanExt)) {
           this.#rememberCaller(rootId, callerId, direction);
@@ -711,18 +754,21 @@ class AsteriskListenerService extends EventEmitter {
       ];
       if (orConditions.length === 0) return;
 
-      const activeCall = await this.#prisma.asteriskActiveCall.findFirst({
+      const matchedCalls = await this.#prisma.asteriskActiveCall.findMany({
         where: {
           ispId: this.#ispId,
           OR: orConditions
         }
       });
 
-      if (activeCall) {
-        await this.#prisma.asteriskActiveCall.delete({
-          where: { id: activeCall.id }
-        }).catch(() => { });
+      await this.#prisma.asteriskActiveCall.deleteMany({
+        where: {
+          ispId: this.#ispId,
+          OR: orConditions
+        }
+      }).catch(() => { });
 
+      for (const activeCall of matchedCalls) {
         const durationSec = activeCall.startTime
           ? Math.max(0, Math.round((Date.now() - new Date(activeCall.startTime).getTime()) / 1000))
           : 0;
