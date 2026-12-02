@@ -12,6 +12,7 @@ const { formatRadiusExpiration } = require('../utils/radiusExpiration');
 const getDriver = require('../drivers');
 const { syncOrderToAccounting } = require('../services/accountingInvoice.service');
 const { atPlanBoundary, getDeductibleRenewalBase } = require('../utils/dateHelper');
+const { syncCustomerRadius: radiusSync } = require('../utils/customerRadiusHelper');
 
 function getSubscriptionRenewalBase(subscription, now = new Date()) {
   return getDeductibleRenewalBase(subscription, now);
@@ -7497,5 +7498,6 @@ module.exports = {
   disconnectPoolSessions,
   disconnectFilteredCustomerSessions,
   disconnectBySessionId,
-  checkUsernameAvailability
+  checkUsernameAvailability,
+  radiusSync
 };

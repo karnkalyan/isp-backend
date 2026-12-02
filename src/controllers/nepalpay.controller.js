@@ -1,5 +1,5 @@
 const { NepalPayQrClient } = require('../services/nepalpay.service');
-const { radiusSync } = require('./customer.controller');
+const { syncCustomerRadius: radiusSync } = require('../utils/customerRadiusHelper');
 const { calculateExpiryWithGraceDeduction } = require('../utils/dateHelper');
 
 // Table nepalpay_qr_transactions is managed declaratively via prisma/schema.prisma (NepalPayQrTransaction)

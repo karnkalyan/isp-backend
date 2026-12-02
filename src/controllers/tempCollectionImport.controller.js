@@ -1,7 +1,8 @@
 const path = require('path');
 const fs = require('fs');
 const XLSX = require('xlsx');
-const { radiusSync } = require('./customer.controller');
+const { syncCustomerRadius } = require('../utils/customerRadiusHelper');
+const { RadiusClient } = require('../services/radiusClient');
 const { atPlanBoundary } = require('../utils/dateHelper');
 
 const DEFAULT_EXCEL_PATH = path.resolve(
@@ -48,6 +49,7 @@ async function importTempCollectionExcel(req, res) {
   const prisma = req.prisma;
   const ispId = Number(req.ispId);
   const dryRun = String(req.body?.dryRun ?? req.query?.dryRun ?? 'false').toLowerCase() === 'true';
+  const syncSkippedRadius = String(req.body?.syncSkippedRadius ?? req.query?.syncSkippedRadius ?? 'false').toLowerCase() === 'true';
 
   try {
     let wb;
@@ -82,7 +84,7 @@ async function importTempCollectionExcel(req, res) {
     const [allPackages, paymentMethods, fiscalYear] = await Promise.all([
       prisma.packagePrice.findMany({
         where: { ispId, isDeleted: false },
-        include: { packagePlanDetails: { select: { id: true, planName: true } } }
+        include: { packagePlanDetails: { select: { id: true, planName: true, planCode: true } } }
       }),
       prisma.billingPaymentMethod.findMany({
         where: { ispId, isEnabled: true }
@@ -130,6 +132,14 @@ async function importTempCollectionExcel(req, res) {
     };
 
     const now = new Date();
+    let radiusClient = null;
+    if (!dryRun) {
+      try {
+        radiusClient = await RadiusClient.create(ispId);
+      } catch (rInitErr) {
+        console.warn('[TEMP COLLECTION IMPORT] RADIUS client init warning:', rInitErr.message);
+      }
+    }
 
     for (let i = 0; i < rawRows.length; i++) {
       const row = rawRows[i];
@@ -213,6 +223,18 @@ async function importTempCollectionExcel(req, res) {
         const existingExpiryYmd = toYmd(latestSub?.planEnd);
 
         if (existingPkgId && Number(existingPkgId) === Number(matchedPkg.id) && existingExpiryYmd === targetExpiryYmd) {
+          if (!dryRun && syncSkippedRadius) {
+            await syncCustomerRadius(prisma, customer.id, {
+              planCode: matchedPkg.packagePlanDetails?.planCode || matchedPkg.packagePlanDetails?.planName || null,
+              expiration: targetExpiry,
+              radiusClient,
+              disconnect: targetExpiry > now
+            })
+              .then((r) => { if (r?.synced) summary.radiusSynced++; })
+              .catch((e) => {
+                if (summary.errors.length < 30) summary.errors.push(`RADIUS ${username}: ${e.message}`);
+              });
+          }
           summary.skippedSamePlanAndExpiry++;
           if (summary.sampleSkipped.length < 10) {
             summary.sampleSkipped.push({ username, package: pkgNameRaw, period: periodRaw, expiry: targetExpiryYmd });
@@ -302,8 +324,13 @@ async function importTempCollectionExcel(req, res) {
             }
           });
 
-          await radiusSync(prisma, customer.id, { forceEnable: targetExpiry > now })
-            .then(() => { summary.radiusSynced++; })
+          await syncCustomerRadius(prisma, customer.id, {
+            planCode: matchedPkg.packagePlanDetails?.planCode || matchedPkg.packagePlanDetails?.planName || null,
+            expiration: targetExpiry,
+            radiusClient,
+            disconnect: targetExpiry > now
+          })
+            .then((r) => { if (r?.synced) summary.radiusSynced++; })
             .catch((e) => {
               if (summary.errors.length < 30) summary.errors.push(`RADIUS ${username}: ${e.message}`);
             });
