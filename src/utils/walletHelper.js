@@ -28,7 +28,16 @@ async function validateAndDeductWalletForRecharge(tx, {
   }
 
   const numericIspId = Number(ispId);
-  const resolvedSubBranchId = customer?.subBranchId || customer?.lead?.subBranchId || null;
+  let resolvedSubBranchId = customer?.subBranchId || customer?.lead?.subBranchId || null;
+  if (!resolvedSubBranchId && customer?.leadId) {
+    const leadRows = await tx.$queryRawUnsafe(
+      'SELECT subBranchId FROM `leads` WHERE id = ? LIMIT 1',
+      Number(customer.leadId)
+    );
+    if (leadRows?.[0]?.subBranchId) {
+      resolvedSubBranchId = Number(leadRows[0].subBranchId);
+    }
+  }
   const effectiveBranchId = resolvedSubBranchId
     ? Number(resolvedSubBranchId)
     : (customer?.branchId ? Number(customer.branchId) : null);

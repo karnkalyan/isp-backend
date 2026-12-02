@@ -108,11 +108,19 @@ const isAuthenticatedMiddleware = (prisma) => {
 
     // Only global roles bypass branch restrictions; non-global roles (e.g. Branch Support) are always branch-scoped
     const roleName = user.role?.name?.toLowerCase() || '';
-    const isGlobal = roleName === 'administrator' || roleName === 'admin' || roleName === 'isp_admin' || roleName === 'global manager' || roleName.startsWith('global ');
+    const isGlobal = [
+      'administrator',
+      'admin',
+      'super admin',
+      'superadmin',
+      'isp_admin',
+      'isp admin',
+      'global manager'
+    ].includes(roleName) || roleName.startsWith('global ');
     const isAllAccess = isGlobal;
-    let hasAccess = isAllAccess || 
-                     user.branchId === selectedBranchId || 
-                     user.userBranches.some(ub => ub.branchId === selectedBranchId);
+    let hasAccess = isAllAccess ||
+      user.branchId === selectedBranchId ||
+      user.userBranches.some(ub => ub.branchId === selectedBranchId);
 
     // Fast bottom-up parent check for sub-branches
     if (selectedBranchId && !hasAccess) {
@@ -138,7 +146,7 @@ const isAuthenticatedMiddleware = (prisma) => {
       try {
         const impDecoded = jwt.verify(impersonatorCookie, ACCESS_SECRET);
         if (impDecoded?.adminId) isImpersonatingAdmin = true;
-      } catch (_) {}
+      } catch (_) { }
     }
 
     const isSwitchBranchRoute = /\/auth\/switch-branch/i.test(req.originalUrl || req.url || '');
