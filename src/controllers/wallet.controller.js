@@ -722,14 +722,7 @@ async function getMyWalletBalance(req, res, next) {
     }));
     const branchById = new Map(allBranches.map((b) => [b.id, b]));
 
-    const rawHeaderBranch = req.headers['x-selected-branch-id'] || req.headers['x-branch-id'];
-    const explicitHeaderBranchId = rawHeaderBranch && String(rawHeaderBranch).toLowerCase() !== 'all'
-      ? (parseInt(rawHeaderBranch, 10) || null)
-      : null;
-    const effectiveBranchId = req.branchId
-      ? Number(req.branchId)
-      : explicitHeaderBranchId;
-    const isGlobal = !effectiveBranchId;
+    const isGlobal = !req.branchId;
     if (isGlobal) {
       const organizations = allBranches
         .filter((b) => !b.parentId)
@@ -793,8 +786,8 @@ async function getMyWalletBalance(req, res, next) {
       });
     }
 
-    // Scoped Organization or Sub-Branch user (or global user with a specific branch/org selected)
-    const activeBranchId = effectiveBranchId;
+    // Scoped Organization or Sub-Branch user
+    const activeBranchId = Number(req.branchId || req.selectedBranchId || req.user?.branchId);
     const activeBranch = branchById.get(activeBranchId) || null;
 
     if (!activeBranch) {
