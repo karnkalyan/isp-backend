@@ -176,7 +176,7 @@ class AsteriskListenerService extends EventEmitter {
       const chanExt = extractExtensionFromChannel(channel);
       const callerId = event.CallerIDNum || event.CallerID || '';
       const exten = event.Exten || event.ConnectedLineNum || '';
-      const uniqueid = event.Uniqueid || event.Linkedid || channel;
+      const uniqueid = event.Linkedid || event.Uniqueid || channel;
 
       // Cache initial channel info; note: for destination leg SIP/1007-xxx, CallerIDNum is often "1007" and Exten is empty
       this.#channelState.set(channel, {
@@ -223,9 +223,10 @@ class AsteriskListenerService extends EventEmitter {
       const destChannel = event.Destination || event.DestChannel || '';
       const srcExt = extractExtensionFromChannel(srcChannel);
       const destExt = extractExtensionFromChannel(destChannel);
-      const callerId = event.CallerIDNum || event.CallerID || srcExt || '';
+      const srcCached = this.#channelState.get(srcChannel) || {};
+      const callerId = event.CallerIDNum || event.CallerID || srcCached.caller || srcExt || '';
       const calledExt = destExt || event.Dialstring || '';
-      const uniqueid = event.DestUniqueID || event.Uniqueid || destChannel || srcChannel;
+      const uniqueid = srcCached.uniqueid || event.Linkedid || event.DestUniqueID || event.Uniqueid || destChannel || srcChannel;
       const direction = isNumericExtension(srcExt) ? 'internal' : 'inbound';
 
       if (destChannel) {
@@ -264,7 +265,7 @@ class AsteriskListenerService extends EventEmitter {
       const agentChannel = event.AgentCalled || event.MemberName || '';
       const destExt = extractExtensionFromChannel(agentChannel) || String(event.MemberName || '').replace(/\D/g, '');
       const callerId = event.CallerIDNum || event.CallerID || '';
-      const uniqueid = event.Uniqueid || event.Linkedid || agentChannel;
+      const uniqueid = event.Linkedid || event.Uniqueid || agentChannel;
 
       if (destExt) {
         this.#channelState.set(agentChannel, {
@@ -274,6 +275,16 @@ class AsteriskListenerService extends EventEmitter {
           extension: destExt,
           direction: 'inbound'
         });
+        // Also map ;2 local leg so subsequent Dial event shares the exact same callid
+        if (agentChannel.endsWith(';1')) {
+          this.#channelState.set(agentChannel.replace(/;1$/, ';2'), {
+            uniqueid,
+            caller: callerId,
+            called: destExt,
+            extension: destExt,
+            direction: 'inbound'
+          });
+        }
 
         this.#broadcast('asterisk.call.start', {
           ispId: this.#ispId,
@@ -306,7 +317,7 @@ class AsteriskListenerService extends EventEmitter {
         // Destination extension channel is actively ringing
         const callerId = cached.caller || event.ConnectedLineNum || event.CallerIDNum || '';
         const calledExt = cached.called || chanExt || event.Exten || '';
-        const uniqueid = cached.uniqueid || event.Uniqueid || channel;
+        const uniqueid = cached.uniqueid || event.Linkedid || event.Uniqueid || channel;
         const direction = cached.direction || (isNumericExtension(callerId) ? 'internal' : 'inbound');
 
         this.#channelState.set(channel, {
@@ -341,7 +352,7 @@ class AsteriskListenerService extends EventEmitter {
       } else if (stateDesc === 'up') {
         const callerId = cached.caller || event.CallerIDNum || event.CallerID || '';
         const calledExt = cached.called || chanExt || event.Exten || event.ConnectedLineNum || '';
-        const uniqueid = cached.uniqueid || event.Uniqueid || channel;
+        const uniqueid = cached.uniqueid || event.Linkedid || event.Uniqueid || channel;
 
         this.#broadcast('asterisk.call.answered', {
           ispId: this.#ispId,
@@ -372,7 +383,7 @@ class AsteriskListenerService extends EventEmitter {
     } else if (lower === 'hangup') {
       const channel = event.Channel || '';
       const cached = this.#channelState.get(channel);
-      const uniqueid = (cached && cached.uniqueid) || event.Uniqueid || channel;
+      const uniqueid = (cached && cached.uniqueid) || event.Linkedid || event.Uniqueid || channel;
       this.#channelState.delete(channel);
 
       this.#broadcast('asterisk.call.end', {
@@ -400,13 +411,13 @@ class AsteriskListenerService extends EventEmitter {
 
   async #upsertActiveCall({ callid, channelid, caller, called, extension, direction, status }) {
     if (!this.#prisma) return;
-    try {
-      const safeCallId = callid || channelid || `chan_${Date.now()}`;
-      const safeChannelId = channelid || safeCallId;
-      const safeCaller = caller || '-';
-      const safeCalled = called || extension || '-';
-      const safeExtension = extension || (isNumericExtension(safeCalled) ? safeCalled : safeCaller);
+    const safeCallId = callid || channelid || `chan_${Date.now()}`;
+    const safeChannelId = channelid || safeCallId;
+    const safeCaller = caller || '-';
+    const safeCalled = called || extension || '-';
+    const safeExtension = extension || (isNumericExtension(safeCalled) ? safeCalled : safeCaller);
 
+    try {
       await this.#prisma.asteriskActiveCall.upsert({
         where: { callid: safeCallId },
         update: {
@@ -432,25 +443,27 @@ class AsteriskListenerService extends EventEmitter {
         }
       });
     } catch (err) {
-      // Fallback if schema does not have extension or isActive column
+      // Fallback if schema omits extension column while preserving isActive: true
       try {
         await this.#prisma.asteriskActiveCall.upsert({
-          where: { callid: callid || channelid },
+          where: { callid: safeCallId },
           update: {
-            channelid: channelid || callid,
+            channelid: safeChannelId,
             status,
-            caller: caller || '-',
-            called: called || extension || '-',
+            caller: safeCaller,
+            called: safeCalled,
+            isActive: true,
             updatedAt: new Date()
           },
           create: {
             ispId: this.#ispId,
-            callid: callid || channelid,
-            channelid: channelid || callid,
-            caller: caller || '-',
-            called: called || extension || '-',
+            callid: safeCallId,
+            channelid: safeChannelId,
+            caller: safeCaller,
+            called: safeCalled,
             status,
-            direction: direction || 'inbound'
+            direction: direction || 'inbound',
+            isActive: true
           }
         });
       } catch (_) { }
