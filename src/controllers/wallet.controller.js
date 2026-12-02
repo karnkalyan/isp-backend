@@ -692,7 +692,8 @@ async function getMyWalletBalance(req, res, next) {
 
   try {
     const roleLower = String(req.user?.role || '').toLowerCase();
-    if (roleLower === 'customer') {
+    const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+    if (roleLower === 'customer' || !userPerms.includes('finance_show_balance_header')) {
       return res.json({ success: true, data: null });
     }
 
@@ -720,7 +721,8 @@ async function getMyWalletBalance(req, res, next) {
     }));
     const branchById = new Map(allBranches.map((b) => [b.id, b]));
 
-    const isGlobal = !req.branchId;
+    const effectiveBranchId = Number(req.selectedBranchId || req.branchId || req.user?.branchId || 0) || null;
+    const isGlobal = !effectiveBranchId;
     if (isGlobal) {
       const organizations = allBranches
         .filter((b) => !b.parentId)
@@ -784,8 +786,8 @@ async function getMyWalletBalance(req, res, next) {
       });
     }
 
-    // Scoped Organization or Sub-Branch user
-    const activeBranchId = Number(req.selectedBranchId || req.branchId || req.user?.branchId);
+    // Scoped Organization or Sub-Branch user (or global user with a specific branch/org selected)
+    const activeBranchId = effectiveBranchId;
     const activeBranch = branchById.get(activeBranchId) || null;
 
     if (!activeBranch) {
@@ -807,7 +809,7 @@ async function getMyWalletBalance(req, res, next) {
     }
 
     if (activeBranch.parentId) {
-      // Sub-Branch user: show BOTH parent Organization remaining balance & this Sub-Branch remaining balance
+      // Sub-Branch user or selected Sub-Branch: show ONLY this Sub-Branch's own remaining balance
       const parentOrg = branchById.get(activeBranch.parentId) || null;
       return res.json({
         success: true,
@@ -815,14 +817,7 @@ async function getMyWalletBalance(req, res, next) {
           scope: 'BRANCH',
           canManageCompanyWallet: false,
           company: null,
-          organization: parentOrg
-            ? {
-                id: parentOrg.id,
-                name: parentOrg.name,
-                code: parentOrg.code,
-                walletBalance: parentOrg.walletBalance
-              }
-            : null,
+          organization: null,
           branch: {
             id: activeBranch.id,
             name: activeBranch.name,
@@ -830,10 +825,10 @@ async function getMyWalletBalance(req, res, next) {
             parentId: activeBranch.parentId,
             walletBalance: activeBranch.walletBalance
           },
-          totalOrganizationBalance: parentOrg ? parentOrg.walletBalance : 0,
+          totalOrganizationBalance: 0,
           totalSubBranchBalance: activeBranch.walletBalance,
           totalRemaining: activeBranch.walletBalance,
-          organizations: parentOrg ? [parentOrg] : [],
+          organizations: [],
           subBranches: [
             {
               ...activeBranch,
