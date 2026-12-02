@@ -3308,6 +3308,27 @@ async function getCustomerById(req, res, next) {
       return res.status(404).json({ error: "Customer not found" });
     }
 
+    // Keep customer's subBranch/branch in sync if Lead has a subBranchId that wasn't copied to customer yet
+    if (!customer.subBranchId && customer.lead?.subBranchId) {
+      const syncedBranchId = customer.lead.branchId || customer.branchId || null;
+      const syncedSubBranchId = Number(customer.lead.subBranchId);
+      await req.prisma.customer.update({
+        where: { id: customer.id },
+        data: {
+          subBranchId: syncedSubBranchId,
+          ...(syncedBranchId && !customer.branchId ? { branchId: Number(syncedBranchId) } : {})
+        }
+      }).catch(() => {});
+      const syncedSubBranch = await req.prisma.branch.findUnique({
+        where: { id: syncedSubBranchId },
+        select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } }
+      });
+      if (syncedSubBranch) {
+        customer.subBranchId = syncedSubBranchId;
+        customer.subBranch = syncedSubBranch;
+      }
+    }
+
     // Fallback: if no active subscription row exists (e.g. imported/migrated/deactivated),
     // surface the latest subscription record so Grace Period / Set Expiry controls remain accessible.
     if (!customer.customerSubscriptions || customer.customerSubscriptions.length === 0) {

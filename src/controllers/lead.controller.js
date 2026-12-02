@@ -657,6 +657,16 @@ async function updateLead(req, res, next) {
       }
     });
 
+    if (branchId !== undefined || subBranchId !== undefined) {
+      const customerBranchUpdate = {};
+      if (branchId !== undefined) customerBranchUpdate.branchId = updateData.branchId;
+      if (subBranchId !== undefined) customerBranchUpdate.subBranchId = updateData.subBranchId;
+      await req.prisma.customer.updateMany({
+        where: { leadId: updatedLead.id, ispId: req.ispId, isDeleted: false },
+        data: customerBranchUpdate
+      });
+    }
+
     await logAudit(req.prisma, req.user?.id, 'LEAD_UPDATE', { id: updatedLead.id, firstName: updatedLead.firstName, lastName: updatedLead.lastName }, req);
 
     return res.status(200).json(updatedLead);

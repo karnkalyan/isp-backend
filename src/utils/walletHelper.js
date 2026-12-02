@@ -28,8 +28,9 @@ async function validateAndDeductWalletForRecharge(tx, {
   }
 
   const numericIspId = Number(ispId);
-  const effectiveBranchId = customer?.subBranchId
-    ? Number(customer.subBranchId)
+  const resolvedSubBranchId = customer?.subBranchId || customer?.lead?.subBranchId || null;
+  const effectiveBranchId = resolvedSubBranchId
+    ? Number(resolvedSubBranchId)
     : (customer?.branchId ? Number(customer.branchId) : null);
 
   const methodCode = String(paymentMethod || 'CASH').trim().toUpperCase().slice(0, 60);
