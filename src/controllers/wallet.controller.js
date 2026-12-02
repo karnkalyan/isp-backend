@@ -691,9 +691,10 @@ async function getMyWalletBalance(req, res, next) {
   const ispId = Number(req.ispId);
 
   try {
-    const roleLower = String(req.user?.role || '').toLowerCase();
+    const roleLower = String(req.user?.role || '').trim().toLowerCase();
+    const isSystemAdmin = ['administrator', 'admin', 'super admin', 'superadmin', 'isp_admin', 'isp admin'].includes(roleLower);
     const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
-    if (roleLower === 'customer' || !userPerms.includes('finance_show_balance_header')) {
+    if (roleLower === 'customer' || (!isSystemAdmin && !userPerms.includes('finance_show_balance_header'))) {
       return res.json({ success: true, data: null });
     }
 
@@ -721,7 +722,13 @@ async function getMyWalletBalance(req, res, next) {
     }));
     const branchById = new Map(allBranches.map((b) => [b.id, b]));
 
-    const effectiveBranchId = Number(req.selectedBranchId || req.branchId || req.user?.branchId || 0) || null;
+    const rawHeaderBranch = req.headers['x-selected-branch-id'] || req.headers['x-branch-id'];
+    const explicitHeaderBranchId = rawHeaderBranch && String(rawHeaderBranch).toLowerCase() !== 'all'
+      ? (parseInt(rawHeaderBranch, 10) || null)
+      : null;
+    const effectiveBranchId = req.branchId
+      ? Number(req.branchId)
+      : explicitHeaderBranchId;
     const isGlobal = !effectiveBranchId;
     if (isGlobal) {
       const organizations = allBranches
