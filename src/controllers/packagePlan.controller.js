@@ -202,9 +202,9 @@ async function createPackagePlan(req, res, next) {
       intUpload, firDownload, localUpload, localDownload, isPopular,
       description, deviceLimit, nasType, service, priority,
       packageType, allowRename, fupApply, fupLimitGb, fupPenaltyPlanId, isFupPackage,
-      onlyRenewal, applyFramedPool, framedPoolValue, customRadiusAttributes,
+      onlyRenewal, allowRenew, applyFramedPool, framedPoolValue, customRadiusAttributes,
       vendorProfiles, maxDiscountPercentage, maxDiscountCount, highPriority,
-      branchIds, upgradePlanIds
+      branchIds, upgradePlanIds, isActive
     } = req.body;
 
     const connectionTypeId = Number(connectionType);
@@ -236,6 +236,7 @@ async function createPackagePlan(req, res, next) {
       fupPenaltyPlanId: fupPenaltyPlanId !== undefined && fupPenaltyPlanId !== null && fupPenaltyPlanId !== '' ? Number(fupPenaltyPlanId) : null,
       isFupPackage: Boolean(isFupPackage),
       onlyRenewal: Boolean(onlyRenewal),
+      allowRenew: allowRenew !== undefined ? Boolean(allowRenew) : true,
       applyFramedPool: applyFramedPool !== undefined ? Boolean(applyFramedPool) : Boolean(extractPoolValue(framedPoolValue)),
       framedPoolValue: extractPoolValue(framedPoolValue),
       customRadiusAttributes: customRadiusAttributes || null,
@@ -245,7 +246,7 @@ async function createPackagePlan(req, res, next) {
       upgradePlanIds: Array.isArray(upgradePlanIds)
         ? [...new Set(upgradePlanIds.map(Number).filter(n => Number.isInteger(n) && n > 0))]
         : null,
-      isActive: true,
+      isActive: isActive !== undefined ? Boolean(isActive) : true,
       isp: req.ispId ? { connect: { id: req.ispId } } : undefined,
       isDeleted: false,
       updatedAt: new Date()
