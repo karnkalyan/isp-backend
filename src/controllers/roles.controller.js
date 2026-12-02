@@ -347,6 +347,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'sub_update_free_period', menuName: 'special_subscription', legacy: ['billing_update'] },
   { name: 'sub_revert_cancel_invoice', menuName: 'special_subscription', legacy: ['billing_update'] },
   { name: 'sub_change_end_date', menuName: 'special_subscription', legacy: ['billing_update'] },
+  { name: 'sub_extend_subscription', menuName: 'special_subscription', legacy: [] },
   { name: 'sub_set_expiry_date', menuName: 'special_subscription', legacy: [] },
   { name: 'sub_quick_package_change', menuName: 'special_subscription', legacy: ['customer_update'] },
   { name: 'sub_add_bonus_days', menuName: 'special_subscription', legacy: ['billing_update'] },

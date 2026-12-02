@@ -134,6 +134,7 @@ async function extendSubscription(req, res, next) {
         const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(role);
         const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
         const canSetExpiry = isAdmin || userPerms.includes('sub_set_expiry_date');
+        const canExtendSubscription = isAdmin || userPerms.includes('sub_extend_subscription');
         let subscription = await prisma.customerSubscription.findFirst({
             where: { 
                 customerId: Number(customerId), 
@@ -216,6 +217,9 @@ async function extendSubscription(req, res, next) {
         if (type === 'admin_extension' && !isAdmin) {
             return res.status(403).json({ error: 'Only an administrator can apply an admin extension' });
         }
+        if (type === 'compensation' && !canExtendSubscription) {
+            return res.status(403).json({ error: 'You do not have the "Extend Subscription" permission.' });
+        }
         if (type === 'admin_set_expiry' && !canSetExpiry) {
             return res.status(403).json({ error: 'You do not have the "Set Subscription Expiry Date" permission.' });
         }
@@ -249,8 +253,9 @@ async function extendSubscription(req, res, next) {
             const graceSetting = await prisma.iSPSettings.findFirst({ where: { ispId: req.ispId, key: 'maxStaffGraceDays' } });
             const maxGraceDays = Math.max(1, Number(graceSetting?.value || 3));
             if (type === 'compensation') {
-                const setting = await prisma.iSPSettings.findFirst({ where: { ispId: req.ispId, key: 'allowStaffCompensation' } });
-                if (setting?.value !== 'true') return res.status(403).json({ error: 'Staff compensation is disabled.' });
+                if (!canExtendSubscription) {
+                    return res.status(403).json({ error: 'You do not have the "Extend Subscription" permission.' });
+                }
             } else if (type !== 'grace') {
                 return res.status(403).json({ error: 'Only administrators can apply this extension type.' });
             }

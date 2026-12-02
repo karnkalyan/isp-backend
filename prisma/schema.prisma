@@ -205,6 +205,7 @@ model User {
   drumUserAssignments DrumAssignment[]          @relation("DrumUser")
   auditLogs           AuditLog[]                @relation("UserAuditLogs")
   pushTokens          UserPushToken[]
+  userPermissions     UserPermission[]
 
   @@unique([ispId, yeastarExt])
   @@index([branchId])
@@ -243,12 +244,28 @@ model Role {
 }
 
 model Permission {
-  id        Int      @id @default(autoincrement())
-  name      String   @unique
-  menuName  String
-  roles     Role[]   @relation("RolePermissions")
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id              Int              @id @default(autoincrement())
+  name            String           @unique
+  menuName        String
+  roles           Role[]           @relation("RolePermissions")
+  userPermissions UserPermission[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+}
+
+model UserPermission {
+  id           Int        @id @default(autoincrement())
+  userId       Int
+  permissionId Int
+  isAllowed    Boolean    @default(true)
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([userId, permissionId])
+  @@index([permissionId])
+  @@map("user_permissions")
 }
 
 model Department {

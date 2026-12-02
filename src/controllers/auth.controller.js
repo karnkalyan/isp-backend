@@ -7,6 +7,7 @@ const { sendMail } = require('../utils/mailHelper');
 const { renderTemplate, textToHtml } = require('../utils/templateHelper');
 const { getRequestBaseUrl } = require('../utils/requestBaseUrl');
 const { enqueueJob } = require('../utils/backgroundQueue');
+const { serializeAuthUser } = require('../utils/permissionHelper');
 
 // --- CONFIGURATION ---
 const ACCESS_SECRET = process.env.ACCESS_SECRET || 'IspMainAdminPanel123@!23';
@@ -64,7 +65,7 @@ async function issueTokensAndSetCookies(req, res, user, rememberMe = true) {
   }
   res.cookie('refresh_token', refreshToken, refreshTokenOptions);
 
-  const { passwordHash, ...safeUser } = user;
+  const safeUser = serializeAuthUser(user);
   res.json({
     message: 'Logged in successfully',
     accessToken,
@@ -76,6 +77,7 @@ async function issueTokensAndSetCookies(req, res, user, rememberMe = true) {
 
 const LOGIN_USER_INCLUDE = {
   role: { include: { permissions: true } },
+  userPermissions: { include: { permission: true } },
   userBranches: { include: { branch: true } },
   branch: true
 };
@@ -324,6 +326,11 @@ async function me(req, res) {
             permissions: true
           }
         },
+        userPermissions: {
+          include: {
+            permission: true
+          }
+        },
         userBranches: {
           include: {
             branch: true
@@ -341,7 +348,7 @@ async function me(req, res) {
       return res.status(404).json({ error: 'User not found.' });
     }
 
-    const { passwordHash, ...safeUser } = user;
+    const safeUser = serializeAuthUser(user);
     res.json({
       user: safeUser,
       impersonating: Boolean(req.cookies?.impersonator_token),
@@ -427,6 +434,9 @@ async function switchBranch(req, res) {
         role: {
           include: { permissions: true }
         },
+        userPermissions: {
+          include: { permission: true }
+        },
         userBranches: {
           include: { branch: true }
         },
@@ -434,7 +444,7 @@ async function switchBranch(req, res) {
       }
     });
 
-    const { passwordHash, ...safeUser } = updated;
+    const safeUser = serializeAuthUser(updated);
     res.json({ message: 'Branch switched successfully', user: safeUser });
   } catch (error) {
     console.error('Error switching branch:', error);
@@ -559,7 +569,7 @@ async function updateMyProfile(req, res) {
       data: updateData,
       include: LOGIN_USER_INCLUDE
     });
-    const { passwordHash, ...safeUser } = updated;
+    const safeUser = serializeAuthUser(updated);
     return res.json({ success: true, user: safeUser, message: 'Profile updated successfully' });
   } catch (error) {
     console.error('Error updating profile:', error);

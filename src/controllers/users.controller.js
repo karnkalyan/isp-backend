@@ -3,6 +3,7 @@ const mailHelper = require('../utils/mailHelper');
 const { renderTemplate, textToHtml } = require('../utils/templateHelper');
 const { getRequestBaseUrl } = require('../utils/requestBaseUrl');
 const { enqueueJob } = require('../utils/backgroundQueue');
+const { computeEffectivePermissions } = require('../utils/permissionHelper');
 
 function queueWelcomeEmail(req, user, passwordText) {
   const loginUrl = getRequestBaseUrl(req);
@@ -319,6 +320,19 @@ async function getAllUsers(req, res, next) {
             },
           },
         },
+        userPermissions: {
+          select: {
+            permissionId: true,
+            isAllowed: true,
+            permission: {
+              select: {
+                id: true,
+                name: true,
+                menuName: true,
+              },
+            },
+          },
+        },
         branch: {
           select: { id: true, name: true, code: true }
         },
@@ -348,7 +362,18 @@ async function getAllUsers(req, res, next) {
       }
     });
 
-    res.json(users.map(user => ({ ...user, isp })));
+    res.json(users.map(user => {
+      const resolved = computeEffectivePermissions(user.role?.permissions || [], user.userPermissions || []);
+      return {
+        ...user,
+        isp,
+        effectivePermissions: resolved.effectivePermissions,
+        userPermissionOverrides: {
+          grantedPermissionIds: resolved.grantedPermissionIds,
+          deniedPermissionIds: resolved.deniedPermissionIds,
+        },
+      };
+    }));
   } catch (err) {
     next(err);
   }
@@ -523,10 +548,165 @@ async function deleteUser(req, res, next) {
   }
 }
 
+// Get User Permissions (role inherited + per-user overrides)
+async function getUserPermissions(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const { ensureUiPermissionsOnce } = require('./roles.controller');
+    await ensureUiPermissionsOnce(req.prisma);
+
+    const user = await req.prisma.user.findFirst({
+      where: {
+        id,
+        isDeleted: false,
+        ...(req.ispId ? { ispId: req.ispId } : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        roleId: true,
+        role: {
+          select: {
+            id: true,
+            name: true,
+            permissions: {
+              select: { id: true, name: true, menuName: true },
+            },
+          },
+        },
+        userPermissions: {
+          select: {
+            permissionId: true,
+            isAllowed: true,
+            permission: {
+              select: { id: true, name: true, menuName: true },
+            },
+          },
+        },
+      },
+    });
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const resolved = computeEffectivePermissions(user.role?.permissions || [], user.userPermissions || []);
+    return res.json({
+      success: true,
+      data: {
+        userId: user.id,
+        userName: user.name,
+        email: user.email,
+        roleId: user.roleId,
+        roleName: user.role?.name || '',
+        rolePermissionIds: resolved.rolePermissionIds,
+        grantedPermissionIds: resolved.grantedPermissionIds,
+        deniedPermissionIds: resolved.deniedPermissionIds,
+        effectivePermissionIds: resolved.effectivePermissions.map((p) => p.id),
+        permissions: resolved.effectivePermissions,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Update User Permissions (computes minimal per-user overrides against role defaults)
+async function updateUserPermissions(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const user = await req.prisma.user.findFirst({
+      where: {
+        id,
+        isDeleted: false,
+        ...(req.ispId ? { ispId: req.ispId } : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        role: {
+          select: {
+            id: true,
+            name: true,
+            permissions: { select: { id: true, name: true, menuName: true } },
+          },
+        },
+      },
+    });
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const rolePermIds = new Set((user.role?.permissions || []).map((p) => Number(p.id)));
+    let grantedIds = [];
+    let deniedIds = [];
+
+    if (Array.isArray(req.body?.permissionIds)) {
+      const targetIds = new Set(
+        req.body.permissionIds.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0)
+      );
+      for (const pid of targetIds) {
+        if (!rolePermIds.has(pid)) grantedIds.push(pid);
+      }
+      for (const pid of rolePermIds) {
+        if (!targetIds.has(pid)) deniedIds.push(pid);
+      }
+    } else {
+      grantedIds = Array.isArray(req.body?.grantedPermissionIds)
+        ? [...new Set(req.body.grantedPermissionIds.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0 && !rolePermIds.has(pid)))]
+        : [];
+      deniedIds = Array.isArray(req.body?.deniedPermissionIds)
+        ? [...new Set(req.body.deniedPermissionIds.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0 && rolePermIds.has(pid)))]
+        : [];
+    }
+
+    await req.prisma.$transaction(async (tx) => {
+      await tx.userPermission.deleteMany({ where: { userId: id } });
+      const rows = [
+        ...grantedIds.map((permissionId) => ({ userId: id, permissionId, isAllowed: true })),
+        ...deniedIds.map((permissionId) => ({ userId: id, permissionId, isAllowed: false })),
+      ];
+      if (rows.length > 0) {
+        await tx.userPermission.createMany({ data: rows, skipDuplicates: true });
+      }
+    });
+
+    const updatedOverrides = await req.prisma.userPermission.findMany({
+      where: { userId: id },
+      select: {
+        permissionId: true,
+        isAllowed: true,
+        permission: { select: { id: true, name: true, menuName: true } },
+      },
+    });
+    const resolved = computeEffectivePermissions(user.role?.permissions || [], updatedOverrides);
+
+    return res.json({
+      success: true,
+      message: 'User permissions updated successfully',
+      data: {
+        userId: user.id,
+        roleId: user.role?.id || null,
+        roleName: user.role?.name || '',
+        rolePermissionIds: resolved.rolePermissionIds,
+        grantedPermissionIds: resolved.grantedPermissionIds,
+        deniedPermissionIds: resolved.deniedPermissionIds,
+        effectivePermissionIds: resolved.effectivePermissions.map((p) => p.id),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   createUser,
   getAllUsers,
   getUserById,
+  getUserPermissions,
+  updateUserPermissions,
   updateUser,
   deleteUser
 };

@@ -1,5 +1,6 @@
 // src/middleware/authenticate.js
 const jwt = require('jsonwebtoken');
+const { computeEffectivePermissions } = require('../utils/permissionHelper');
 
 if (!process.env.ACCESS_SECRET) {
   throw new Error('ACCESS_SECRET is not defined');
@@ -87,7 +88,16 @@ const isAuthenticatedMiddleware = (prisma) => {
             name: true,
             isActive: true,
             permissions: {
-              select: { name: true }
+              select: { id: true, name: true, menuName: true }
+            }
+          }
+        },
+        userPermissions: {
+          select: {
+            permissionId: true,
+            isAllowed: true,
+            permission: {
+              select: { id: true, name: true, menuName: true }
             }
           }
         }
@@ -170,12 +180,15 @@ const isAuthenticatedMiddleware = (prisma) => {
       selectedBranchId = user.branchId || user.userBranches?.[0]?.branchId || null;
     }
 
+    const resolvedPermissions = computeEffectivePermissions(user.role?.permissions, user.userPermissions);
+
     // 5) Attach normalized auth context
     req.user = {
       id: user.id,
       email: user.email,
       role: user.role?.name ?? null,
-      permissions: user.role?.permissions.map(p => p.name) ?? [],
+      permissions: resolvedPermissions.permissionNames,
+      deniedPermissions: resolvedPermissions.deniedPermissionNames,
       ispId: user.ispId,
       branchId: user.branchId, // User's primary branch
       userBranches: user.userBranches || [],

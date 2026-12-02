@@ -1,3 +1,5 @@
+const { matchesPermissionCandidate } = require('../utils/permissionHelper');
+
 function isReadOnlyPermission(permissionName = '') {
     const p = String(permissionName || '').trim().toLowerCase();
     if (!p || p.startsWith('nav_') || p.startsWith('tab_')) return false;
@@ -30,22 +32,24 @@ module.exports = function checkAnyPermission(permissionNames = []) {
             return next();
         }
 
-        // System Setting: Default Read Permissions for all non-customer roles
+        const userPermissions = Array.isArray(req.user.permissions) ? req.user.permissions : [];
+        const deniedPermissions = Array.isArray(req.user.deniedPermissions) ? req.user.deniedPermissions : [];
+
+        // System Setting: Default Read Permissions for all non-customer roles (unless explicitly revoked for this user)
         if (
             req.defaultReadPermissions === true &&
             roleName !== 'customer' &&
-            permissionNames.some((permission) => isReadOnlyPermission(permission))
+            permissionNames.some((permission) =>
+              isReadOnlyPermission(permission) &&
+              !deniedPermissions.includes(permission) &&
+              !deniedPermissions.includes(permission.toLowerCase())
+            )
         ) {
             return next();
         }
 
-        const userPermissions = Array.isArray(req.user.permissions) ? req.user.permissions : [];
-        const hasPermission = permissionNames.some(permission => 
-            userPermissions.includes(permission) || 
-            userPermissions.includes(permission.toLowerCase()) ||
-            userPermissions.includes(permission.replace(/s_/, '_')) ||
-            userPermissions.includes(permission.replace(/_plans_/, '_plan_')) ||
-            userPermissions.includes(permission.replace(/_packages_/, '_package_'))
+        const hasPermission = permissionNames.some(permission =>
+            matchesPermissionCandidate(userPermissions, deniedPermissions, permission)
         );
 
         if (!hasPermission) {
