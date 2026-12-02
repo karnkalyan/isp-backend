@@ -244,29 +244,46 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
   return itemsToUse;
 }
 
+function extractOrderDiscountAmount(order) {
+  const items = Array.isArray(order?.items) ? order.items : [];
+  const total = items.reduce((sum, it) => {
+    const ref = String(it?.referenceId || '').trim().toUpperCase();
+    const price = number(it?.itemPrice);
+    if (ref === 'DISCOUNT' || price < 0) {
+      return sum + Math.abs(price);
+    }
+    return sum;
+  }, 0);
+  return round(total);
+}
+
 async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null, service = null) {
   const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
   const tscRate = number(tscSetting?.value || 10) / 100;
 
   const isTrial = Number(order.totalAmount || 0) === 0;
-  const itemsToUse = customItemsToUse || await buildAccountingItems(prisma, ispId, order, service);
+  const rawItemsToUse = customItemsToUse || await buildAccountingItems(prisma, ispId, order, service);
+  const itemsToUse = rawItemsToUse.filter(item => {
+    const ref = String(item?.referenceId || '').trim().toUpperCase();
+    return ref !== 'DISCOUNT' && number(item.itemPrice) >= 0;
+  });
 
-  let taxableAmount = 0;
-  let calculatedNet = 0;
-  let subTotal = 0;
+  const orderDiscount = extractOrderDiscountAmount(order);
+  let grossSubTotal = 0;
+  let grossTaxableItems = 0;
+  let rawTscTotal = 0;
 
   const detail = itemsToUse.map(item => {
     const isTaxable = item.isTaxable !== false;
     const isTscApplicable = item.isTscApplicable === true;
     const basicAmount = round(item.itemPrice);
-    
-    const tsc = isTscApplicable ? round(basicAmount * tscRate) : 0;
-    const vatBase = isTaxable ? basicAmount + tsc : 0;
-    const vat = isTaxable ? round(vatBase * 0.13) : 0;
-    
-    taxableAmount += vatBase;
-    calculatedNet += basicAmount + tsc + vat;
-    subTotal += basicAmount;
+
+    const itemTsc = isTscApplicable && basicAmount > 0 ? round(basicAmount * tscRate) : 0;
+    rawTscTotal += itemTsc;
+    grossSubTotal += basicAmount;
+    if (isTaxable) {
+      grossTaxableItems += basicAmount;
+    }
 
     return {
       item: item.itemName,
@@ -279,9 +296,23 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     };
   }).filter(d => d.rate > 0 || isTrial);
 
+  const subTotal = round(grossSubTotal);
+  const effectiveDiscount = Math.min(subTotal, orderDiscount);
+  const netSubTotal = Math.max(0, round(subTotal - effectiveDiscount));
+  const scaledTsc = netSubTotal <= 0
+    ? 0
+    : (subTotal > 0 && netSubTotal < subTotal ? round(rawTscTotal * (netSubTotal / subTotal)) : round(rawTscTotal));
+  const taxableAmount = netSubTotal <= 0
+    ? 0
+    : Math.max(0, round(grossTaxableItems - effectiveDiscount + scaledTsc));
+  const vatAmount = netSubTotal <= 0 ? 0 : round(taxableAmount * 0.13);
+  const calculatedNet = netSubTotal <= 0 ? 0 : Math.max(0, round(netSubTotal + scaledTsc + vatAmount));
+
   const lead = order.customer?.lead || {};
   const customerName = `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || order.customer?.customerUniqueId;
   const packageName = order.packagePrice?.packagePlanDetails?.planName || order.packagePrice?.packageName || null;
+  const packageDuration = order.packagePrice?.packageDuration || null;
+  const packageLabel = [packageName, packageDuration].filter(Boolean).join(' - ') || null;
   const radiusUsername = order.customer?.connectionUsers?.[0]?.username || null;
 
   const finTagDetail = [];
@@ -302,6 +333,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     String(order.paymentMethod?.code || '').trim().toUpperCase() === 'CREDIT' ||
     String(order.paymentId || '').trim().toUpperCase() === 'CREDIT';
   const resolvedInvoiceType = isCreditInvoice ? 'Credit' : 'Cash';
+  const finalNetAmount = netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : calculatedNet);
 
   const payload = {
     invoiceType: resolvedInvoiceType,
@@ -309,13 +341,13 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     customer: customerName,
     UserName: order.customer?.customerUniqueId || radiusUsername,
     date: order.orderDate,
-    remarks: `Invoice of ${order.customer?.customerUniqueId || radiusUsername} - ${order.invoiceId || order.id}`,
-    subTotal: round(subTotal),
-    taxableAmount: round(taxableAmount),
-    discount: null,
-    netAmount: round(order.totalAmount || calculatedNet),
-    package: packageName,
-    packageAmount: round(order.totalAmount || calculatedNet),
+    remarks: `Invoice of ${order.customer?.customerUniqueId || radiusUsername} - ${order.invoiceId || order.id}${packageLabel ? ` (${packageLabel})` : ''}`,
+    subTotal,
+    taxableAmount,
+    discount: effectiveDiscount > 0 ? effectiveDiscount : null,
+    netAmount: finalNetAmount,
+    package: packageLabel || packageName,
+    packageAmount: finalNetAmount,
     activationDate: convertToNepaliDate(order.packageStart),
     deActivationDate: convertToNepaliDate(order.packageEnd),
     detail,
@@ -327,20 +359,40 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   return payload;
 }
 
-function buildTshulPayload(order, itemsToUse) {
+function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10) {
   const lead = order.customer?.lead || {};
   const customerReferenceId = order.customer?.customerUniqueId || `CUST-${order.customerId}`;
   const isCreditInvoice =
     String(order.paymentMethod?.code || '').trim().toUpperCase() === 'CREDIT' ||
     String(order.paymentId || '').trim().toUpperCase() === 'CREDIT';
   const resolvedInvoiceType = isCreditInvoice ? 'Credit' : 'Cash';
+
+  const itemsToUse = (rawItemsToUse || []).filter(item => {
+    const ref = String(item?.referenceId || '').trim().toUpperCase();
+    return ref !== 'DISCOUNT' && number(item.itemPrice) >= 0;
+  });
+  const tscRate = number(tscPercentage || 10) / 100;
+  const subTotal = round(itemsToUse.reduce((sum, item) => sum + number(item.itemPrice), 0));
+  const orderDiscount = Math.min(subTotal, extractOrderDiscountAmount(order));
+  const netSubTotal = Math.max(0, round(subTotal - orderDiscount));
+  const rawTsc = itemsToUse.reduce((sum, item) => sum + (item.isTscApplicable === true && number(item.itemPrice) > 0 ? round(number(item.itemPrice) * tscRate) : 0), 0);
+  const scaledTsc = netSubTotal <= 0
+    ? 0
+    : (subTotal > 0 && netSubTotal < subTotal ? round(rawTsc * (netSubTotal / subTotal)) : round(rawTsc));
+  const grossTaxable = itemsToUse.reduce((sum, item) => sum + (item.isTaxable !== false ? number(item.itemPrice) : 0), 0);
+  const taxableAmount = netSubTotal <= 0 ? 0 : Math.max(0, round(grossTaxable - orderDiscount + scaledTsc));
+  const vatAmount = netSubTotal <= 0 ? 0 : round(taxableAmount * 0.13);
+  const netAmount = netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : (netSubTotal + scaledTsc + vatAmount));
+
   return {
     InvoiceType: resolvedInvoiceType,
     PaymentMode: isCreditInvoice ? 'Credit' : paymentMode(order.paymentId),
     Date: dateOnly(order.orderDate),
-    SubTotal: round(itemsToUse.reduce((sum, item) => sum + number(item.itemPrice), 0)),
-    TaxableAmount: round(order.totalAmount),
-    NetAmount: round(order.totalAmount),
+    SubTotal: subTotal,
+    Discount: orderDiscount,
+    DiscountAmount: orderDiscount,
+    TaxableAmount: taxableAmount,
+    NetAmount: netAmount,
     CustomerReferenceId: customerReferenceId,
     OtherCustomerName: `${lead.firstName || ''} ${lead.lastName || ''}`.trim(),
     OtherCustomerMobile: lead.phoneNumber || '',
@@ -395,9 +447,11 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
 
   try {
     const itemsToUse = await buildAccountingItems(prisma, ispId, order, service);
+    const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
+    const tscPct = number(tscSetting?.value || 10);
     const payload = service.code === SERVICE_CODES.NEPURIX
       ? await buildNepurixPayload(prisma, ispId, order, itemsToUse, service)
-      : buildTshulPayload(order, itemsToUse);
+      : buildTshulPayload(order, itemsToUse, tscPct);
     
     console.log(`[ACCOUNTING SYNC] Creating invoice on ${service.code} with payload:`, JSON.stringify(payload));
     const result = await service.client.sales.create(payload);
