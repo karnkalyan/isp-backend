@@ -488,7 +488,7 @@ class RadiusClient {
   async getRadcheckByUsername(username) {
     try {
       const direct = await this.#apiRequest('get', `/api/radcheck?username=${encodeURIComponent(username)}&limit=500`).catch(() => null);
-      if (Array.isArray(direct) && direct.length > 0 && direct.every(entry => entry.username === username)) {
+      if (Array.isArray(direct) && (direct.length === 0 || direct.every(entry => entry.username === username))) {
         return direct;
       }
       const matches = [];
@@ -583,7 +583,7 @@ class RadiusClient {
   async getRadusergroupByUsername(username) {
     try {
       const direct = await this.#apiRequest('get', `/api/radusergroup?username=${encodeURIComponent(username)}&limit=500`).catch(() => null);
-      if (Array.isArray(direct) && direct.length > 0 && direct.every(entry => entry.username === username)) {
+      if (Array.isArray(direct) && (direct.length === 0 || direct.every(entry => entry.username === username))) {
         return direct;
       }
       const matches = [];
@@ -1031,6 +1031,119 @@ class RadiusClient {
     }
   }
 
+  async fetchAllPaginated(fetchPage, pageSize = 1000) {
+    const rows = [];
+    const seenFirstIds = new Set();
+    let offset = 0;
+    while (true) {
+      const page = await fetchPage(pageSize, offset);
+      if (!Array.isArray(page) || page.length === 0) break;
+      const firstId = page[0]?.id ?? page[0]?.radacctid;
+      if (firstId !== undefined && seenFirstIds.has(firstId)) break;
+      if (firstId !== undefined) seenFirstIds.add(firstId);
+      rows.push(...page);
+      if (page.length < pageSize) break;
+      offset += page.length;
+    }
+    return rows;
+  }
+
+  async getBulkSyncSnapshot() {
+    const [radcheckRows, radusergroupRows] = await Promise.all([
+      this.fetchAllPaginated((limit, offset) => this.getRadcheck(limit, offset), 1000),
+      this.fetchAllPaginated((limit, offset) => this.getRadusergroup(limit, offset), 1000),
+    ]);
+
+    const expirationByUser = new Map();
+    const radcheckUsersSet = new Set();
+    for (const row of radcheckRows) {
+      const uname = String(row?.username || '').trim().toLowerCase();
+      if (!uname) continue;
+      radcheckUsersSet.add(uname);
+      if (String(row?.attribute || '').trim().toLowerCase() === 'expiration') {
+        if (!expirationByUser.has(uname)) expirationByUser.set(uname, []);
+        expirationByUser.get(uname).push(row);
+      }
+    }
+
+    const groupByUser = new Map();
+    for (const row of radusergroupRows) {
+      const uname = String(row?.username || '').trim().toLowerCase();
+      if (!uname) continue;
+      if (!groupByUser.has(uname)) groupByUser.set(uname, []);
+      groupByUser.get(uname).push(row);
+    }
+
+    return {
+      expirationByUser,
+      groupByUser,
+      radcheckUsersSet,
+      radcheckTotal: radcheckRows.length,
+      radusergroupTotal: radusergroupRows.length,
+    };
+  }
+
+  async upsertUserGroupDirect(username, groupname, existingEntries = []) {
+    const entries = Array.isArray(existingEntries) ? existingEntries : [];
+    if (groupname) {
+      if (entries.length > 0) {
+        const [primary, ...duplicates] = entries;
+        let result = primary;
+        if (primary.groupname !== groupname || primary.username !== username) {
+          result = await this.updateRadusergroup(primary.id, {
+            username,
+            groupname,
+            priority: primary.priority ?? 0
+          });
+        }
+        for (const dup of duplicates) {
+          if (dup?.id) await this.deleteRadusergroup(dup.id).catch(() => {});
+        }
+        return result;
+      }
+      return await this.createRadusergroup({
+        username,
+        groupname,
+        priority: 0
+      });
+    }
+    for (const entry of entries) {
+      if (entry?.id) await this.deleteRadusergroup(entry.id).catch(() => {});
+    }
+    return null;
+  }
+
+  async upsertExpirationDirect(username, date, existingExpirationEntries = []) {
+    const expirationDate = date instanceof Date ? date : new Date(date);
+    if (Number.isNaN(expirationDate.getTime())) throw new Error('Invalid expiration date');
+    const formattedDate = formatRadiusExpiration(expirationDate);
+    const entries = Array.isArray(existingExpirationEntries) ? existingExpirationEntries : [];
+
+    if (entries.length > 0) {
+      const [keep, ...duplicates] = entries;
+      let result = keep;
+      if (keep.value !== formattedDate || keep.op !== ':=' || keep.username !== username) {
+        result = await this.updateRadcheck(keep.id, {
+          username,
+          attribute: keep.attribute || 'Expiration',
+          op: ':=',
+          value: formattedDate
+        });
+      }
+      for (const dup of duplicates) {
+        if (dup?.id) await this.deleteRadcheck(dup.id).catch(() => {});
+      }
+      return result;
+    }
+
+    return await this.createRadcheck({
+      username,
+      attribute: 'Expiration',
+      op: ':=',
+      value: formattedDate
+    });
+  }
+
   /**
    * Update User Expiration in Radius
    */
@@ -1057,14 +1170,14 @@ class RadiusClient {
         timezone: 'Asia/Kathmandu'
       });
 
-      const [radcheck, radreply] = await Promise.all([
+      const [radcheck, directReplies] = await Promise.all([
         this.getRadcheckByUsername(username),
-        this.getRadreply().catch(() => [])
+        this.#apiRequest('get', `/api/radreply?username=${encodeURIComponent(username)}&limit=200`).catch(() => [])
       ]);
       const expirationEntries = (Array.isArray(radcheck) ? radcheck : []).filter(entry =>
         String(entry.attribute || '').toLowerCase() === 'expiration'
       );
-      const staleReplyEntries = (Array.isArray(radreply) ? radreply : []).filter(entry =>
+      const staleReplyEntries = (Array.isArray(directReplies) ? directReplies : []).filter(entry =>
         entry.username === username && String(entry.attribute || '').toLowerCase() === 'expiration'
       );
       await Promise.all(staleReplyEntries.map(entry => this.deleteRadreply(entry.id)));
@@ -1079,7 +1192,12 @@ class RadiusClient {
 
       if (expirationEntries.length) {
         const [keep, ...duplicates] = expirationEntries;
-        const result = await this.updateRadcheck(keep.id, { op: ':=', value: formattedDate });
+        const result = await this.updateRadcheck(keep.id, {
+          username,
+          attribute: keep.attribute || 'Expiration',
+          op: ':=',
+          value: formattedDate
+        });
         await Promise.all(duplicates.map(entry => this.deleteRadcheck(entry.id)));
         console.log('[RADIUS EXPIRATION] Existing radcheck updated', {
           username,

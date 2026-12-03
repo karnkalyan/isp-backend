@@ -55,21 +55,60 @@ async function syncCustomerRadius(prisma, customerId, options = {}) {
 
   let updatedUsers = 0;
   for (const user of activeUsers) {
-    const syncTasks = [];
-    if (planCode) {
-      syncTasks.push(radius.updateUserGroup(user.username, planCode));
-    }
-    if (targetExpiration) {
-      syncTasks.push(radius.updateExpiration(user.username, targetExpiration));
-    }
-    if (syncTasks.length > 0) {
-      await Promise.all(syncTasks);
+    const uname = String(user.username).trim();
+    const unameKey = uname.toLowerCase();
+    const snapshot = options.bulkSnapshot || null;
+
+    if (snapshot) {
+      const existingExpEntries = snapshot.expirationByUser?.get(unameKey) || [];
+      const existingGroupEntries = snapshot.groupByUser?.get(unameKey) || [];
+      const hasAnyRadcheck = snapshot.radcheckUsersSet?.has(unameKey);
+
+      const syncTasks = [];
+      if (!hasAnyRadcheck && user.password) {
+        syncTasks.push(
+          radius.createRadcheck({
+            username: uname,
+            attribute: 'Cleartext-Password',
+            op: ':=',
+            value: String(user.password)
+          })
+        );
+        syncTasks.push(
+          radius.createRadcheck({
+            username: uname,
+            attribute: 'Simultaneous-Use',
+            op: ':=',
+            value: '1'
+          })
+        );
+      }
+      if (planCode) {
+        syncTasks.push(radius.upsertUserGroupDirect(uname, planCode, existingGroupEntries));
+      }
+      if (targetExpiration) {
+        syncTasks.push(radius.upsertExpirationDirect(uname, targetExpiration, existingExpEntries));
+      }
+      if (syncTasks.length > 0) {
+        await Promise.all(syncTasks);
+      }
+    } else {
+      const syncTasks = [];
+      if (planCode) {
+        syncTasks.push(radius.updateUserGroup(uname, planCode));
+      }
+      if (targetExpiration) {
+        syncTasks.push(radius.updateExpiration(uname, targetExpiration));
+      }
+      if (syncTasks.length > 0) {
+        await Promise.all(syncTasks);
+      }
     }
     if (options.disconnect !== false) {
       const disconnectFn =
         typeof radius.disconnectUserSession === 'function'
-          ? () => radius.disconnectUserSession(user.username)
-          : () => radius.disconnectAllSessions(user.username);
+          ? () => radius.disconnectUserSession(uname)
+          : () => radius.disconnectAllSessions(uname);
       await disconnectFn().catch(() => {});
     }
     updatedUsers++;
