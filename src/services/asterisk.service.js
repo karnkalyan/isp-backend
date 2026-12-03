@@ -1224,6 +1224,37 @@ class AsteriskService {
     return listener ? listener.events : [];
   }
 
+  static async initializeAllListeners(prisma) {
+    try {
+      console.log('[ASTERISK] Initializing all listeners...');
+      const enabledISPs = await prisma.iSPService.findMany({
+        where: {
+          service: { code: 'ASTERISK' },
+          isActive: true,
+          isEnabled: true,
+          isDeleted: false
+        },
+        select: { ispId: true }
+      });
+
+      console.log(`[ASTERISK] Found ${enabledISPs.length} ISPs with Asterisk enabled`);
+      for (const { ispId } of enabledISPs) {
+        try {
+          const result = await AsteriskService.startListener(ispId, prisma);
+          if (result?.success) {
+            console.log(`[ASTERISK] Started listener for ISP ${ispId}`);
+          } else {
+            console.warn(`[ASTERISK] Listener start warning for ISP ${ispId}:`, result?.error || result?.message);
+          }
+        } catch (error) {
+          console.error(`[ASTERISK] Failed to start listener for ISP ${ispId}:`, error.message);
+        }
+      }
+    } catch (error) {
+      console.error('[ASTERISK] Failed to initialize listeners:', error.message);
+    }
+  }
+
   /* ========== SYSTEM SYNC ========== */
   async syncSystemStatus() {
     try {

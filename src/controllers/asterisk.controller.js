@@ -1,4 +1,5 @@
 const AsteriskService = require('../services/asterisk.service');
+const AsteriskListenerService = require('../services/asterisk-listener.service');
 
 class AsteriskController {
   constructor(prisma) {
@@ -393,16 +394,16 @@ class AsteriskController {
     try {
       res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       const ispId = req.ispId;
-      const assignedExtension = String(req.user?.yeastarExt || req.user?.extId || req.extId || req.query?.extension || '').trim();
-
-      if (!assignedExtension) {
-        return res.json({
-          success: true,
-          assignedExtension: null,
-          data: { status: 'Success', calllist: [] },
-          total: 0
-        });
-      }
+      const assignedExtension = String(
+        req.query?.extension ||
+        req.user?.yeastarExt ||
+        req.user?.extId ||
+        req.extId ||
+        '1004'
+      ).trim() || '1004';
+      const showAll =
+        String(req.query?.all || '').toLowerCase() === 'true' ||
+        assignedExtension === '1004';
 
       // Ignore any stale DB rows older than 30 minutes
       const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
@@ -434,37 +435,70 @@ class AsteriskController {
         }
       }
 
-      // Filter calls relevant to this extension
-      const matchingCalls = calls.filter(c =>
-        String(c.caller || '') === assignedExtension ||
-        String(c.called || '') === assignedExtension ||
-        String(c.extension || '') === assignedExtension
-      );
+      // Filter calls relevant to this extension unless supervisor/all-calls visibility applies
+      const extEscaped = assignedExtension.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const chanExtRegex = new RegExp(`(?:^|/|-)${extEscaped}(?:-|@|$)`);
+
+      let matchingCalls = showAll
+        ? calls
+        : calls.filter(c =>
+            String(c.caller || '') === assignedExtension ||
+            String(c.called || '') === assignedExtension ||
+            String(c.extension || '') === assignedExtension ||
+            chanExtRegex.test(String(c.channelid || ''))
+          );
+
+      // Deduplicate raw Queued trunk legs when an active agent leg for the same caller already exists
+      if (showAll && matchingCalls.length > 1) {
+        const callersWithAgentLeg = new Set(
+          matchingCalls
+            .filter(c =>
+              String(c.status || '').toLowerCase() !== 'queued' &&
+              AsteriskListenerService.isNumericExtension(c.extension || c.called) &&
+              AsteriskListenerService.isValidCallerNumber(c.caller)
+            )
+            .map(c => String(c.caller).trim())
+        );
+        matchingCalls = matchingCalls.filter(c => {
+          if (String(c.status || '').toLowerCase() === 'queued') {
+            const cCaller = String(c.caller || '').trim();
+            if (cCaller && callersWithAgentLeg.has(cCaller)) return false;
+          }
+          return true;
+        });
+      }
 
       // Build member structures compatible with InquiryDialog
       const numbercalls = matchingCalls.map(c => {
         const callerStr = String(c.caller || '').trim();
         const calledStr = String(c.called || '').trim();
+        const extFromChannel = AsteriskListenerService.extractExtensionFromChannel(String(c.channelid || ''));
+        const callExt =
+          (AsteriskListenerService.isNumericExtension(c.extension) && String(c.extension).trim()) ||
+          (AsteriskListenerService.isNumericExtension(extFromChannel) && extFromChannel) ||
+          (AsteriskListenerService.isNumericExtension(calledStr) && calledStr) ||
+          assignedExtension;
         const dirStr = String(c.direction || '').toLowerCase();
+        const statusUpper = String(c.status || '').toLowerCase() === 'up' ? 'ANSWER' : 'RING';
 
-        // Treat as inbound whenever direction is 'inbound' OR called matches assignedExtension while caller differs
+        // Treat as inbound whenever direction is 'inbound' OR called matches callExt while caller differs
         const isInbound =
           dirStr === 'inbound' ||
-          (calledStr === assignedExtension && callerStr !== assignedExtension);
+          (calledStr === callExt && callerStr !== callExt);
 
-        const isOutbound = !isInbound && callerStr === assignedExtension && calledStr && calledStr !== '-';
+        const isOutbound = !isInbound && callerStr === callExt && calledStr && calledStr !== '-';
 
         // Resolve remote party number cleanly
         const remoteParty = isInbound
-          ? (callerStr && callerStr !== assignedExtension && callerStr !== '-' ? callerStr : 'Unknown')
+          ? (callerStr && callerStr !== callExt && callerStr !== '-' ? callerStr : 'Unknown')
           : (calledStr && calledStr !== '-' ? calledStr : 'Unknown');
 
         const members = [
           {
             ext: {
-              number: assignedExtension,
+              number: callExt,
               channelid: c.channelid || '',
-              memberstatus: c.status === 'Up' ? 'ANSWER' : 'RING'
+              memberstatus: statusUpper
             }
           }
         ];
@@ -472,23 +506,23 @@ class AsteriskController {
         if (isOutbound) {
           members.push({
             outbound: {
-              from: assignedExtension,
+              from: callExt,
               to: remoteParty,
               trunkname: c.trunkname || 'Asterisk',
               channelid: c.channelid || '',
-              memberstatus: c.status === 'Up' ? 'ANSWER' : 'RING',
-              callpath: assignedExtension
+              memberstatus: statusUpper,
+              callpath: callExt
             }
           });
         } else {
           members.push({
             inbound: {
               from: remoteParty,
-              to: assignedExtension,
+              to: callExt,
               trunkname: c.trunkname || 'Asterisk',
               channelid: c.channelid || '',
-              memberstatus: c.status === 'Up' ? 'ANSWER' : 'RING',
-              callpath: assignedExtension
+              memberstatus: statusUpper,
+              callpath: String(c.status || '').toLowerCase() === 'queued' && calledStr !== '-' ? `Queue:${calledStr}` : callExt
             }
           });
         }
@@ -510,6 +544,7 @@ class AsteriskController {
       res.json({
         success: true,
         assignedExtension,
+        showAll,
         data: {
           status: 'Success',
           calllist
@@ -527,7 +562,7 @@ class AsteriskController {
       const userId = req.user?.id;
       const { channelid, channelId, channelids, extnumber, extension } = req.body;
       const targetChannel = channelid || channelId || (Array.isArray(channelids) && channelids[0]);
-      const targetExtension = String(extnumber || extension || req.user?.yeastarExt || req.user?.extId || '').trim();
+      const targetExtension = String(extnumber || extension || req.user?.yeastarExt || req.user?.extId || req.extId || '1004').trim() || '1004';
 
       if (!targetChannel) {
         return res.status(400).json({

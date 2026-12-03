@@ -2,6 +2,7 @@ const express = require('express');
 const AsteriskController = require('../controllers/asterisk.controller');
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkPermission = require('../middlewares/checkPermission');
+const checkAnyPermission = require('../middlewares/checkAnyPermission');
 
 module.exports = (prisma) => {
   const router = express.Router();
@@ -18,7 +19,7 @@ module.exports = (prisma) => {
   const controller = new AsteriskController(prisma);
 
   /* ========== STATUS & SYSTEM ROUTES ========== */
-  router.get('/status', checkPermission('asterisk_read'), (req, res) =>
+  router.get('/status', checkAnyPermission(['asterisk_read', 'yeaster_read', 'services_read', 'customer_read', 'tickets_read']), (req, res) =>
     controller.getDashboardStatus(req, res));
 
   router.get('/system/info', checkPermission('asterisk_read'), (req, res) =>
@@ -73,7 +74,7 @@ module.exports = (prisma) => {
   router.post('/calls/record/stop', checkPermission('asterisk_manage'), (req, res) =>
     controller.stopRecording(req, res));
 
-  router.get('/calls/my-extension', checkPermission('asterisk_read'), (req, res) =>
+  router.get('/calls/my-extension', checkAnyPermission(['asterisk_read', 'yeaster_read', 'services_read', 'customer_read', 'tickets_read']), (req, res) =>
     controller.getMyExtensionCallStatus(req, res));
 
   router.post('/calls/accept-inbound', (req, res) =>

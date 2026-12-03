@@ -260,15 +260,41 @@ class AsteriskListenerService extends EventEmitter {
       const rawUniqueId = event.Linkedid || event.LinkedID || event.Uniqueid || event.UniqueID || channel;
       const rootId = this.#resolveRootCallId(rawUniqueId);
       const callerNum = event.CallerIDNum || event.CallerID || '';
+      const queueName = String(event.Queue || '').trim();
+      const targetExt = queueName || '1004';
 
       if (isValidCallerNumber(callerNum)) {
-        this.#rememberCaller(rootId, callerNum, 'inbound');
+        const cleanCaller = String(callerNum).trim();
+        this.#rememberCaller(rootId, cleanCaller, 'inbound');
         this.#recentQueueCaller = {
-          caller: String(callerNum).trim(),
-          queue: event.Queue || '',
+          caller: cleanCaller,
+          queue: queueName,
           uniqueid: rootId,
           ts: Date.now()
         };
+
+        // Immediately broadcast & persist queued trunk call so Call Inquiry & Dashboard see waiting queue calls
+        this.#broadcast('asterisk.call.start', {
+          ispId: this.#ispId,
+          channel,
+          caller: cleanCaller,
+          called: targetExt,
+          extension: targetExt,
+          queue: queueName,
+          direction: 'inbound',
+          uniqueid: rootId,
+          status: 'Queued'
+        });
+
+        await this.#upsertActiveCall({
+          callid: rootId,
+          channelid: channel,
+          caller: cleanCaller,
+          called: targetExt,
+          extension: targetExt,
+          direction: 'inbound',
+          status: 'Queued'
+        });
       }
       if (channel) {
         const existing = this.#channelState.get(channel) || {};
@@ -276,9 +302,36 @@ class AsteriskListenerService extends EventEmitter {
           ...existing,
           uniqueid: rootId,
           caller: isValidCallerNumber(callerNum) ? String(callerNum).trim() : (existing.caller || ''),
+          called: targetExt,
+          queue: queueName,
           direction: 'inbound'
         });
       }
+    } else if (lower === 'leave' || lower === 'queuecallerabandon') {
+      const channel = event.Channel || '';
+      const rawUniqueId = event.Linkedid || event.LinkedID || event.Uniqueid || event.UniqueID || channel;
+      const rootId = this.#resolveRootCallId(rawUniqueId);
+
+      // Remove only the Queued waiting placeholder when caller leaves queue or abandons
+      if (this.#prisma && (rootId || channel)) {
+        await this.#prisma.asteriskActiveCall.deleteMany({
+          where: {
+            ispId: this.#ispId,
+            status: 'Queued',
+            OR: [
+              ...(rootId ? [{ callid: rootId }] : []),
+              ...(channel ? [{ channelid: channel }] : [])
+            ]
+          }
+        }).catch(() => { });
+      }
+      this.#broadcast('asterisk.call.end', {
+        ispId: this.#ispId,
+        channel,
+        uniqueid: rootId,
+        queue: event.Queue || '',
+        reason: lower
+      });
     } else if (lower === 'newcallerid') {
       const channel = event.Channel || '';
       const chanExt = extractExtensionFromChannel(channel);

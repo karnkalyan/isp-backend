@@ -6,6 +6,7 @@ const path = require('path');
 const cookieParser = require('cookie-parser');
 const WebSocketManager = require('./lib/websocket.js'); // Your WebSocketManager class
 const YeastarService = require('./services/yeaster.service');
+const AsteriskService = require('./services/asterisk.service');
 const { licenseGuard } = require('./services/license.service');
 
 require('dotenv').config();
@@ -313,6 +314,10 @@ server.listen(PORT, '0.0.0.0', () => {
 
     YeastarService.initializeAllListeners(prisma).catch((error) => {
         console.error('[YEASTAR] Failed to auto-start listeners:', error.message);
+    });
+
+    AsteriskService.initializeAllListeners(prisma).catch((error) => {
+        console.error('[ASTERISK] Failed to auto-start listeners:', error.message);
     });
 
     const { runCustomerLifecycle } = require('./services/customerLifecycle.service');
