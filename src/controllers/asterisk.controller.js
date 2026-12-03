@@ -401,14 +401,7 @@ class AsteriskController {
         req.extId ||
         ''
       ).trim();
-      const roleName = typeof req.user?.role === 'string'
-        ? req.user.role
-        : (req.user?.role?.name || '');
-      const isGlobalRole = /^(administrator|global\b)/i.test(String(roleName).trim());
-      const showAll =
-        String(req.query?.all || '').toLowerCase() === 'true' ||
-        (!assignedExtension && String(req.query?.all || '').toLowerCase() !== 'false') ||
-        isGlobalRole;
+      const showAll = String(req.query?.all || '').toLowerCase() === 'true';
 
       // Ignore any stale DB rows older than 30 minutes
       const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000);
