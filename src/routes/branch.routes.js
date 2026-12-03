@@ -11,6 +11,7 @@ const {
     getMyAccess,
     getBranchSettings,
     updateBranchSettings,
+    updateBranchPlans,
     listInvoiceRanges,
     createInvoiceRange,
     updateInvoiceRange
@@ -48,6 +49,7 @@ module.exports = (prisma) => {
     router.get('/:id/settings', checkPermission('branches_read'), getBranchSettings);
     router.post('/:id/settings', checkPermission('branches_update'), updateBranchSettings);
 
+    router.put('/:id/plans', checkPermission('branches_update'), updateBranchPlans);
     router.get('/:id', checkPermission('branches_read'), getBranchById);
     router.put('/:id', checkPermission('branches_update'), updateBranch);
     router.delete('/:id', checkPermission('branches_delete'), deleteBranch);

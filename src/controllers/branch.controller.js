@@ -156,17 +156,53 @@ async function listBranches(req, res, next) {
         });
         const subCountByParent = new Map(subBranchCounts.map(row => [row.parentId, row._count]));
         const branchIds = list.map(branch => branch.id);
-        const leadBackedCustomerCounts = await getLeadBackedCustomerCountByBranch(req.prisma, branchIds, ispId);
+        const [leadBackedCustomerCounts, planLinks] = await Promise.all([
+            getLeadBackedCustomerCountByBranch(req.prisma, branchIds, ispId),
+            branchIds.length
+                ? req.prisma.packagePlanBranch.findMany({
+                    where: { branchId: { in: branchIds } }
+                })
+                : []
+        ]);
+        const linkedPlanIds = [...new Set(planLinks.map(link => link.packagePlanId).filter(Boolean))];
+        const linkedPlans = linkedPlanIds.length
+            ? await req.prisma.packagePlan.findMany({
+                where: { id: { in: linkedPlanIds }, ispId, isDeleted: false },
+                select: {
+                    id: true,
+                    planName: true,
+                    planCode: true,
+                    downSpeed: true,
+                    upSpeed: true,
+                    packageType: true,
+                    isActive: true,
+                    allowRenew: true
+                }
+            })
+            : [];
+        const planById = new Map(linkedPlans.map(p => [p.id, p]));
+        const plansByBranchId = new Map();
+        for (const link of planLinks) {
+            const p = planById.get(link.packagePlanId);
+            if (!p) continue;
+            if (!plansByBranchId.has(link.branchId)) plansByBranchId.set(link.branchId, []);
+            plansByBranchId.get(link.branchId).push(p);
+        }
 
-        return res.json(list.map(branch => ({
-            ...branch,
-            parent: branch.parentId ? parentById.get(branch.parentId) || null : null,
-            _count: {
-                ...branch._count,
-                customers: (branch._count.customers || 0) + (branch._count.subBranchCustomers || 0) + (leadBackedCustomerCounts.get(branch.id) || 0),
-                subBranches: subCountByParent.get(branch.id) || 0
-            }
-        })));
+        return res.json(list.map(branch => {
+            const assignedPlans = plansByBranchId.get(branch.id) || [];
+            return {
+                ...branch,
+                parent: branch.parentId ? parentById.get(branch.parentId) || null : null,
+                assignedPlans,
+                _count: {
+                    ...branch._count,
+                    customers: (branch._count.customers || 0) + (branch._count.subBranchCustomers || 0) + (leadBackedCustomerCounts.get(branch.id) || 0),
+                    subBranches: subCountByParent.get(branch.id) || 0,
+                    plans: assignedPlans.length
+                }
+            };
+        }));
     } catch (err) {
         return next(err);
     }
@@ -199,7 +235,7 @@ async function getBranchById(req, res, next) {
         if (!branch) {
             return res.status(404).json({ error: 'Branch not found' });
         }
-        const [parent, subBranches, olts, onts] = await Promise.all([
+        const [parent, subBranches, olts, onts, planLinks] = await Promise.all([
             branch.parentId ? req.prisma.Branch.findUnique({
                 where: { id: branch.parentId },
                 select: { id: true, name: true, code: true }
@@ -209,8 +245,28 @@ async function getBranchById(req, res, next) {
                 select: { id: true, name: true, code: true, isActive: true }
             }),
             req.prisma.oLT.count({ where: { branchId: id, isDeleted: false } }),
-            req.prisma.oNT.count({ where: { branchId: id, isDeleted: false } })
+            req.prisma.oNT.count({ where: { branchId: id, isDeleted: false } }),
+            req.prisma.packagePlanBranch.findMany({
+                where: { branchId: id }
+            })
         ]);
+
+        const planIds = [...new Set(planLinks.map(l => l.packagePlanId).filter(Boolean))];
+        const assignedPlans = planIds.length
+            ? await req.prisma.packagePlan.findMany({
+                where: { id: { in: planIds }, ispId: req.ispId, isDeleted: false },
+                select: {
+                    id: true,
+                    planName: true,
+                    planCode: true,
+                    downSpeed: true,
+                    upSpeed: true,
+                    packageType: true,
+                    isActive: true,
+                    allowRenew: true
+                }
+            })
+            : [];
 
         const leadBackedCustomerCounts = await getLeadBackedCustomerCountByBranch(req.prisma, [id], req.ispId);
 
@@ -218,12 +274,14 @@ async function getBranchById(req, res, next) {
             ...branch,
             parent,
             subBranches,
+            assignedPlans,
             _count: {
                 ...branch._count,
                 customers: (branch._count.customers || 0) + (branch._count.subBranchCustomers || 0) + (leadBackedCustomerCounts.get(id) || 0),
                 olts,
                 onts,
-                subBranches: subBranches.length
+                subBranches: subBranches.length,
+                plans: assignedPlans.length
             }
         });
     } catch (err) {
@@ -1186,11 +1244,68 @@ async function updateInvoiceRange(req, res, next) {
 }
 
 
+async function updateBranchPlans(req, res, next) {
+    try {
+        const branchId = Number(req.params.id);
+        if (isNaN(branchId)) return res.status(400).json({ error: 'Invalid Branch ID' });
+
+        const branch = await req.prisma.Branch.findFirst({
+            where: { id: branchId, ispId: req.ispId, isDeleted: false }
+        });
+        if (!branch) return res.status(404).json({ error: 'Branch not found' });
+
+        const rawPlanIds = Array.isArray(req.body?.planIds) ? req.body.planIds : [];
+        const uniquePlanIds = [...new Set(rawPlanIds.map(Number).filter(id => Number.isInteger(id) && id > 0))];
+
+        const validPlans = uniquePlanIds.length
+            ? await req.prisma.packagePlan.findMany({
+                where: { id: { in: uniquePlanIds }, ispId: req.ispId, isDeleted: false },
+                select: { id: true, planName: true, planCode: true, downSpeed: true, upSpeed: true, packageType: true, isActive: true, allowRenew: true }
+            })
+            : [];
+        const validPlanIds = validPlans.map(p => p.id);
+
+        const targetBranchIds = [branchId];
+        if (req.body?.includeSubBranches === true) {
+            const { getAllSubBranchIds } = require('../utils/branchHelper');
+            const subIds = await getAllSubBranchIds(req.prisma, branchId);
+            subIds.forEach(sid => {
+                if (!targetBranchIds.includes(sid)) targetBranchIds.push(sid);
+            });
+        }
+
+        await req.prisma.$transaction(async (tx) => {
+            await tx.packagePlanBranch.deleteMany({
+                where: { branchId: { in: targetBranchIds } }
+            });
+            if (validPlanIds.length > 0) {
+                const rows = [];
+                for (const bId of targetBranchIds) {
+                    for (const pId of validPlanIds) {
+                        rows.push({ branchId: bId, packagePlanId: pId });
+                    }
+                }
+                await tx.packagePlanBranch.createMany({ data: rows, skipDuplicates: true });
+            }
+        });
+
+        return res.json({
+            success: true,
+            branchId,
+            updatedBranchCount: targetBranchIds.length,
+            assignedPlans: validPlans
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     createBranch,
     listBranches,
     getBranchById,
     updateBranch,
+    updateBranchPlans,
     deleteBranch,
     getBranchStats,
     getOverallStats,

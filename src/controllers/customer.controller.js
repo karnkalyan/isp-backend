@@ -2792,10 +2792,12 @@ async function listCustomers(req, res, next) {
     } else if (queryBranchId && queryBranchId !== 'all' && !branchFilter) {
       const bId = parseInt(queryBranchId);
       if (!isNaN(bId)) {
+        const subIds = await getAllSubBranchIds(req.prisma, bId).catch(() => [bId]);
+        const targetIds = subIds.length > 0 ? subIds : [bId];
         andConditions.push({
           OR: [
-            { branchId: bId },
-            { subBranchId: bId }
+            { branchId: { in: targetIds } },
+            { subBranchId: { in: targetIds } }
           ]
         });
       }
