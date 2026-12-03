@@ -238,8 +238,8 @@ async function findCustomerForAuthenticatedUser(prisma, req, extraInclude = {}) 
         include: {
           lead: true,
           isp: { select: { id: true, companyName: true } },
-          branch: { select: { id: true, name: true } },
-          subBranch: { select: { id: true, name: true } },
+          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
           subscribedPkg: { include: { packagePlanDetails: true } },
           packagePrice: { include: { packagePlanDetails: true } },
           connectionUsers: { where: { isDeleted: false }, orderBy: { createdAt: 'desc' } },
@@ -304,8 +304,8 @@ async function findCustomerForAuthenticatedUser(prisma, req, extraInclude = {}) 
         include: {
           lead: true,
           isp: { select: { id: true, companyName: true } },
-          branch: { select: { id: true, name: true } },
-          subBranch: { select: { id: true, name: true } },
+          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
           subscribedPkg: { include: { packagePlanDetails: true } },
           packagePrice: { include: { packagePlanDetails: true } },
           connectionUsers: { where: { isDeleted: false }, orderBy: { createdAt: 'desc' } },
@@ -3131,8 +3131,8 @@ async function listCustomers(req, res, next) {
             orderBy: { createdAt: 'desc' },
             include: { packagePrice: { include: { packagePlanDetails: true } } }
           },
-          branch: { select: { id: true, name: true } },
-          subBranch: { select: { id: true, name: true } }
+          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } }
         } : {
           lead: true,
           packagePrice: { include: { packagePlanDetails: true } },
@@ -3153,8 +3153,8 @@ async function listCustomers(req, res, next) {
             include: { service: true }
           },
           customerType: true,
-          branch: { select: { id: true, name: true } },
-          subBranch: { select: { id: true, name: true } }
+          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } }
         },
         orderBy: { [sortBy]: sortOrder },
         ...(fetchAll ? {} : { skip, take: parsedLimit })
@@ -3187,24 +3187,69 @@ async function listCustomers(req, res, next) {
     });
     const portalUserMap = new Map(portalUsers.map(user => [user.customerId, user]));
 
-    // Batch-lookup TR-069 / ACS online status for the current page's devices
+    // Batch-lookup TR-069 / ACS & OLT ONT status + RX/TX power for the current page's customers/devices
+    const pageCustomerIds = customers.map(c => c.id);
     const pageSerials = Array.from(new Set(
-      customers.flatMap(c => (c.devices || []).map(d => String(d?.serialNumber || '').trim()))
-        .filter(s => s && !['null', 'undefined', 'n/a'].includes(s.toLowerCase()))
+      customers.flatMap(c => (c.devices || []).flatMap(d => [
+        String(d?.serialNumber || '').trim(),
+        String(d?.ponSerial || '').trim()
+      ])).filter(s => s && !['null', 'undefined', 'n/a'].includes(s.toLowerCase()))
     ));
     const tr069StatusBySerial = new Map();
+    const tr069PowerBySerial = new Map();
     if (pageSerials.length > 0 && req.prisma.tr069Device) {
       try {
         const acsRows = await req.prisma.tr069Device.findMany({
           where: { serialNumber: { in: pageSerials }, isDeleted: false },
-          select: { serialNumber: true, status: true, lastContact: true }
+          select: { serialNumber: true, status: true, lastContact: true, rxPower: true }
         });
         const fiveMinAgo = Date.now() - 5 * 60 * 1000;
         for (const row of acsRows) {
+          const snKey = String(row.serialNumber || '').trim().toLowerCase();
           const isOnline =
             String(row.status || '').toLowerCase() === 'online' ||
             (row.lastContact && new Date(row.lastContact).getTime() > fiveMinAgo);
-          tr069StatusBySerial.set(String(row.serialNumber).trim().toLowerCase(), isOnline ? 'online' : 'offline');
+          tr069StatusBySerial.set(snKey, isOnline ? 'online' : 'offline');
+          if (row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower))) {
+            tr069PowerBySerial.set(snKey, Number(row.rxPower));
+          }
+        }
+      } catch (_) {}
+    }
+
+    const ontPowerByCustomerId = new Map();
+    const ontPowerBySerial = new Map();
+    if ((pageCustomerIds.length > 0 || pageSerials.length > 0) && req.prisma.oNT) {
+      try {
+        const ontOrFilters = [];
+        if (pageCustomerIds.length > 0) ontOrFilters.push({ customerId: { in: pageCustomerIds } });
+        if (pageSerials.length > 0) ontOrFilters.push({ serialNumber: { in: pageSerials } });
+        const ontRows = await req.prisma.oNT.findMany({
+          where: {
+            ispId: req.ispId,
+            isDeleted: false,
+            OR: ontOrFilters
+          },
+          orderBy: { lastSync: 'desc' },
+          select: {
+            customerId: true,
+            serialNumber: true,
+            rxPower: true,
+            txPower: true
+          }
+        });
+        for (const row of ontRows) {
+          const rx = row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower)) ? Number(row.rxPower) : null;
+          const tx = row.txPower !== null && row.txPower !== undefined && Number.isFinite(Number(row.txPower)) ? Number(row.txPower) : null;
+          if (row.customerId && !ontPowerByCustomerId.has(row.customerId) && (rx !== null || tx !== null)) {
+            ontPowerByCustomerId.set(row.customerId, { rxPower: rx, txPower: tx });
+          }
+          if (row.serialNumber) {
+            const snKey = String(row.serialNumber).trim().toLowerCase();
+            if (snKey && !ontPowerBySerial.has(snKey) && (rx !== null || tx !== null)) {
+              ontPowerBySerial.set(snKey, { rxPower: rx, txPower: tx });
+            }
+          }
         }
       } catch (_) {}
     }
@@ -3214,17 +3259,32 @@ async function listCustomers(req, res, next) {
       const portalUser = portalUserMap.get(c.id) || null;
       const isRadiusOnline = (c.connectionUsers || []).some(cu => activeUsernameSet.has(String(cu.username || '').trim().toLowerCase()));
       const validDeviceSerials = (c.devices || [])
-        .map(d => String(d?.serialNumber || '').trim())
+        .flatMap(d => [String(d?.serialNumber || '').trim(), String(d?.ponSerial || '').trim()])
         .filter(s => s && !['null', 'undefined', 'n/a'].includes(s.toLowerCase()));
       let ontRealtimeStatus = 'N/A';
       if (validDeviceSerials.length > 0) {
         const anyAcsOnline = validDeviceSerials.some(s => tr069StatusBySerial.get(s.toLowerCase()) === 'online');
         ontRealtimeStatus = anyAcsOnline ? 'online' : 'offline';
       }
+      const customerOntPower = ontPowerByCustomerId.get(c.id);
+      const serialOntPower = validDeviceSerials.map(s => ontPowerBySerial.get(s.toLowerCase())).find(Boolean);
+      const acsRxPower = validDeviceSerials.map(s => tr069PowerBySerial.get(s.toLowerCase())).find(v => v !== undefined);
+      const rxPower = customerOntPower?.rxPower ?? serialOntPower?.rxPower ?? acsRxPower ?? null;
+      const txPower = customerOntPower?.txPower ?? serialOntPower?.txPower ?? null;
+      const resolvedBranch = c.subBranch || c.branch || null;
+      const resolvedOrg = c.subBranch?.parent || c.branch?.parent || c.branch || null;
+      const constructedAddress = [c.lead?.street, meta?.city, c.lead?.district, c.lead?.province].filter(Boolean).join(', ');
+      const resolvedAddress = c.lead?.address || constructedAddress || null;
       return {
         ...c,
         radiusRealtimeStatus: (c.connectionUsers && c.connectionUsers.length > 0) ? (isRadiusOnline ? 'online' : 'offline') : 'N/A',
         ontRealtimeStatus,
+        rxPower,
+        txPower,
+        organizationName: resolvedOrg?.name || null,
+        organizationCode: resolvedOrg?.code || null,
+        branchName: resolvedBranch?.name || null,
+        branchCode: resolvedBranch?.code || null,
         portalUser,
         profilePicture: portalUser?.profilePicture || null,
         firstName: c.lead?.firstName,
@@ -3240,12 +3300,12 @@ async function listCustomers(req, res, next) {
         district: c.lead?.district,
         state: c.lead?.province,
         zipCode: meta?.zipCode || null,
-        address: c.lead?.address,
+        address: resolvedAddress,
         convertedAt: c.lead?.convertedAt,
         source: c.lead?.source || null,
         notes: c.lead?.notes || null,
         age: meta?.age || null,
-        fullAddress: meta?.fullAddress || c.lead?.address || null,
+        fullAddress: meta?.fullAddress || resolvedAddress || null,
         lead: undefined
       };
     });
@@ -3574,16 +3634,48 @@ async function getCustomerById(req, res, next) {
     }
     customer.orders = mappedOrders;
 
-    // Enrich serviceDetails, inventoryItems, portalUser, and realtime network status in parallel
-    const [, inventoryItems, portalUser, realtimeNet] = await Promise.all([
+    // Enrich serviceDetails, inventoryItems, portalUser, realtime network status, and ONT optical levels in parallel
+    const deviceSerials = Array.from(new Set(
+      (customer.devices || [])
+        .flatMap(d => [String(d?.serialNumber || '').trim(), String(d?.ponSerial || '').trim()])
+        .filter(s => s && !['null', 'undefined', 'n/a'].includes(s.toLowerCase()))
+    ));
+    const ontWhereOr = [{ customerId: id }];
+    if (deviceSerials.length > 0) ontWhereOr.push({ serialNumber: { in: deviceSerials } });
+
+    const [, inventoryItems, portalUser, realtimeNet, ontRows, tr069Rows] = await Promise.all([
       enrichServiceDetailsWithVlans(req.prisma, customer),
       req.prisma.InventoryItem.findMany({
         where: { customerId: id, ispId: req.ispId },
         orderBy: { updatedAt: 'desc' }
       }),
       findPortalUserForCustomer(req.prisma, customer),
-      getRealtimeNetworkStatus(req.prisma, customer)
+      getRealtimeNetworkStatus(req.prisma, customer),
+      req.prisma.oNT
+        ? req.prisma.oNT.findMany({
+            where: { ispId: customer.ispId, isDeleted: false, OR: ontWhereOr },
+            orderBy: { lastSync: 'desc' },
+            select: { serialNumber: true, rxPower: true, txPower: true }
+          }).catch(() => [])
+        : Promise.resolve([]),
+      deviceSerials.length > 0 && req.prisma.tr069Device
+        ? req.prisma.tr069Device.findMany({
+            where: { serialNumber: { in: deviceSerials }, isDeleted: false },
+            select: { serialNumber: true, rxPower: true }
+          }).catch(() => [])
+        : Promise.resolve([])
     ]);
+
+    const matchedOntWithPower = (ontRows || []).find(
+      row =>
+        (row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower))) ||
+        (row.txPower !== null && row.txPower !== undefined && Number.isFinite(Number(row.txPower)))
+    );
+    const matchedAcsWithPower = (tr069Rows || []).find(
+      row => row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower))
+    );
+    const rxPower = matchedOntWithPower?.rxPower ?? matchedAcsWithPower?.rxPower ?? null;
+    const txPower = matchedOntWithPower?.txPower ?? null;
 
     // Let's enrich tr069Devices in response with realtime status if available
     const enrichedDevices = (customer.devices || []).map(d => {
@@ -3601,6 +3693,8 @@ async function getCustomerById(req, res, next) {
 
     // Flatten lead fields
     const leadMeta = customer.lead?.metadata ? (typeof customer.lead.metadata === 'string' ? JSON.parse(customer.lead.metadata) : customer.lead.metadata) : null;
+    const constructedAddress = [customer.lead?.street, leadMeta?.city || customer.city, customer.lead?.district, customer.lead?.province].filter(Boolean).join(', ');
+    const resolvedAddress = customer.lead?.address || constructedAddress || null;
     const response = {
       ...enrichCustomerDocumentFields(customer),
       organizationName: resolvedOrg?.name || null,
@@ -3623,6 +3717,10 @@ async function getCustomerById(req, res, next) {
       district: customer.lead?.district,
       state: customer.lead?.province,
       zipCode: leadMeta?.zipCode || customer.zipCode || '',
+      address: resolvedAddress,
+      fullAddress: leadMeta?.fullAddress || resolvedAddress || null,
+      rxPower,
+      txPower,
       // Keep the source lead available to provisioning forms. Location data is
       // commonly stored in lead.metadata and was previously discarded here.
       lead: customer.lead,
@@ -3763,12 +3861,12 @@ async function updateCustomer(req, res, next) {
       // Lead fields
       firstName, middleName, lastName,
       email, phoneNumber, secondaryPhone, secondaryContactNumber, gender,
-      streetAddress, street, city, district, state, province, zipCode, lat, lon,
+      address, streetAddress, street, city, district, state, province, zipCode, lat, lon,
 
       // Customer fields
       idNumber, panNumber,
       status, onboardStatus,
-      membershipId, existingISPId, customerTypeId, subBranchId, installedById, subscribedPkgId,
+      membershipId, existingISPId, customerTypeId, branchId, subBranchId, installedById, subscribedPkgId,
       isFree, freeCustomerSecretKey,
       deviceName, deviceMac, deviceBrand, deviceSerial, devicePonSerial,
       connectionType, vlanId, vlanPriority, oltId, splitterId, oltPort, splitterPort,
@@ -3834,6 +3932,7 @@ async function updateCustomer(req, res, next) {
     if (membershipId !== undefined) customerUpdate.membershipId = membershipId ? Number(membershipId) : null;
     if (existingISPId !== undefined) customerUpdate.existingISPId = existingISPId ? Number(existingISPId) : null;
     if (customerTypeId !== undefined) customerUpdate.customerTypeId = customerTypeId ? Number(customerTypeId) : null;
+    if (branchId !== undefined) customerUpdate.branchId = branchId ? Number(branchId) : null;
     if (subBranchId !== undefined) customerUpdate.subBranchId = subBranchId ? Number(subBranchId) : null;
     if (installedById !== undefined) customerUpdate.installedById = installedById ? Number(installedById) : null;
     if (subscribedPkgId !== undefined) {
@@ -3881,6 +3980,8 @@ async function updateCustomer(req, res, next) {
     if (rawStreet !== undefined) leadUpdate.street = (rawStreet && String(rawStreet).trim()) || null;
     if (district !== undefined) leadUpdate.district = (district && String(district).trim()) || null;
     if (rawProvince !== undefined) leadUpdate.province = (rawProvince && String(rawProvince).trim()) || null;
+    if (branchId !== undefined) leadUpdate.branchId = branchId ? Number(branchId) : null;
+    if (subBranchId !== undefined) leadUpdate.subBranchId = subBranchId ? Number(subBranchId) : null;
 
     // city, zipCode, lat, lon belong in Lead.metadata (NOT direct columns on Lead)
     let existingMeta = {};
@@ -3918,14 +4019,21 @@ async function updateCustomer(req, res, next) {
       leadUpdate.metadata = existingMeta;
     }
 
-    // Update formatted address if any address component is changed
-    if (rawStreet !== undefined || city !== undefined || district !== undefined || rawProvince !== undefined) {
+    // Update formatted address if explicit address or any address component is changed
+    if (address !== undefined) {
+      const cleanedAddress = (address && String(address).trim()) || null;
+      leadUpdate.address = cleanedAddress;
+      existingMeta.fullAddress = cleanedAddress;
+      leadUpdate.metadata = existingMeta;
+    } else if (rawStreet !== undefined || city !== undefined || district !== undefined || rawProvince !== undefined) {
       const curStreet = rawStreet !== undefined ? ((rawStreet && String(rawStreet).trim()) || null) : existing.lead?.street;
       const curCity = city !== undefined ? ((city && String(city).trim()) || null) : existingMeta.city;
       const curDistrict = district !== undefined ? ((district && String(district).trim()) || null) : existing.lead?.district;
       const curProvince = rawProvince !== undefined ? ((rawProvince && String(rawProvince).trim()) || null) : existing.lead?.province;
       const fullAddress = [curStreet, curCity, curDistrict, curProvince].filter(Boolean).join(', ');
       leadUpdate.address = fullAddress || null;
+      existingMeta.fullAddress = fullAddress || null;
+      leadUpdate.metadata = existingMeta;
     }
 
     // Update Device (find first ONT device or create)
@@ -4133,7 +4241,8 @@ async function updateCustomer(req, res, next) {
           serviceDetails: true,
           documents: { where: { isDeleted: false }, take: 1 },
           customerType: true,
-          subBranch: { select: { id: true, name: true } }
+          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } }
         }
       });
     });
@@ -4142,8 +4251,14 @@ async function updateCustomer(req, res, next) {
     const updatedMeta = updated?.lead?.metadata
       ? (typeof updated.lead.metadata === 'string' ? JSON.parse(updated.lead.metadata) : updated.lead.metadata)
       : {};
+    const updatedResolvedBranch = updated?.subBranch || updated?.branch || null;
+    const updatedResolvedOrg = updated?.subBranch?.parent || updated?.branch?.parent || updated?.branch || null;
     const response = {
       ...updated,
+      organizationName: updatedResolvedOrg?.name || null,
+      organizationCode: updatedResolvedOrg?.code || null,
+      branchName: updatedResolvedBranch?.name || null,
+      branchCode: updatedResolvedBranch?.code || null,
       firstName: updated?.lead?.firstName || '',
       lastName: updated?.lead?.lastName || '',
       middleName: updated?.lead?.middleName || '',
@@ -4159,6 +4274,7 @@ async function updateCustomer(req, res, next) {
       province: updated?.lead?.province || '',
       zipCode: updatedMeta?.zipCode || '',
       address: updated?.lead?.address || '',
+      fullAddress: updatedMeta?.fullAddress || updated?.lead?.address || '',
       lead: undefined
     };
 

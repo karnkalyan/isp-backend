@@ -111,7 +111,7 @@ function decodeInt(buf) {
   return val;
 }
 
-function decodeValue(tag, valBuf) {
+function decodeValue(tag, valBuf, rawOctets = false) {
   switch (tag) {
     case 0x02: // INTEGER
     case 0x41: // Counter32
@@ -119,7 +119,8 @@ function decodeValue(tag, valBuf) {
     case 0x43: // TimeTicks
       return decodeInt(valBuf);
     case 0x04: // OCTET STRING
-      return valBuf.toString('utf8').replace(/\0/g, '').trim();
+      if (rawOctets) return Buffer.from(valBuf);
+      return formatOctetString(valBuf);
     case 0x05: // NULL
       return null;
     case 0x06: // OID
@@ -133,6 +134,66 @@ function decodeValue(tag, valBuf) {
     default:
       return valBuf.toString('hex');
   }
+}
+
+function isPrintableAsciiBuffer(buf) {
+  if (!buf || !buf.length) return false;
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b === 0) continue;
+    if (b === 0x09 || b === 0x0a || b === 0x0d) continue;
+    if (b < 0x20 || b > 0x7e) return false;
+  }
+  return true;
+}
+
+function formatOctetString(valBuf) {
+  if (!valBuf || !valBuf.length) return '';
+  if (isPrintableAsciiBuffer(valBuf)) {
+    return valBuf.toString('utf8').replace(/\0/g, '').trim();
+  }
+  // 8-byte GPON SN: first 4 ASCII vendor bytes + 4 binary hex bytes (e.g. HWTC1234ABCD)
+  if (valBuf.length === 8 && isPrintableAsciiBuffer(valBuf.slice(0, 4))) {
+    return `${valBuf.slice(0, 4).toString('ascii')}${valBuf.slice(4).toString('hex').toUpperCase()}`;
+  }
+  // 6-byte MAC address
+  if (valBuf.length === 6) {
+    return Array.from(valBuf).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
+  }
+  return valBuf.toString('hex').toUpperCase();
+}
+
+function formatOntSerialValue(val) {
+  if (Buffer.isBuffer(val)) {
+    if (val.length === 8 && isPrintableAsciiBuffer(val.slice(0, 4))) {
+      return `${val.slice(0, 4).toString('ascii')}${val.slice(4).toString('hex').toUpperCase()}`;
+    }
+    if (val.length === 6) {
+      return Array.from(val).map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
+    }
+    if (isPrintableAsciiBuffer(val)) {
+      return val.toString('utf8').replace(/\0/g, '').trim();
+    }
+    return val.toString('hex').toUpperCase();
+  }
+  return String(val || '').trim();
+}
+
+function normalizeSnmpOpticalPower(rawVal, scale) {
+  if (rawVal === undefined || rawVal === null) return null;
+  const n = Number(rawVal);
+  if (!Number.isFinite(n)) return null;
+  // Filter vendor sentinel values like 0x7fffffff, 2147483647, -2147483648, 32767
+  if (Math.abs(n) >= 100000 || n === 32767 || n === -32768) return null;
+  const dbm = Math.round(n * scale * 100) / 100;
+  if (dbm < -50 || dbm > 20) return null;
+  return dbm;
+}
+
+function extractPortFromIfDescr(descr, fallback) {
+  if (!descr) return fallback;
+  const m = String(descr).match(/(\d+\/\d+\/\d+(?::\d+)?)/);
+  return m ? m[1] : String(descr).trim();
 }
 
 function parseSnmpResponse(buf) {
@@ -199,16 +260,17 @@ function parseSnmpResponse(buf) {
     // Value
     const valTag = buf[pos++];
     const { len: valLen, next: valBody } = readLength(buf, pos);
-    const value = decodeValue(valTag, buf.slice(valBody, valBody + valLen));
+    const rawBuf = buf.slice(valBody, valBody + valLen);
+    const value = decodeValue(valTag, rawBuf);
     pos = vbBody + vbLen;
 
-    results.push({ oid, tag: valTag, value });
+    results.push({ oid, tag: valTag, value, rawBuf: valTag === 0x04 ? Buffer.from(rawBuf) : undefined });
   }
 
   return { requestId, errorStatus, results };
 }
 
-function sendSnmpRequest(host, community, oids, { pduType = 0xa0, port = 161, timeout = 3000 } = {}) {
+function sendSnmpRequest(host, community, oids, { pduType = 0xa0, port = 161, timeout = 4000 } = {}) {
   return new Promise((resolve, reject) => {
     const socket = dgram.createSocket('udp4');
     const requestId = Math.floor(Math.random() * 0x7fffffff);
@@ -264,10 +326,11 @@ async function snmpWalk(host, community, baseOid, options = {}) {
   let currentOid = baseOid;
   for (let i = 0; i < maxRows; i++) {
     const resp = await sendSnmpRequest(host, community, [currentOid], { ...options, pduType: 0xa1 });
+    if (resp.errorStatus && resp.errorStatus !== 0) break;
     const item = resp.results[0];
     if (!item || item.value === undefined || !item.oid.startsWith(`${baseOid}.`)) break;
     if (item.oid === currentOid) break;
-    rows.push({ oid: item.oid, suffix: item.oid.slice(baseOid.length + 1), value: item.value });
+    rows.push({ oid: item.oid, suffix: item.oid.slice(baseOid.length + 1), value: item.value, rawBuf: item.rawBuf });
     currentOid = item.oid;
   }
   return rows;
@@ -282,23 +345,52 @@ function formatTimeticks(ticks) {
 }
 
 async function fetchOltSystemInfoViaSnmp(olt) {
-  const host = olt.ipAddress || olt.sshHost;
-  const community = olt.snmpCommunity || 'public';
+  const host = String(olt.ipAddress || olt.sshHost || '').trim();
+  if (!host) throw new Error('OLT IP address is required for SNMP');
+  if (olt.snmpEnabled === false) {
+    throw new Error('SNMP is disabled on this OLT. Enable SNMP under Management configuration.');
+  }
+  const community = String(olt.snmpCommunity || 'public').trim() || 'public';
+  const port = Number(olt.snmpPort) || 161;
+
+  // Query each core scalar individually inside multi-OID get, falling back to single OIDs if agent rejects one
   const oids = [
     '1.3.6.1.2.1.1.1.0', // sysDescr
     '1.3.6.1.2.1.1.2.0', // sysObjectID
     '1.3.6.1.2.1.1.3.0', // sysUpTime
+    '1.3.6.1.2.1.1.4.0', // sysContact
     '1.3.6.1.2.1.1.5.0', // sysName
-    '1.3.6.1.2.1.1.6.0'  // sysLocation
+    '1.3.6.1.2.1.1.6.0', // sysLocation
+    '1.3.6.1.2.1.2.1.0'  // ifNumber
   ];
-  const data = await snmpGet(host, community, oids, { timeout: 3500 });
-  const ifDescrs = await snmpWalk(host, community, '1.3.6.1.2.1.2.2.1.2', { timeout: 3500, maxRows: 128 }).catch(() => []);
-  const ifStatuses = await snmpWalk(host, community, '1.3.6.1.2.1.2.2.1.8', { timeout: 3500, maxRows: 128 }).catch(() => []);
 
+  let data = await snmpGet(host, community, oids, { port, timeout: 4000 });
+  if (!Object.keys(data).length) {
+    // Retry core sysDescr & sysName individually in case agent returned noSuchName on sysContact/sysLocation
+    const fallbacks = await Promise.all(
+      ['1.3.6.1.2.1.1.1.0', '1.3.6.1.2.1.1.3.0', '1.3.6.1.2.1.1.5.0'].map(oid =>
+        snmpGet(host, community, [oid], { port, timeout: 3000 }).catch(() => ({}))
+      )
+    );
+    data = Object.assign({}, ...fallbacks);
+  }
+
+  if (!Object.keys(data).length) {
+    throw new Error(`No SNMP data returned from ${host}:${port} (verify community "${community}" and UDP ${port} access)`);
+  }
+
+  const [ifDescrs, ifNames, ifStatuses] = await Promise.all([
+    snmpWalk(host, community, '1.3.6.1.2.1.2.2.1.2', { port, timeout: 3500, maxRows: 256 }).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.2.1.31.1.1.1.1', { port, timeout: 3500, maxRows: 256 }).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.2.1.2.2.1.8', { port, timeout: 3500, maxRows: 256 }).catch(() => [])
+  ]);
+
+  const nameMap = new Map(ifNames.map(n => [n.suffix, String(n.value || '').trim()]));
   const statusMap = new Map(ifStatuses.map(s => [s.suffix, Number(s.value) === 1 ? 'up' : 'down']));
   const interfaces = ifDescrs.map(d => ({
     index: d.suffix,
-    name: String(d.value),
+    name: nameMap.get(d.suffix) || String(d.value),
+    descr: String(d.value),
     status: statusMap.get(d.suffix) || 'unknown'
   }));
 
@@ -306,52 +398,84 @@ async function fetchOltSystemInfoViaSnmp(olt) {
     sysDescr: data['1.3.6.1.2.1.1.1.0'] || null,
     sysObjectId: data['1.3.6.1.2.1.1.2.0'] || null,
     uptime: data['1.3.6.1.2.1.1.3.0'] !== undefined ? formatTimeticks(data['1.3.6.1.2.1.1.3.0']) : null,
+    sysContact: data['1.3.6.1.2.1.1.4.0'] || null,
     sysName: data['1.3.6.1.2.1.1.5.0'] || null,
     sysLocation: data['1.3.6.1.2.1.1.6.0'] || null,
+    ifNumber: data['1.3.6.1.2.1.2.1.0'] !== undefined ? Number(data['1.3.6.1.2.1.2.1.0']) : interfaces.length,
     interfaces
   };
 }
 
 async function fetchOntsViaSnmp(olt) {
-  const host = olt.ipAddress || olt.sshHost;
-  const community = olt.snmpCommunity || 'public';
+  const host = String(olt.ipAddress || olt.sshHost || '').trim();
+  if (!host) throw new Error('OLT IP address is required for SNMP');
+  if (olt.snmpEnabled === false) {
+    throw new Error('SNMP is disabled on this OLT. Enable SNMP under Management configuration.');
+  }
+  const community = String(olt.snmpCommunity || 'public').trim() || 'public';
+  const port = Number(olt.snmpPort) || 161;
   const isHuawei = /huawei/i.test(String(olt.vendor || ''));
+
+  const ifDescrs = await snmpWalk(host, community, '1.3.6.1.2.1.2.2.1.2', { port, timeout: 3500, maxRows: 256 }).catch(() => []);
+  const ifDescrByIndex = new Map(ifDescrs.map(r => [String(r.suffix), String(r.value || '').trim()]));
 
   const onts = [];
   if (isHuawei) {
-    // Huawei GPON ONT table: hwGponDeviceOntSn (.43.1.3), hwGponDeviceOntRunStatus (.46.1.15), hwGponDeviceOntLineProfName (.43.1.7)
-    const [snRows, statusRows] = await Promise.all([
-      snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.3', { maxRows: 512 }).catch(() => []),
-      snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.15', { maxRows: 512 }).catch(() => [])
+    // Huawei GPON ONT table: Sn (.43.1.3), Description (.43.1.9), RunStatus (.46.1.15), RxPower (.51.1.4), TxPower (.51.1.6)
+    const [snRows, descRows, statusRows, rxRows, txRows] = await Promise.all([
+      snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.3', { port, maxRows: 512 }).catch(() => []),
+      snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.9', { port, maxRows: 512 }).catch(() => []),
+      snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.15', { port, maxRows: 512 }).catch(() => []),
+      snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.4', { port, maxRows: 512 }).catch(() => []),
+      snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.6', { port, maxRows: 512 }).catch(() => [])
     ]);
+    const descMap = new Map(descRows.map(r => [r.suffix, String(r.value || '').trim()]));
     const stMap = new Map(statusRows.map(r => [r.suffix, Number(r.value) === 1 ? 'online' : 'offline']));
+    const rxMap = new Map(rxRows.map(r => [r.suffix, normalizeSnmpOpticalPower(r.value, 0.01)]));
+    const txMap = new Map(txRows.map(r => [r.suffix, normalizeSnmpOpticalPower(r.value, 0.01)]));
     for (const r of snRows) {
       const parts = r.suffix.split('.');
-      const ontId = Number(parts[parts.length - 1]) || 0;
-      const servicePort = parts.slice(0, -1).join('/') || '0/0/0';
-      const sn = String(r.value || '').trim();
+      const ontId = String(parts[parts.length - 1] || '0');
+      const ifIndex = parts[0];
+      const ifLabel = ifDescrByIndex.get(ifIndex);
+      const servicePort = extractPortFromIfDescr(ifLabel, parts.slice(0, -1).join('/') || '0/0/0');
+      const sn = formatOntSerialValue(r.rawBuf || r.value);
       if (!sn) continue;
-      onts.push({ ontId, serialNumber: sn, servicePort, status: stMap.get(r.suffix) || 'offline', rxPower: null, txPower: null });
+      onts.push({
+        ontId,
+        serialNumber: sn,
+        servicePort: String(servicePort),
+        description: descMap.get(r.suffix) || null,
+        status: stMap.get(r.suffix) || 'offline',
+        rxPower: rxMap.get(r.suffix) ?? null,
+        txPower: txMap.get(r.suffix) ?? null
+      });
     }
   } else {
-    // BDCOM EPON/GPON ONU table: llidIfIndex/MAC (.3320.101.10.1.1.3), ONU status (.3320.101.10.1.1.26), rxPower (.3320.101.10.5.1.5)
-    const [macRows, statusRows, rxRows] = await Promise.all([
-      snmpWalk(host, community, '1.3.6.1.4.1.3320.101.10.1.1.3', { maxRows: 512 }).catch(() => []),
-      snmpWalk(host, community, '1.3.6.1.4.1.3320.101.10.1.1.26', { maxRows: 512 }).catch(() => []),
-      snmpWalk(host, community, '1.3.6.1.4.1.3320.101.10.5.1.5', { maxRows: 512 }).catch(() => [])
+    // BDCOM EPON/GPON ONU table: MAC/SN (.3320.101.10.1.1.3), status (.3320.101.10.1.1.26), rxPower (.3320.101.10.5.1.5), txPower (.3320.101.10.5.1.6)
+    const [macRows, statusRows, rxRows, txRows] = await Promise.all([
+      snmpWalk(host, community, '1.3.6.1.4.1.3320.101.10.1.1.3', { port, maxRows: 512 }).catch(() => []),
+      snmpWalk(host, community, '1.3.6.1.4.1.3320.101.10.1.1.26', { port, maxRows: 512 }).catch(() => []),
+      snmpWalk(host, community, '1.3.6.1.4.1.3320.101.10.5.1.5', { port, maxRows: 512 }).catch(() => []),
+      snmpWalk(host, community, '1.3.6.1.4.1.3320.101.10.5.1.6', { port, maxRows: 512 }).catch(() => [])
     ]);
     const stMap = new Map(statusRows.map(r => [r.suffix, Number(r.value) === 3 || Number(r.value) === 1 ? 'online' : 'offline']));
-    const rxMap = new Map(rxRows.map(r => [r.suffix, Number(r.value) / 10]));
+    const rxMap = new Map(rxRows.map(r => [r.suffix, normalizeSnmpOpticalPower(r.value, 0.1)]));
+    const txMap = new Map(txRows.map(r => [r.suffix, normalizeSnmpOpticalPower(r.value, 0.1)]));
     macRows.forEach((r, idx) => {
-      const sn = String(r.value || '').trim();
+      const sn = formatOntSerialValue(r.rawBuf || r.value);
       if (!sn) return;
+      const parts = r.suffix.split('.');
+      const ifLabel = ifDescrByIndex.get(String(r.suffix)) || ifDescrByIndex.get(String(parts[0]));
+      const servicePort = extractPortFromIfDescr(ifLabel, r.suffix);
       onts.push({
-        ontId: Number(r.suffix.split('.').pop()) || (idx + 1),
+        ontId: String(parts[parts.length - 1] || (idx + 1)),
         serialNumber: sn,
-        servicePort: r.suffix,
+        macAddress: sn.includes(':') ? sn : null,
+        servicePort: String(servicePort),
         status: stMap.get(r.suffix) || 'offline',
-        rxPower: rxMap.has(r.suffix) ? rxMap.get(r.suffix) : null,
-        txPower: null
+        rxPower: rxMap.get(r.suffix) ?? null,
+        txPower: txMap.get(r.suffix) ?? null
       });
     });
   }

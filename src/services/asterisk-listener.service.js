@@ -261,7 +261,7 @@ class AsteriskListenerService extends EventEmitter {
       const rootId = this.#resolveRootCallId(rawUniqueId);
       const callerNum = event.CallerIDNum || event.CallerID || '';
       const queueName = String(event.Queue || '').trim();
-      const targetExt = queueName || '1004';
+      const targetExt = queueName || extractExtensionFromChannel(channel) || 'queue';
 
       if (isValidCallerNumber(callerNum)) {
         const cleanCaller = String(callerNum).trim();

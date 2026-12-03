@@ -142,7 +142,7 @@ module.exports = (prisma) => {
   router.get('/:id', checkAnyPermission(['customer_read', 'customers_list']), getCustomerById);
   router.get('/:id/radius/auth-logs', checkAnyPermission(['customer_read', 'customers_list', 'tab_customer_radius']), getCustomerRadiusAuthLogs);
   router.put('/:id/radius/bind-mac', checkPermission('customer_mac_reset'), bindCustomerRadiusMac);
-  router.put('/:id', checkPermission('customer_edit_profile'), updateCustomer);
+  router.put('/:id', checkAnyPermission(['customer_edit_profile', 'customer_update', 'customer_change_branch']), updateCustomer);
   router.delete('/:id', checkPermission('customer_delete'), deleteCustomer);
   // Action endpoints
   router.put('/:id/username', checkPermission('customer_change_username'), changeUsername);

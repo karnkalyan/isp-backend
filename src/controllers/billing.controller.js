@@ -108,7 +108,7 @@ function getMaxAllowedDiscountPercent(req) {
     if (perms.includes('finance_discount_up_to_70')) return 70;
     if (perms.includes('finance_discount_up_to_60')) return 60;
     if (perms.includes('finance_discount_up_to_50')) return 50;
-    if (perms.includes('finance_enable_discount_in_invoice') || perms.includes('billing_update') || perms.includes('billing_create')) {
+    if (perms.includes('finance_enable_discount_in_invoice')) {
         return 49.99;
     }
     return 0;
@@ -915,18 +915,41 @@ async function addAdjustmentItem(req, res, next) {
 
         if (!order) return res.status(404).json({ error: 'Order not found' });
 
-        if (Number(itemPrice) < 0) {
+        const parsedPrice = Math.round(parseFloat(itemPrice) * 100) / 100;
+        if (isNaN(parsedPrice) || !isFinite(parsedPrice)) {
+            return res.status(400).json({ error: 'Valid itemPrice is required' });
+        }
+
+        if (parsedPrice < 0) {
+            const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
+            if (maxAllowedDiscountPct <= 0) {
+                return res.status(403).json({
+                    error: 'Your role does not have permission to apply discounts.'
+                });
+            }
+            const positiveBase = (order.items || [])
+                .filter(it => !isTaxLineItem(it.itemName) && Number(it.itemPrice || 0) > 0)
+                .reduce((sum, it) => sum + Number(it.itemPrice || 0), 0);
+            if (positiveBase > 0) {
+                const effectivePct = Math.round((Math.abs(parsedPrice) / positiveBase) * 10000) / 100;
+                if (effectivePct > maxAllowedDiscountPct) {
+                    return res.status(403).json({
+                        error: `Discount of ${effectivePct}% exceeds your role's allowed limit (${Math.floor(maxAllowedDiscountPct)}%). Please request a role with higher discount permission.`
+                    });
+                }
+            }
+
             const orderCustomer = await prisma.customer.findUnique({
                 where: { id: order.customerId },
                 include: { branch: true }
             });
             const branch = orderCustomer?.branch;
-            if (branch && branch.discountThresholdEnabled && Math.abs(Number(itemPrice)) > branch.discountThresholdValue) {
+            if (branch && branch.discountThresholdEnabled && Math.abs(parsedPrice) > branch.discountThresholdValue) {
                 return res.status(400).json({ 
                     error: `Discount exceeds branch limit of ${branch.discountThresholdValue} NPR. Please request admin approval.`,
                     exceedsLimit: true,
                     limitValue: branch.discountThresholdValue,
-                    requestedValue: Math.abs(Number(itemPrice))
+                    requestedValue: Math.abs(parsedPrice)
                 });
             }
         }
@@ -935,8 +958,6 @@ async function addAdjustmentItem(req, res, next) {
         if (!order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED') {
             return res.status(400).json({ error: 'Cannot adjust a cancelled invoice.' });
         }
-
-        const parsedPrice = Math.round(parseFloat(itemPrice) * 100) / 100;
         const updatedOrder = await prisma.$transaction(async (tx) => {
             await tx.orderDetail.create({
                 data: {
@@ -1200,6 +1221,15 @@ async function updateAdjustmentItem(req, res, next) {
         if (!detail) return res.status(404).json({ error: 'Invoice item not found' });
         if (detail.order.isPaid) return res.status(400).json({ error: 'Cannot modify items on a paid invoice.' });
 
+        if (parsedPrice < 0 || Number(detail.itemPrice || 0) < 0) {
+            const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
+            if (maxAllowedDiscountPct <= 0) {
+                return res.status(403).json({
+                    error: 'Your role does not have permission to apply or modify discounts.'
+                });
+            }
+        }
+
         if (parsedPrice < 0) {
             const orderCustomer = await prisma.customer.findUnique({
                 where: { id: detail.order.customerId },
@@ -1297,7 +1327,7 @@ async function applyDiscount(req, res, next) {
 
         const effectiveDiscountPct = baseAmount > 0 ? Math.round((discountAmount / baseAmount) * 10000) / 100 : 0;
         const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
-        if (effectiveDiscountPct > maxAllowedDiscountPct) {
+        if (maxAllowedDiscountPct <= 0 || effectiveDiscountPct > maxAllowedDiscountPct) {
             return res.status(403).json({
                 error:
                     maxAllowedDiscountPct <= 0
@@ -1844,10 +1874,10 @@ async function renewSubscription(req, res, next) {
         }
 
         // Enforce role discount cap permissions (50% - 90% and 100% special permission)
-        if (!customer.isFree && discountAmount > 0 && baseAmount > 0) {
-            const effectiveDiscountPct = Math.round((discountAmount / baseAmount) * 10000) / 100;
+        if (!customer.isFree && discountAmount > 0) {
+            const effectiveDiscountPct = baseAmount > 0 ? Math.round((discountAmount / baseAmount) * 10000) / 100 : 0;
             const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
-            if (effectiveDiscountPct > maxAllowedDiscountPct) {
+            if (maxAllowedDiscountPct <= 0 || (baseAmount > 0 && effectiveDiscountPct > maxAllowedDiscountPct)) {
                 return res.status(403).json({
                     error:
                         maxAllowedDiscountPct <= 0
@@ -2170,6 +2200,30 @@ async function generateManualInvoice(req, res, next) {
             }
         });
         if (!customer) return res.status(404).json({ error: 'Customer not found or access denied' });
+
+        const hasNegativeItem = items.some(i => Number(i?.itemPrice || 0) < 0);
+        if (hasNegativeItem) {
+            const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
+            if (maxAllowedDiscountPct <= 0) {
+                return res.status(403).json({
+                    error: 'Your role does not have permission to apply discounts.'
+                });
+            }
+            const positiveBase = items
+                .filter(i => Number(i?.itemPrice || 0) > 0)
+                .reduce((sum, i) => sum + Number(i.itemPrice || 0), 0);
+            const totalNeg = items
+                .filter(i => Number(i?.itemPrice || 0) < 0)
+                .reduce((sum, i) => sum + Math.abs(Number(i.itemPrice || 0)), 0);
+            if (positiveBase > 0) {
+                const effectivePct = Math.round((totalNeg / positiveBase) * 10000) / 100;
+                if (effectivePct > maxAllowedDiscountPct) {
+                    return res.status(403).json({
+                        error: `Discount of ${effectivePct}% exceeds your role's allowed limit (${Math.floor(maxAllowedDiscountPct)}%).`
+                    });
+                }
+            }
+        }
 
         const totalAmount = items.reduce((sum, i) => sum + parseFloat(i.itemPrice || 0), 0);
         

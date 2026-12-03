@@ -53,8 +53,8 @@ module.exports = (prisma) => {
     router.post('/orders/:orderId/recalculate', checkAnyPermission(['billing_update', 'finance_adjust_amount']), recalculateOrder);
     router.post('/orders/:orderId/cancel', checkAnyPermission(['finance_cancel_invoice', 'sub_revert_cancel_invoice']), cancelInvoice);
     router.post('/customers/:customerId/drop-wire', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'customer_update', 'customer_edit_profile']), updateCustomerDropWire);
-    router.post('/adjustments/discount', checkPermission('billing_update'), applyDiscount);
-    router.post('/invoices/discount', checkPermission('billing_update'), applyDiscount);
+    router.post('/adjustments/discount', checkAnyPermission(['finance_enable_discount_in_invoice', 'finance_discount_up_to_50', 'finance_discount_up_to_60', 'finance_discount_up_to_70', 'finance_discount_up_to_80', 'finance_discount_up_to_90', 'finance_discount_100_no_invoice']), applyDiscount);
+    router.post('/invoices/discount', checkAnyPermission(['finance_enable_discount_in_invoice', 'finance_discount_up_to_50', 'finance_discount_up_to_60', 'finance_discount_up_to_70', 'finance_discount_up_to_80', 'finance_discount_up_to_90', 'finance_discount_100_no_invoice']), applyDiscount);
     router.post('/pay', checkPermission('billing_update'), payOrder);
     router.post('/pay-order/:orderId', checkPermission('billing_update'), payOrder);
     router.post('/create-custom-invoice', checkPermission('billing_create'), createCustomInvoice);
