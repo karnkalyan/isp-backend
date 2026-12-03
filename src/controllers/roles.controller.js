@@ -316,6 +316,8 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'customer_open_nettv', menuName: 'special_customer_actions', legacy: ['customer_read'] },
   { name: 'customer_reprovision_account', menuName: 'special_customer_actions', legacy: ['customer_update'] },
   { name: 'customer_edit_lead', menuName: 'special_customer_actions', legacy: ['lead_update'] },
+  { name: 'customer_send_sms', menuName: 'special_customer_actions', legacy: [] },
+  { name: 'customer_change_to_trial', menuName: 'special_customer_actions', legacy: [] },
 
   // Special Permissions - Customer Module
   { name: 'export_data', menuName: 'special_customer', legacy: [] },

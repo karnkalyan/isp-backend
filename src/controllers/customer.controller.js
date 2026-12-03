@@ -3927,7 +3927,22 @@ async function updateCustomer(req, res, next) {
     if (panNumber !== undefined) {
       customerUpdate.panNo = (panNumber && String(panNumber).trim()) || null;
     }
-    if (status !== undefined) customerUpdate.status = status;
+    if (status !== undefined) {
+      if (String(status).trim().toLowerCase() === 'trial' && String(existing.status || '').trim().toLowerCase() !== 'trial') {
+        const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+        const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin', 'isp admin'].includes(roleStr);
+        const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+        const denied = Array.isArray(req.user?.deniedPermissions) ? req.user.deniedPermissions : [];
+        const canChangeToTrial = isAdmin || (perms.includes('customer_change_to_trial') && !denied.includes('customer_change_to_trial'));
+        if (!canChangeToTrial) {
+          return res.status(403).json({
+            success: false,
+            error: 'Your role does not have permission to change customer status to Trial.'
+          });
+        }
+      }
+      customerUpdate.status = status;
+    }
     if (onboardStatus !== undefined) customerUpdate.onboardStatus = onboardStatus;
     if (membershipId !== undefined) customerUpdate.membershipId = membershipId ? Number(membershipId) : null;
     if (existingISPId !== undefined) customerUpdate.existingISPId = existingISPId ? Number(existingISPId) : null;
