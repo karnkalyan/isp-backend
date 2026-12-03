@@ -1819,11 +1819,41 @@ async function renewSubscription(req, res, next) {
                 ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
             },
             include: {
-                lead: true
+                lead: true,
+                subscribedPkg: {
+                    select: {
+                        id: true,
+                        planId: true,
+                        packagePlanDetails: {
+                            select: { upgradePlanIds: true }
+                        }
+                    }
+                }
             }
         });
 
         if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+        // Prevent changing internet plan during renewal unless user has sub_quick_package_change permission
+        const currentPlanId = Number(customer.subscribedPkg?.planId || 0);
+        if (currentPlanId > 0 && Number(pkgPrice.planId) !== currentPlanId && Number(pkgPrice.id) !== Number(customer.subscribedPkgId)) {
+            const rawUpgradeIds = customer.subscribedPkg?.packagePlanDetails?.upgradePlanIds;
+            const allowedUpgradeIds = customer.isRechargeable && Array.isArray(rawUpgradeIds)
+                ? rawUpgradeIds.map(Number).filter(id => id > 0)
+                : [];
+            if (!allowedUpgradeIds.includes(Number(pkgPrice.planId))) {
+                const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+                const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
+                const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+                const denied = Array.isArray(req.user?.deniedPermissions) ? req.user.deniedPermissions : [];
+                const canChangePlan = isAdmin || (perms.includes('sub_quick_package_change') && !denied.includes('sub_quick_package_change'));
+                if (!canChangePlan) {
+                    return res.status(403).json({
+                        error: 'Your role does not have permission to change the customer plan during renewal.'
+                    });
+                }
+            }
+        }
 
         if (packageId) {
             const trialCheck = await assertCanConvertTrialToActive(prisma, { req, customer, subscription });
