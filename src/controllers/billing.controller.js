@@ -2794,6 +2794,7 @@ async function listInvoices(req, res, next) {
             }
         };
 
+        const andConditions = [];
         if (status === 'paid') {
             where.isPaid = true;
             where.isActive = true;
@@ -2806,23 +2807,53 @@ async function listInvoices(req, res, next) {
             where.isActive = true;
             where.packageEnd = { lt: new Date() };
         } else if (status === 'cancelled') {
-            where.OR = [{ isActive: false }, { paymentId: 'CANCELLED' }];
+            andConditions.push({ OR: [{ isActive: false }, { paymentId: 'CANCELLED' }] });
         }
 
-        if (search) {
+        if (search && String(search).trim()) {
             const normalizedSearch = String(search).trim();
             const invoiceNumber = normalizedSearch.match(/^INV-0*(\d+)$/i)?.[1];
-            where.OR = [
+            const numericQuery = /^\d+$/.test(normalizedSearch) ? Number(normalizedSearch) : null;
+            const searchWords = normalizedSearch.split(/\s+/).filter(Boolean);
+            const searchOr = [
                 { invoiceId: { contains: normalizedSearch } },
                 ...(invoiceNumber ? [
                     { invoiceId: { contains: invoiceNumber } },
                     { id: Number(invoiceNumber) }
                 ] : []),
-                { customer: { lead: { firstName: { contains: search } } } },
-                { customer: { lead: { lastName: { contains: search } } } },
+                ...(numericQuery && !isNaN(numericQuery) ? [{ id: numericQuery }] : []),
+                { customer: { lead: { firstName: { contains: normalizedSearch } } } },
+                { customer: { lead: { middleName: { contains: normalizedSearch } } } },
+                { customer: { lead: { lastName: { contains: normalizedSearch } } } },
+                { customer: { lead: { phoneNumber: { contains: normalizedSearch } } } },
+                { customer: { lead: { email: { contains: normalizedSearch } } } },
                 { customer: { customerUniqueId: { contains: normalizedSearch } } },
-                { packagePrice: { packageName: { contains: normalizedSearch } } }
+                { customer: { connectionUsers: { some: { username: { contains: normalizedSearch }, isDeleted: false } } } },
+                { packagePrice: { packageName: { contains: normalizedSearch } } },
+                { packagePrice: { packagePlanDetails: { planName: { contains: normalizedSearch } } } }
             ];
+
+            if (searchWords.length > 1) {
+                searchOr.push({
+                    customer: {
+                        lead: {
+                            AND: searchWords.map((word) => ({
+                                OR: [
+                                    { firstName: { contains: word } },
+                                    { middleName: { contains: word } },
+                                    { lastName: { contains: word } }
+                                ]
+                            }))
+                        }
+                    }
+                });
+            }
+
+            andConditions.push({ OR: searchOr });
+        }
+
+        if (andConditions.length > 0) {
+            where.AND = andConditions;
         }
 
         const [orders, total] = await Promise.all([

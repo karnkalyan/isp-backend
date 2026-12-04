@@ -304,7 +304,8 @@ async function createTicket(req, res, next) {
                     ...(branchId ? {
                         OR: [
                             { branchId },
-                            { userBranches: { some: { branchId } } }
+                            { userBranches: { some: { branchId } } },
+                            { role: { name: { in: ['Administrator', 'Admin', 'Super Admin', 'ISP Admin', 'Global Admin', 'Global Technical', 'Global Support', 'Global Manager', 'Global Field Staff'] } } }
                         ]
                     } : {})
                 },
@@ -732,6 +733,9 @@ async function updateTicket(req, res, next) {
 
         if (status === 'RESOLVED' || status === 'CLOSED') {
             updateData.resolvedAt = new Date();
+        } else if (status === 'OPEN' || status === 'IN_PROGRESS') {
+            updateData.resolvedAt = null;
+            updateData.closeDueAt = null;
         }
         if (status === 'RESOLVED') {
             const targetPriority = priority || existing.priority;
