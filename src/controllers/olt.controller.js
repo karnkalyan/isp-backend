@@ -2348,6 +2348,72 @@ async function syncOntDetailsFromOlt(req, res, next) {
       });
     }
 
+    const requestedProtocol = String(req.body?.protocol || olt.defaultTransport || '').trim().toLowerCase();
+    if (requestedProtocol === 'snmp') {
+      const { fetchOntDetailsViaSnmp } = require("../services/snmpService");
+      const snmpInfo = await fetchOntDetailsViaSnmp(olt, existingOnt.serialNumber, existingOnt.ontId);
+      if (!snmpInfo) {
+        return res.status(404).json({ error: `ONT ${existingOnt.serialNumber} was not found via SNMP` });
+      }
+      const now = new Date();
+      const updatedOnt = await req.prisma.oNT.update({
+        where: { id: existingOnt.id },
+        data: {
+          distance: snmpInfo.distance ?? existingOnt.distance,
+          rxPower: snmpInfo.rxPower ?? existingOnt.rxPower,
+          txPower: snmpInfo.txPower ?? existingOnt.txPower,
+          temperature: snmpInfo.temperature ?? existingOnt.temperature,
+          macAddress: snmpInfo.macAddress || existingOnt.macAddress,
+          vendor: snmpInfo.vendor || existingOnt.vendor,
+          description: snmpInfo.description || existingOnt.description,
+          status: snmpInfo.status || existingOnt.status,
+          serviceState: snmpInfo.controlFlag || existingOnt.serviceState,
+          lastOnline: snmpInfo.status === 'online' ? now : existingOnt.lastOnline,
+          lastSync: now
+        }
+      });
+
+      const ontDetailsRecord = {
+        ontId: String(snmpInfo.ontId || existingOnt.ontId),
+        fsp: String(snmpInfo.servicePort || existingOnt.servicePort || '0/0/0'),
+        serialNumber: String(snmpInfo.serialNumber || existingOnt.serialNumber),
+        description: snmpInfo.description || existingOnt.description,
+        controlFlag: snmpInfo.controlFlag || existingOnt.serviceState || 'active',
+        runState: snmpInfo.status || existingOnt.status || 'offline',
+        configState: 'normal',
+        matchState: 'match',
+        distance: snmpInfo.distance ?? existingOnt.distance,
+        lastUpTime: snmpInfo.lastUpTime || null,
+        lastDownTime: snmpInfo.lastDownTime || null,
+        lastDownCause: snmpInfo.lastDownCause || null,
+        lineProfileName: snmpInfo.lineProfileName || null,
+        serviceProfileName: snmpInfo.serviceProfileName || null,
+        opticalDiagnostics: snmpInfo.opticalDiagnostics ? JSON.parse(JSON.stringify(snmpInfo.opticalDiagnostics)) : null,
+        ontIdRef: existingOnt.id,
+        lastSync: now
+      };
+
+      const existingDetails = await req.prisma.oNTDetails.findFirst({
+        where: {
+          OR: [
+            { ontIdRef: existingOnt.id },
+            { serialNumber: ontDetailsRecord.serialNumber }
+          ]
+        }
+      });
+
+      const updatedDetails = existingDetails
+        ? await req.prisma.oNTDetails.update({ where: { id: existingDetails.id }, data: ontDetailsRecord })
+        : await req.prisma.oNTDetails.create({ data: ontDetailsRecord });
+
+      return res.json({
+        success: true,
+        protocol: 'snmp',
+        message: `Synced ONT ${existingOnt.serialNumber} details via SNMP`,
+        data: { ont: updatedOnt, details: updatedDetails }
+      });
+    }
+
     let driver;
     try {
       driver = getDriver(olt);
@@ -2607,6 +2673,82 @@ async function syncAllOntDetailsFromOlt(req, res, next) {
         success: true,
         message: "No ONTs found to sync details for",
         data: { synced: 0, failed: 0, total: 0 }
+      });
+    }
+
+    const requestedProtocol = String(req.body?.protocol || olt.defaultTransport || '').trim().toLowerCase();
+    if (requestedProtocol === 'snmp') {
+      const { fetchOntsViaSnmp } = require("../services/snmpService");
+      const discovered = await fetchOntsViaSnmp(olt);
+      const bySerial = new Map(discovered.map(d => [String(d.serialNumber || '').trim().toUpperCase(), d]));
+      const byOntId = new Map(discovered.map(d => [String(d.ontId || '').trim(), d]));
+      const now = new Date();
+      const results = { synced: 0, failed: 0, details: [] };
+
+      for (const ont of onts) {
+        const snmpInfo =
+          bySerial.get(String(ont.serialNumber || '').trim().toUpperCase()) ||
+          byOntId.get(String(ont.ontId || '').trim()) ||
+          null;
+        if (!snmpInfo) {
+          results.failed++;
+          results.details.push({ serialNumber: ont.serialNumber, status: 'not_found' });
+          continue;
+        }
+        await req.prisma.oNT.update({
+          where: { id: ont.id },
+          data: {
+            distance: snmpInfo.distance ?? ont.distance,
+            rxPower: snmpInfo.rxPower ?? ont.rxPower,
+            txPower: snmpInfo.txPower ?? ont.txPower,
+            temperature: snmpInfo.temperature ?? ont.temperature,
+            macAddress: snmpInfo.macAddress || ont.macAddress,
+            vendor: snmpInfo.vendor || ont.vendor,
+            description: snmpInfo.description || ont.description,
+            status: snmpInfo.status || ont.status,
+            serviceState: snmpInfo.controlFlag || ont.serviceState,
+            lastOnline: snmpInfo.status === 'online' ? now : ont.lastOnline,
+            lastSync: now
+          }
+        });
+
+        const ontDetailsRecord = {
+          ontId: String(snmpInfo.ontId || ont.ontId),
+          fsp: String(snmpInfo.servicePort || ont.servicePort || '0/0/0'),
+          serialNumber: String(snmpInfo.serialNumber || ont.serialNumber),
+          description: snmpInfo.description || ont.description,
+          controlFlag: snmpInfo.controlFlag || ont.serviceState || 'active',
+          runState: snmpInfo.status || ont.status || 'offline',
+          configState: 'normal',
+          matchState: 'match',
+          distance: snmpInfo.distance ?? ont.distance,
+          lastUpTime: snmpInfo.lastUpTime || null,
+          lastDownTime: snmpInfo.lastDownTime || null,
+          lastDownCause: snmpInfo.lastDownCause || null,
+          lineProfileName: snmpInfo.lineProfileName || null,
+          serviceProfileName: snmpInfo.serviceProfileName || null,
+          opticalDiagnostics: snmpInfo.opticalDiagnostics ? JSON.parse(JSON.stringify(snmpInfo.opticalDiagnostics)) : null,
+          ontIdRef: ont.id,
+          lastSync: now
+        };
+
+        const existingDetails = await req.prisma.oNTDetails.findFirst({
+          where: { OR: [{ ontIdRef: ont.id }, { serialNumber: ontDetailsRecord.serialNumber }] }
+        });
+        if (existingDetails) {
+          await req.prisma.oNTDetails.update({ where: { id: existingDetails.id }, data: ontDetailsRecord });
+        } else {
+          await req.prisma.oNTDetails.create({ data: ontDetailsRecord });
+        }
+        results.synced++;
+        results.details.push({ serialNumber: ont.serialNumber, status: 'success', ontId: ont.ontId });
+      }
+
+      return res.json({
+        success: true,
+        protocol: 'snmp',
+        message: `Synced details for ${results.synced} ONT(s) via SNMP`,
+        data: { ...results, total: onts.length }
       });
     }
 
@@ -4288,41 +4430,96 @@ async function syncOntsViaSnmp(req, res, next) {
       });
 
       if (existing) {
-        await req.prisma.oNT.update({
+        const updatedOnt = await req.prisma.oNT.update({
           where: { id: existing.id },
           data: {
             ontId: ontIdStr,
             serialNumber: serialStr,
             servicePort: servicePortStr,
             status: item.status || existing.status || "offline",
-            rxPower: item.rxPower,
-            txPower: item.txPower,
+            serviceState: item.controlFlag || existing.serviceState,
+            distance: item.distance ?? existing.distance,
+            rxPower: item.rxPower ?? existing.rxPower,
+            txPower: item.txPower ?? existing.txPower,
+            temperature: item.temperature ?? existing.temperature,
             macAddress: item.macAddress || existing.macAddress,
+            vendor: item.vendor || existing.vendor,
             description: item.description || existing.description,
             lastOnline: item.status === "online" ? now : existing.lastOnline,
             lastSync: now
           }
         });
+        const ontDetailsRecord = {
+          ontId: ontIdStr,
+          fsp: servicePortStr,
+          serialNumber: serialStr,
+          description: item.description || existing.description,
+          controlFlag: item.controlFlag || existing.serviceState || "active",
+          runState: item.status || existing.status || "offline",
+          configState: "normal",
+          matchState: "match",
+          distance: item.distance ?? existing.distance,
+          lastUpTime: item.lastUpTime || null,
+          lastDownTime: item.lastDownTime || null,
+          lastDownCause: item.lastDownCause || null,
+          lineProfileName: item.lineProfileName || null,
+          serviceProfileName: item.serviceProfileName || null,
+          opticalDiagnostics: item.opticalDiagnostics ? JSON.parse(JSON.stringify(item.opticalDiagnostics)) : null,
+          ontIdRef: updatedOnt.id,
+          lastSync: now
+        };
+        const existingDetails = await req.prisma.oNTDetails.findFirst({
+          where: { OR: [{ ontIdRef: updatedOnt.id }, { serialNumber: serialStr }] }
+        });
+        if (existingDetails) {
+          await req.prisma.oNTDetails.update({ where: { id: existingDetails.id }, data: ontDetailsRecord });
+        } else {
+          await req.prisma.oNTDetails.create({ data: ontDetailsRecord });
+        }
         synced++;
       } else {
-        await req.prisma.oNT.create({
+        const createdOnt = await req.prisma.oNT.create({
           data: {
             oltId: olt.id,
             ispId: olt.ispId,
             branchId: olt.branchId || null,
-            vendor: olt.vendor || null,
+            vendor: item.vendor || olt.vendor || null,
             ontId: ontIdStr,
             serialNumber: serialStr,
             macAddress: item.macAddress || null,
             description: item.description || null,
             servicePort: servicePortStr,
             status: item.status || "offline",
-            rxPower: item.rxPower,
-            txPower: item.txPower,
+            serviceState: item.controlFlag || "active",
+            distance: item.distance ?? null,
+            rxPower: item.rxPower ?? null,
+            txPower: item.txPower ?? null,
+            temperature: item.temperature ?? null,
             lastOnline: item.status === "online" ? now : null,
             lastSync: now
           }
         });
+        await req.prisma.oNTDetails.create({
+          data: {
+            ontId: ontIdStr,
+            fsp: servicePortStr,
+            serialNumber: serialStr,
+            description: item.description || null,
+            controlFlag: item.controlFlag || "active",
+            runState: item.status || "offline",
+            configState: "normal",
+            matchState: "match",
+            distance: item.distance ?? null,
+            lastUpTime: item.lastUpTime || null,
+            lastDownTime: item.lastDownTime || null,
+            lastDownCause: item.lastDownCause || null,
+            lineProfileName: item.lineProfileName || null,
+            serviceProfileName: item.serviceProfileName || null,
+            opticalDiagnostics: item.opticalDiagnostics ? JSON.parse(JSON.stringify(item.opticalDiagnostics)) : null,
+            ontIdRef: createdOnt.id,
+            lastSync: now
+          }
+        }).catch(() => {});
         synced++;
       }
     }
