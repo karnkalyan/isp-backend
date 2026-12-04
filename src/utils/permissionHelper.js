@@ -64,6 +64,16 @@ function matchesPermissionCandidate(userPermissions, deniedPermissions, permissi
   if (Array.isArray(deniedPermissions) && (deniedPermissions.includes(permissionName) || deniedPermissions.includes(lower))) {
     return false;
   }
+  const packagePlanFallbacks = {
+    package_plans_read: ['package_plan_read', 'plans_read', 'plan_read', 'nav_settings_package', 'settings_read'],
+    package_plans_create: ['package_plan_create', 'plans_create', 'plan_create', 'nav_settings_package', 'settings_update'],
+    package_plans_update: ['package_plan_update', 'plans_update', 'plan_update', 'nav_settings_package', 'settings_update'],
+    package_plans_delete: ['package_plan_delete', 'plans_delete', 'plan_delete', 'nav_settings_package', 'settings_update'],
+  };
+  const fallbackList = packagePlanFallbacks[lower] || [];
+  if (fallbackList.some((cand) => userPermissions.includes(cand) && !(Array.isArray(deniedPermissions) && deniedPermissions.includes(cand)))) {
+    return true;
+  }
   return (
     userPermissions.includes(permissionName) ||
     userPermissions.includes(lower) ||

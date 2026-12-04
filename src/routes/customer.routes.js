@@ -130,15 +130,15 @@ module.exports = (prisma) => {
     getCustomerByPhoneNumber
   );
   // Disconnect & Sessions Features must be declared before /:id.
-  router.get('/nas-devices', checkAnyPermission(['nas_read', 'radius_disconnect']), listNasDevices);
-  router.get('/sessions', checkAnyPermission(['customer_read', 'radius_disconnect']), listActiveSessions);
-  router.get('/sessions/:username', checkAnyPermission(['customer_read', 'radius_disconnect']), getSessionInfoForUser);
-  router.post('/disconnect/branch/:branchId/all', checkPermission('radius_disconnect'), disconnectBranchSessions);
-  router.post('/disconnect/pool/:poolValue/all', checkPermission('radius_disconnect'), disconnectPoolSessions);
-  router.post('/disconnect/filter/customers', checkPermission('radius_disconnect'), disconnectFilteredCustomerSessions);
-  router.post('/disconnect/session/:sessionId', checkPermission('radius_disconnect'), disconnectBySessionId);
-  router.post('/disconnect/:username/all', checkPermission('radius_disconnect'), disconnectAllSessions);
-  router.post('/disconnect/:username', checkPermission('radius_disconnect'), disconnectLatestSession);
+  router.get('/nas-devices', checkAnyPermission(['nas_read', 'nav_disconnect_sessions']), listNasDevices);
+  router.get('/sessions', checkAnyPermission(['customer_read', 'nav_disconnect_sessions', 'customer_disconnect_session']), listActiveSessions);
+  router.get('/sessions/:username', checkAnyPermission(['customer_read', 'nav_disconnect_sessions', 'customer_disconnect_session']), getSessionInfoForUser);
+  router.post('/disconnect/branch/:branchId/all', checkPermission('nav_disconnect_sessions'), disconnectBranchSessions);
+  router.post('/disconnect/pool/:poolValue/all', checkPermission('nav_disconnect_sessions'), disconnectPoolSessions);
+  router.post('/disconnect/filter/customers', checkPermission('nav_disconnect_sessions'), disconnectFilteredCustomerSessions);
+  router.post('/disconnect/session/:sessionId', checkAnyPermission(['nav_disconnect_sessions', 'customer_disconnect_session']), disconnectBySessionId);
+  router.post('/disconnect/:username/all', checkAnyPermission(['nav_disconnect_sessions', 'customer_disconnect_session']), disconnectAllSessions);
+  router.post('/disconnect/:username', checkAnyPermission(['nav_disconnect_sessions', 'customer_disconnect_session']), disconnectLatestSession);
   router.get('/:id', checkAnyPermission(['customer_read', 'customers_list']), getCustomerById);
   router.get('/:id/radius/auth-logs', checkAnyPermission(['customer_read', 'customers_list', 'tab_customer_radius']), getCustomerRadiusAuthLogs);
   router.put('/:id/radius/bind-mac', checkPermission('customer_mac_reset'), bindCustomerRadiusMac);
@@ -154,7 +154,7 @@ module.exports = (prisma) => {
   router.post('/:id/reprovision/nettv', checkPermission('customer_reprovision_nettv'), reprovisionNettv);
   router.post('/:id/sync/nettv', checkPermission('customer_reprovision_nettv'), syncNettv);
   router.post('/:id/reprovision/account', checkPermission('customer_reprovision_account'), reprovisionAccount);
-  router.post('/:id/disconnect-session', checkPermission('radius_disconnect'), disconnectRadiusSession);
+  router.post('/:id/disconnect-session', checkAnyPermission(['customer_disconnect_session', 'nav_disconnect_sessions']), disconnectRadiusSession);
 
   // Device endpoints
   router.put('/:id/devices/:deviceId', checkAnyPermission(['customer_edit_profile', 'customer_update']), updateCustomerDevice);

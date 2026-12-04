@@ -11,6 +11,8 @@ const {
     getMyAccess,
     getBranchSettings,
     updateBranchSettings,
+    getBranchSmsSettings,
+    updateBranchSmsSettings,
     updateBranchPlans,
     listInvoiceRanges,
     createInvoiceRange,
@@ -48,6 +50,8 @@ module.exports = (prisma) => {
     // Branch settings endpoints
     router.get('/:id/settings', checkPermission('branches_read'), getBranchSettings);
     router.post('/:id/settings', checkPermission('branches_update'), updateBranchSettings);
+    router.get('/:id/sms-settings', checkPermission('branches_read'), getBranchSmsSettings);
+    router.put('/:id/sms-settings', checkPermission('branches_update'), updateBranchSmsSettings);
 
     router.put('/:id/plans', checkPermission('branches_update'), updateBranchPlans);
     router.get('/:id', checkPermission('branches_read'), getBranchById);

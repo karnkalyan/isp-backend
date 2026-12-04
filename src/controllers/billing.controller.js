@@ -25,8 +25,11 @@ async function syncPaidOrderAccounting(prisma, ispId, orderId) {
     }
 }
 
-async function syncRadiusExpirationAndDisconnect(ispId, connectionUsers, expiration, context) {
-    const users = (connectionUsers || []).filter(user => user?.username && user.isDeleted !== true && user.isActive !== false);
+async function syncRadiusExpirationAndDisconnect(ispId, connectionUsers, expiration, context, planGroupName = null) {
+    const normalizedUsers = (connectionUsers || []).map((user) =>
+        typeof user === 'string' ? { username: user, isDeleted: false, isActive: true } : user
+    );
+    const users = normalizedUsers.filter(user => user?.username && user.isDeleted !== true && user.isActive !== false);
     if (!users.length) {
         console.warn('[BILLING RADIUS] No active connection users to synchronize', { ispId, context });
         return;
@@ -36,6 +39,7 @@ async function syncRadiusExpirationAndDisconnect(ispId, connectionUsers, expirat
         console.log('[BILLING RADIUS] Synchronization started', {
             ispId,
             context,
+            planGroupName: planGroupName || null,
             expiration: formatRadiusExpiration(expiration),
             timezone: 'Asia/Kathmandu',
             usernames: users.map(user => user.username)
@@ -43,6 +47,14 @@ async function syncRadiusExpirationAndDisconnect(ispId, connectionUsers, expirat
         const radius = await RadiusClient.create(ispId);
         for (const user of users) {
             if (!user.username) continue;
+            if (planGroupName && typeof radius.updateUserGroup === 'function') {
+                try {
+                    await radius.updateUserGroup(user.username, String(planGroupName).trim());
+                    console.log('[BILLING RADIUS] User group synchronized', { context, username: user.username, planGroupName });
+                } catch (groupErr) {
+                    console.warn(`[BILLING RADIUS] User group update warning during ${context} for ${user.username}:`, groupErr.message);
+                }
+            }
             await radius.updateExpiration(user.username, expiration);
             console.log('[BILLING RADIUS] Expiration synchronized', { context, username: user.username });
             if (typeof radius.disconnectUserSession === 'function') {
@@ -70,16 +82,42 @@ function getRenewalBase(subscription, now = new Date()) {
     return getDeductibleRenewalBase(subscription, now);
 }
 
-async function getRenewalWindow(prisma, ispId, subscription) {
-    const now = atPlanBoundary();
-    if (Number(subscription?.graceDaysBalance || 0) + Number(subscription?.adminExtensionDays || 0) > 0) {
-        return { planStart: getRenewalBase(subscription, now), trialDeductionDays: 0 };
+async function getRenewalWindow(prisma, ispId, subscription, anchorNow = null) {
+    const now = atPlanBoundary(anchorNow || new Date());
+    const deductibleDays = Math.max(0, Number(subscription?.graceDaysBalance || 0))
+        + Math.max(0, Number(subscription?.adminExtensionDays || 0));
+    if (deductibleDays > 0) {
+        const baseStart = getRenewalBase(subscription, now);
+        // If subscription already expired in the past (within 35 days), getRenewalBase returns `now`,
+        // so still return remaining deductibleDays in trialDeductionDays so Special Grace / Grace is always deducted.
+        const planEndBoundary = subscription?.planEnd ? atPlanBoundary(subscription.planEnd) : null;
+        const expiredRecently = planEndBoundary && planEndBoundary < now && (now.getTime() - planEndBoundary.getTime()) <= 35 * 86400000;
+        let extraTrialDeduct = 0;
+        if (subscription?.isTrial) {
+            const setting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'trialDeductionOnSubscriptionActivation' } });
+            if (setting?.value === 'true') {
+                const origTrialEnd = new Date(subscription.planEnd);
+                origTrialEnd.setDate(origTrialEnd.getDate() - deductibleDays);
+                const trialMs = Math.max(0, origTrialEnd - new Date(subscription.planStart));
+                extraTrialDeduct = Math.ceil(trialMs / 86400000);
+            }
+        }
+        return {
+            planStart: baseStart,
+            trialDeductionDays: (expiredRecently ? deductibleDays : 0) + extraTrialDeduct
+        };
     }
     if (!subscription?.isTrial) return { planStart: getRenewalBase(subscription, now), trialDeductionDays: 0 };
     const setting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'trialDeductionOnSubscriptionActivation' } });
     const deductTrial = setting?.value === 'true';
     const trialMs = Math.max(0, new Date(subscription.planEnd) - new Date(subscription.planStart));
     return { planStart: now, trialDeductionDays: deductTrial ? Math.ceil(trialMs / 86400000) : 0 };
+}
+
+async function findPackageChargeLinks(txOrPrisma, packageCondition) {
+    const model = txOrPrisma.packageOneTimeCharge || txOrPrisma.packageonetimecharges;
+    if (!model || typeof model.findMany !== 'function') return [];
+    return model.findMany({ where: { A: packageCondition } }).catch(() => []);
 }
 
 async function resolveActiveFiscalYear(prisma, ispId, fiscalYearId) {
@@ -135,6 +173,7 @@ async function extendSubscription(req, res, next) {
         const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
         const canSetExpiry = isAdmin || userPerms.includes('sub_set_expiry_date');
         const canExtendSubscription = isAdmin || userPerms.includes('sub_extend_subscription');
+        const canSpecialGrace = isAdmin || userPerms.includes('sub_special_grace');
         let subscription = await prisma.customerSubscription.findFirst({
             where: { 
                 customerId: Number(customerId), 
@@ -207,21 +246,48 @@ async function extendSubscription(req, res, next) {
                 }).catch(() => {});
             }
         }
-        if (subscription.isTrial && !isAdmin && !canSetExpiry) {
-            return res.status(403).json({ error: 'Only an administrator or authorized role can extend a trial subscription.' });
+        if (subscription.isTrial && type !== 'special_grace' && !isAdmin && !canSetExpiry) {
+            return res.status(403).json({ error: 'Only an administrator, Special Grace permission, or Set Expiry permission can extend a trial subscription.' });
         }
 
-        if (!['grace', 'compensation', 'admin_extension', 'admin_set_expiry'].includes(type)) {
+        if (!['grace', 'special_grace', 'compensation', 'admin_extension', 'admin_set_expiry'].includes(type)) {
             return res.status(400).json({ error: 'Invalid extension type' });
         }
         if (type === 'admin_extension' && !isAdmin) {
             return res.status(403).json({ error: 'Only an administrator can apply an admin extension' });
+        }
+        if (type === 'special_grace' && !canSpecialGrace) {
+            return res.status(403).json({ error: 'You do not have the "Special Grace Period" permission.' });
         }
         if (type === 'compensation' && !canExtendSubscription) {
             return res.status(403).json({ error: 'You do not have the "Extend Subscription" permission.' });
         }
         if (type === 'admin_set_expiry' && !canSetExpiry) {
             return res.status(403).json({ error: 'You do not have the "Set Subscription Expiry Date" permission.' });
+        }
+        if (type === 'special_grace') {
+            if (extendToDate) {
+                return res.status(400).json({ error: 'Special Grace requires entering days within the configured maximum limit, not a custom date.' });
+            }
+            const specialGraceSetting = await prisma.iSPSettings.findFirst({
+                where: { ispId: req.ispId, key: 'specialGraceMaxDays' }
+            });
+            const maxSpecialGraceDays = Math.max(1, Number(specialGraceSetting?.value || 10));
+            const requestedDays = Number(days);
+            if (!Number.isInteger(requestedDays) || requestedDays < 1 || requestedDays > maxSpecialGraceDays) {
+                return res.status(400).json({
+                    error: `Special Grace must be between 1 and ${maxSpecialGraceDays} day(s) (configured system maximum).`
+                });
+            }
+            const usedGraceDays = Math.max(0, Number(subscription.graceDaysBalance || 0));
+            if (usedGraceDays + requestedDays > maxSpecialGraceDays) {
+                const remaining = Math.max(0, maxSpecialGraceDays - usedGraceDays);
+                return res.status(400).json({
+                    error: remaining > 0
+                        ? `Customer already used ${usedGraceDays} grace day(s) in this cycle. At most ${remaining} additional day(s) allowed (max ${maxSpecialGraceDays} days).`
+                        : `Maximum Special Grace limit (${maxSpecialGraceDays} days) has already been reached for this subscription cycle.`
+                });
+            }
         }
         if (type === 'grace') {
             const now = new Date();
@@ -248,8 +314,8 @@ async function extendSubscription(req, res, next) {
             }
         }
 
-        // Normal staff (without set_expiry permission for admin_set_expiry) can only extend by grace/compensation within maxGraceDays
-        if (!isAdmin && !(type === 'admin_set_expiry' && canSetExpiry)) {
+        // Normal staff (without set_expiry or special_grace) can only extend by grace/compensation within maxGraceDays
+        if (!isAdmin && !(type === 'admin_set_expiry' && canSetExpiry) && !(type === 'special_grace' && canSpecialGrace)) {
             const graceSetting = await prisma.iSPSettings.findFirst({ where: { ispId: req.ispId, key: 'maxStaffGraceDays' } });
             const maxGraceDays = Math.max(1, Number(graceSetting?.value || 3));
             if (type === 'compensation') {
@@ -292,7 +358,7 @@ async function extendSubscription(req, res, next) {
                     planEnd: newPlanEnd,
                     isActive: true,
                     extensionCount: { increment: 1 },
-                    graceDaysBalance: type === 'grace' ? { increment: extensionDays } : undefined,
+                    graceDaysBalance: (type === 'grace' || type === 'special_grace') ? { increment: extensionDays } : undefined,
                     compensationDays:
                         type === 'compensation' || (isSetExpiryNonDeductible && extensionDays > 0)
                             ? { increment: extensionDays }
@@ -310,11 +376,12 @@ async function extendSubscription(req, res, next) {
                 select: { status: true }
             });
 
-            if (customerObj && customerObj.status !== 'active') {
+            const targetStatus = subscription.isTrial ? 'trial' : 'active';
+            if (customerObj && customerObj.status !== targetStatus && !(subscription.isTrial && customerObj.status === 'active')) {
                 await tx.customer.update({
                     where: { id: Number(customerId) },
                     data: {
-                        status: 'active',
+                        status: targetStatus,
                         onboardStatus: 'fully_onboarded'
                     }
                 });
@@ -324,6 +391,15 @@ async function extendSubscription(req, res, next) {
                     data: { status: 'active' }
                 });
 
+                await tx.connectionUser.updateMany({
+                    where: { customerId: Number(customerId), isDeleted: false, isActive: false },
+                    data: { isActive: true }
+                });
+            } else if (subscription.isTrial) {
+                await tx.customerServiceConnection.updateMany({
+                    where: { customerId: Number(customerId), status: { not: 'active' } },
+                    data: { status: 'active' }
+                });
                 await tx.connectionUser.updateMany({
                     where: { customerId: Number(customerId), isDeleted: false, isActive: false },
                     data: { isActive: true }
@@ -482,9 +558,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
         const chargeByRef = new Map();
         const chargeByName = new Map();
         if (orderRecord?.package) {
-            const pkgLinks = await tx.packageOneTimeCharge.findMany({
-                where: { A: orderRecord.package }
-            }).catch(() => []);
+            const pkgLinks = await findPackageChargeLinks(tx, orderRecord.package);
             const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
             const charges = chargeIds.length
                 ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false } }).catch(() => [])
@@ -582,9 +656,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
 
 async function resolvePackageLineItemsFromConfig(txOrPrisma, pkgPrice, { isRenewal = false, dropWireMeters = 0, isFree = false } = {}) {
     if (!pkgPrice || !pkgPrice.id) return [];
-    const pkgLinks = await txOrPrisma.packageOneTimeCharge.findMany({
-        where: { A: pkgPrice.id }
-    }).catch(() => []);
+    const pkgLinks = await findPackageChargeLinks(txOrPrisma, pkgPrice.id);
     const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
     const linkedCharges = chargeIds.length
         ? await txOrPrisma.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false }, orderBy: { id: 'asc' } }).catch(() => [])
@@ -649,14 +721,23 @@ async function recalculateOrder(req, res, next) {
 
         const updatedOrder = await prisma.$transaction(async (tx) => {
             const dropWireMeters = Number(order.customer?.dropWireMeters || 0);
-            const firstOrderForPkg = order.package
-                ? await tx.customerOrderManagement.findFirst({
-                    where: { customerId: order.customerId, package: order.package, isDeleted: false, totalAmount: { gt: 0 } },
-                    orderBy: { id: 'asc' },
-                    select: { id: true }
-                })
-                : null;
-            const isRenewalOrder = Boolean(firstOrderForPkg && firstOrderForPkg.id !== order.id);
+            const firstNonTrialAnyPkg = await tx.customerOrderManagement.findFirst({
+                where: { customerId: order.customerId, isDeleted: false, totalAmount: { gt: 0 } },
+                orderBy: { id: 'asc' },
+                select: { id: true }
+            });
+            const matchesRenewPricing = Boolean(
+                order.customer?.isRechargeable &&
+                Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
+                Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
+                Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
+                    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+            );
+            const isRenewalOrder = Boolean(
+                (firstNonTrialAnyPkg && firstNonTrialAnyPkg.id !== order.id) ||
+                matchesRenewPricing ||
+                (order.customer?.isRechargeable && order.subscriptionId)
+            );
 
             // If this is an unpaid initial order and the customer's subscribedPkgId was changed, align order.package
             let targetPkgId = order.package;
@@ -797,10 +878,8 @@ async function updateCustomerDropWire(req, res, next) {
             let updatedOrder = null;
             const targetOrder = unpaidOrders.find(o => Number(o.totalAmount || 0) > 0 || (o.items && o.items.length > 0)) || unpaidOrders[0];
 
-            if (targetOrder && targetOrder.package && !customer.isFree) {
-                const pkgLinks = await tx.packageOneTimeCharge.findMany({
-                    where: { A: targetOrder.package }
-                }).catch(() => []);
+            if (targetOrder && targetOrder.package && !customer.isFree && !customer.isRechargeable) {
+                const pkgLinks = await findPackageChargeLinks(tx, targetOrder.package);
                 const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
                 const linkedCharges = chargeIds.length
                     ? await tx.oneTimeCharge.findMany({ where: { id: { in: chargeIds }, isDeleted: false }, orderBy: { id: 'asc' } })
@@ -1012,6 +1091,11 @@ async function cancelInvoice(req, res, next) {
                     }
                 },
                 subscription: true,
+                packagePrice: {
+                    include: {
+                        packagePlanDetails: { select: { planName: true } }
+                    }
+                },
                 items: true
             }
         });
@@ -1084,6 +1168,13 @@ async function cancelInvoice(req, res, next) {
             // 3. Reverse subscription expiration date back to previous state
             const allSubs = await tx.customerSubscription.findMany({
                 where: { customerId: order.customerId },
+                include: {
+                    packagePrice: {
+                        include: {
+                            packagePlanDetails: { select: { planName: true } }
+                        }
+                    }
+                },
                 orderBy: [{ id: 'desc' }]
             });
             const otherActiveOrders = await tx.customerOrderManagement.findMany({
@@ -1093,19 +1184,84 @@ async function cancelInvoice(req, res, next) {
                     isActive: true,
                     isDeleted: false
                 },
+                include: {
+                    packagePrice: {
+                        include: {
+                            packagePlanDetails: { select: { planName: true } }
+                        }
+                    }
+                },
                 orderBy: [{ id: 'desc' }]
             });
             const otherPaidOrdersCount = otherActiveOrders.filter(o => o.isPaid).length;
 
-            let previousExpiryBeforeCancel = order.subscription?.planEnd || order.packageEnd || null;
+            const activeSub = allSubs.find(s => s.isActive) || allSubs[0] || null;
+            const orderSub = (order.subscriptionId ? allSubs.find(s => s.id === order.subscriptionId) : null) || activeSub;
+            const prevSub = orderSub
+                ? (allSubs.find(s => s.id < orderSub.id) || allSubs.find(s => s.id !== orderSub.id) || null)
+                : null;
+            const prevValidOrder =
+                otherActiveOrders.find(o => o.isPaid && o.packageEnd) ||
+                otherActiveOrders.find(o => o.packageEnd) ||
+                null;
+
+            let previousExpiryBeforeCancel = orderSub?.planEnd || order.subscription?.planEnd || order.packageEnd || null;
             let revertedExpiryDate = null;
+            let revertedPlanGroupName = null;
 
-            const orderSub = allSubs.find(s => s.id === order.subscriptionId) || null;
-            const prevSub = allSubs.find(s => s.id !== order.subscriptionId) || null;
+            const subtractDurationFromDate = (endDate, durationStr) => {
+                const d = new Date(endDate);
+                if (isNaN(d.getTime())) return atPlanBoundary(new Date());
+                const s = String(durationStr || '1 month').trim().toLowerCase();
+                const m = s.match(/(\d+)\s*(d|day|days|m|mo|month|months|y|yr|year|years)/i);
+                const count = m ? Math.max(1, parseInt(m[1], 10)) : 1;
+                const unit = m ? m[2].toLowerCase() : 'month';
+                if (unit.startsWith('d')) d.setDate(d.getDate() - count);
+                else if (unit.startsWith('y')) d.setFullYear(d.getFullYear() - count);
+                else d.setMonth(d.getMonth() - count);
+                return atPlanBoundary(d);
+            };
 
-            if (orderSub && prevSub) {
+            if (order.subscriptionId && orderSub && prevSub && orderSub.isActive) {
                 // Case A: Renewal/recharge created a new CustomerSubscription row -> deactivate it and reactivate previous subscription
-                if (orderSub.isActive) {
+                await tx.customerSubscription.update({
+                    where: { id: orderSub.id },
+                    data: { isActive: false, isInvoicing: false }
+                });
+                const isPrevExpired = prevSub.planEnd && new Date(prevSub.planEnd) <= new Date();
+                await tx.customerSubscription.update({
+                    where: { id: prevSub.id },
+                    data: { isActive: true }
+                });
+                revertedExpiryDate = prevSub.planEnd;
+                revertedPlanGroupName = prevSub.packagePrice?.packagePlanDetails?.planName || null;
+
+                const nextStatus = isPrevExpired
+                    ? (prevSub.isTrial && otherPaidOrdersCount === 0 ? 'trial' : 'inactive')
+                    : (prevSub.isTrial && otherPaidOrdersCount === 0 ? 'trial' : 'active');
+                await tx.customer.update({
+                    where: { id: order.customerId },
+                    data: {
+                        status: nextStatus,
+                        ...(prevSub.package ? { subscribedPkgId: prevSub.package, assignedPkg: prevSub.package } : {}),
+                        ...(otherPaidOrdersCount === 0 && prevSub.isTrial ? { isRechargeable: false } : {})
+                    }
+                });
+            } else if (orderSub) {
+                // Case B: Single subscription row, unlinked order (subscriptionId null), payOrder, or credit/initial order
+                if (prevValidOrder && prevValidOrder.packageEnd) {
+                    revertedExpiryDate = prevValidOrder.packageEnd;
+                    revertedPlanGroupName = prevValidOrder.packagePrice?.packagePlanDetails?.planName || null;
+                    await tx.customerSubscription.update({
+                        where: { id: orderSub.id },
+                        data: {
+                            ...(prevValidOrder.packageStart ? { planStart: prevValidOrder.packageStart } : {}),
+                            planEnd: prevValidOrder.packageEnd,
+                            isActive: true,
+                            ...(prevValidOrder.package ? { package: prevValidOrder.package } : {})
+                        }
+                    });
+                } else if (prevSub && orderSub.isActive) {
                     await tx.customerSubscription.update({
                         where: { id: orderSub.id },
                         data: { isActive: false, isInvoicing: false }
@@ -1115,47 +1271,38 @@ async function cancelInvoice(req, res, next) {
                         data: { isActive: true }
                     });
                     revertedExpiryDate = prevSub.planEnd;
+                    revertedPlanGroupName = prevSub.packagePrice?.packagePlanDetails?.planName || null;
+                } else {
+                    if (order.packageStart) {
+                        revertedExpiryDate = order.packageStart;
+                    } else if (order.packagePrice?.packageDuration && orderSub.planEnd) {
+                        revertedExpiryDate = subtractDurationFromDate(orderSub.planEnd, order.packagePrice.packageDuration);
+                    } else {
+                        revertedExpiryDate = orderSub.planStart || atPlanBoundary(new Date());
+                    }
+                    const revertToTrial = otherPaidOrdersCount === 0 && Boolean(orderSub.isTrial);
+                    await tx.customerSubscription.update({
+                        where: { id: orderSub.id },
+                        data: {
+                            planEnd: revertedExpiryDate,
+                            isTrial: revertToTrial,
+                            isActive: true
+                        }
+                    });
+                }
 
-                    const customerUpdateData = {
-                        ...(prevSub.package ? { subscribedPkgId: prevSub.package, assignedPkg: prevSub.package } : {}),
-                        ...(otherPaidOrdersCount === 0 && prevSub.isTrial ? { isRechargeable: false } : {})
-                    };
-                    if (Object.keys(customerUpdateData).length > 0) {
-                        await tx.customer.update({
-                            where: { id: order.customerId },
-                            data: customerUpdateData
-                        });
+                const isNowExpired = revertedExpiryDate && new Date(revertedExpiryDate) <= new Date();
+                const nextStatus = isNowExpired
+                    ? 'inactive'
+                    : (otherPaidOrdersCount === 0 && orderSub.isTrial ? 'trial' : 'active');
+                await tx.customer.update({
+                    where: { id: order.customerId },
+                    data: {
+                        status: nextStatus,
+                        ...(prevValidOrder?.package ? { subscribedPkgId: prevValidOrder.package, assignedPkg: prevValidOrder.package } : {}),
+                        ...(otherPaidOrdersCount === 0 ? { isRechargeable: false } : {})
                     }
-                }
-            } else if (orderSub) {
-                // Case B: Single subscription row was extended in-place (e.g. via payOrder)
-                const prevActiveOrder = otherActiveOrders[0] || null;
-                if (prevActiveOrder && prevActiveOrder.packageEnd) {
-                    await tx.customerSubscription.update({
-                        where: { id: orderSub.id },
-                        data: {
-                            planStart: prevActiveOrder.packageStart,
-                            planEnd: prevActiveOrder.packageEnd,
-                            ...(prevActiveOrder.package ? { package: prevActiveOrder.package } : {})
-                        }
-                    });
-                    revertedExpiryDate = prevActiveOrder.packageEnd;
-                } else if (order.isPaid && order.packageStart) {
-                    await tx.customerSubscription.update({
-                        where: { id: orderSub.id },
-                        data: {
-                            planEnd: order.packageStart,
-                            isTrial: otherPaidOrdersCount === 0 ? true : orderSub.isTrial
-                        }
-                    });
-                    revertedExpiryDate = order.packageStart;
-                    if (otherPaidOrdersCount === 0) {
-                        await tx.customer.update({
-                            where: { id: order.customerId },
-                            data: { isRechargeable: false }
-                        });
-                    }
-                }
+                });
             }
 
             await logAudit(tx, req.user?.id, 'INVOICE_CANCELLED', {
@@ -1173,15 +1320,22 @@ async function cancelInvoice(req, res, next) {
                 originalInvoiceId,
                 releasedInvoiceNumber: shouldReleaseInvoice ? originalInvoiceId : null,
                 revertedExpiryDate,
+                revertedPlanGroupName,
                 cancelNote
             };
         });
 
-        // 4. Sync reversed expiry date to RADIUS if changed
+        // 4. Sync reversed expiry date (and reverted plan group if changed) to RADIUS
         if (result.revertedExpiryDate) {
-            const pppUsers = (order.customer?.connectionUsers || []).map(cu => cu.username).filter(Boolean);
-            if (pppUsers.length > 0) {
-                await syncRadiusExpirationAndDisconnect(req.ispId, pppUsers, result.revertedExpiryDate, 'invoice cancellation expiry reversal');
+            const connUsers = order.customer?.connectionUsers || [];
+            if (connUsers.length > 0) {
+                await syncRadiusExpirationAndDisconnect(
+                    req.ispId,
+                    connUsers,
+                    result.revertedExpiryDate,
+                    'invoice cancellation expiry reversal',
+                    result.revertedPlanGroupName || null
+                );
             }
         }
 
@@ -1454,7 +1608,7 @@ async function toggleOrderOnlineApproval(req, res, next) {
  *  - Active invoice ranges on the sub-branch OR on its parent organization (e.g. Org range 100-150) are validated.
  *  - If no active range exists and invoiceNumberRequired is false, invoice number is not required.
  */
-async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYear, invoiceId, isCredit = false, checkPaidOnlyDuplicate = false, skipInvoiceRequirement = false }) {
+async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYear, invoiceId, isCredit = false, checkPaidOnlyDuplicate = false, skipInvoiceRequirement = false, fallbackBranchId = null }) {
     const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
     await ensureFinanceSchemaOnce(prisma);
 
@@ -1476,31 +1630,56 @@ async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYe
         return { ok: false, error: 'Invoice number must be numeric' };
     }
 
-    const effectiveBranchId = customer.subBranchId || customer.branchId || null;
-    const branch = effectiveBranchId
-        ? await prisma.branch.findFirst({
-              where: { id: Number(effectiveBranchId), ispId, isDeleted: false },
-              select: {
-                  id: true,
-                  name: true,
-                  parentId: true,
-                  receiptRequired: true,
-                  invoiceNumberRequired: true,
-                  parent: {
-                      select: {
-                          id: true,
-                          name: true,
-                          receiptRequired: true,
-                          invoiceNumberRequired: true
-                      }
-                  }
-              }
-          })
-        : null;
+    let resolvedLeadSubBranchId = customer?.lead?.subBranchId || null;
+    let resolvedLeadBranchId = customer?.lead?.branchId || null;
+    if (!customer?.subBranchId && !customer?.branchId && !resolvedLeadSubBranchId && !resolvedLeadBranchId && customer?.leadId) {
+        const leadRow = await prisma.lead.findUnique({
+            where: { id: Number(customer.leadId) },
+            select: { subBranchId: true, branchId: true }
+        }).catch(() => null);
+        resolvedLeadSubBranchId = leadRow?.subBranchId || null;
+        resolvedLeadBranchId = leadRow?.branchId || null;
+    }
 
-    const parentBranch = branch?.parent || null;
+    const effectiveBranchId =
+        customer?.subBranchId ||
+        resolvedLeadSubBranchId ||
+        customer?.branchId ||
+        resolvedLeadBranchId ||
+        fallbackBranchId ||
+        null;
+
+    // Walk full branch -> parent -> organization hierarchy (up to 5 levels)
+    const hierarchyBranches = [];
+    const visitedBranchIds = new Set();
+    let cursorId = effectiveBranchId ? Number(effectiveBranchId) : null;
+    while (cursorId && !visitedBranchIds.has(cursorId) && hierarchyBranches.length < 5) {
+        visitedBranchIds.add(cursorId);
+        const node = await prisma.branch.findFirst({
+            where: { id: cursorId, ispId, isDeleted: false },
+            select: {
+                id: true,
+                name: true,
+                parentId: true,
+                receiptRequired: true,
+                invoiceNumberRequired: true
+            }
+        });
+        if (!node) break;
+        hierarchyBranches.push(node);
+        cursorId = node.parentId ? Number(node.parentId) : null;
+    }
+
+    const branch = hierarchyBranches[0] || null;
+    const parentBranch = hierarchyBranches[1] || null;
     const candidateBranchIds = Array.from(
-        new Set([customer.subBranchId, customer.branchId, parentBranch?.id].filter(Boolean).map(Number))
+        new Set([
+            customer?.subBranchId,
+            customer?.branchId,
+            resolvedLeadSubBranchId,
+            resolvedLeadBranchId,
+            ...hierarchyBranches.map(b => b.id)
+        ].filter(Boolean).map(Number))
     );
 
     const activeRanges = candidateBranchIds.length > 0
@@ -1514,24 +1693,21 @@ async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYe
           })
         : [];
 
-    // Determine whether invoice number is required for this branch / parent hierarchy
+    // Determine whether invoice number is required for this branch / parent / organization hierarchy.
+    // Note: in Prisma schema & Branch Controls UI, `invoiceNumberRequired` defaults to `true` (`!== false`).
+    // If enabled on ANY node in the hierarchy (branch, parent branch, or parent organization), an invoice
+    // number is strictly mandatory EVEN WHEN no BranchInvoiceRange has been configured yet!
     let isInvoiceRequired = false;
-    if (!isCredit && branch) {
-        if (parentBranch) {
-            const parentReq = parentBranch.invoiceNumberRequired === true || parentBranch.receiptRequired === true;
-            const subReq = branch.invoiceNumberRequired === true || branch.receiptRequired === true;
-            isInvoiceRequired = parentReq || subReq;
-        } else {
-            isInvoiceRequired = branch.invoiceNumberRequired === true || branch.receiptRequired === true;
-        }
+    if (!isCredit && hierarchyBranches.length > 0) {
+        isInvoiceRequired = hierarchyBranches.some(
+            (node) => node.invoiceNumberRequired !== false || node.receiptRequired === true
+        );
     }
 
-    // If an active range exists and invoice is required, or invoiceNumberRequired is true -> require invoiceId
-    // Do NOT expose numeric range bounds in error messages shown to branch users.
     if (!isCredit && isInvoiceRequired && !hasInvoiceId) {
         return {
             ok: false,
-            error: `Invoice/receipt number is required for ${branch?.name || 'this branch'}`
+            error: `Invoice number is required for ${branch?.name || 'this branch'}. Please enter a valid invoice number.`
         };
     }
 
@@ -1619,6 +1795,285 @@ async function assertCanConvertTrialToActive(prisma, { req, customer, subscripti
 }
 
 /**
+ * Shared helper to activate customer, compute/update subscription cycle & expiry,
+ * link order, and sync FreeRADIUS plan group + expiration for a paid order.
+ */
+async function activateAndSyncPaidOrderBilling(prisma, { ispId, orderId, contextLabel = 'payment activation' }) {
+    const order = await prisma.customerOrderManagement.findFirst({
+        where: { id: Number(orderId), isDeleted: false, customer: { ispId: Number(ispId) } },
+        include: {
+            packagePrice: { include: { packagePlanDetails: { select: { planName: true } } } },
+            customer: {
+                include: {
+                    subscribedPkg: { include: { packagePlanDetails: { select: { planName: true } } } },
+                    connectionUsers: { where: { isDeleted: false } }
+                }
+            }
+        }
+    });
+    if (!order || !order.customer) {
+        return { synced: false, error: 'Order or customer not found' };
+    }
+
+    const customer = order.customer;
+    let pkgPrice = order.packagePrice || customer.subscribedPkg || null;
+    if (!pkgPrice && customer.assignedPkg) {
+        pkgPrice = await prisma.packagePrice.findUnique({
+            where: { id: Number(customer.assignedPkg) },
+            include: { packagePlanDetails: { select: { planName: true } } }
+        }).catch(() => null);
+    }
+
+    let existingSub = order.subscriptionId
+        ? await prisma.customerSubscription.findUnique({ where: { id: Number(order.subscriptionId) } })
+        : null;
+    if (!existingSub) {
+        existingSub = await prisma.customerSubscription.findFirst({
+            where: { customerId: customer.id },
+            orderBy: [{ isActive: 'desc' }, { id: 'desc' }]
+        });
+    }
+
+    let syncedSub = existingSub;
+    let syncedOrder = order;
+    let planGroupName = pkgPrice?.packagePlanDetails?.planName || null;
+
+    if (pkgPrice) {
+        const durationStr = String(pkgPrice.packageDuration || '1 month').toLowerCase();
+        const isShortDayPkg = /(\d+)\s*d/i.test(durationStr) && Number(durationStr.match(/(\d+)/)?.[1] || 30) <= 15;
+        const existingOrderSpanDays = (order.packageStart && order.packageEnd)
+            ? Math.round((new Date(order.packageEnd).getTime() - new Date(order.packageStart).getTime()) / 86400000)
+            : 0;
+        const orderHasFullCycleWindow = Boolean(
+            order.packageStart &&
+            order.packageEnd &&
+            (isShortDayPkg ? existingOrderSpanDays >= 1 : existingOrderSpanDays > 10)
+        );
+
+        let planStart;
+        let planEnd;
+
+        if (orderHasFullCycleWindow && existingSub && !existingSub.isTrial && order.subscriptionId === existingSub.id) {
+            planStart = new Date(order.packageStart);
+            planEnd = new Date(order.packageEnd);
+            if (existingSub.planEnd && new Date(existingSub.planEnd) > planEnd) {
+                planEnd = new Date(existingSub.planEnd);
+            }
+        } else if (orderHasFullCycleWindow && !existingSub?.isTrial) {
+            planStart = new Date(order.packageStart);
+            planEnd = new Date(order.packageEnd);
+        } else {
+            const anchorDate = order.orderDate ? new Date(order.orderDate) : new Date();
+            const renewalWindow = await getRenewalWindow(prisma, ispId, existingSub, anchorDate);
+            planStart = renewalWindow.planStart;
+            planEnd = computeExpiryFromBase(planStart, pkgPrice.packageDuration || '1 month');
+            if (renewalWindow.trialDeductionDays > 0) {
+                planEnd.setDate(planEnd.getDate() - renewalWindow.trialDeductionDays);
+            }
+        }
+
+        const isStillValid = planEnd > new Date();
+
+        const txResult = await prisma.$transaction(async (tx) => {
+            // Deactivate any other active subscriptions on this customer
+            await tx.customerSubscription.updateMany({
+                where: {
+                    customerId: customer.id,
+                    isActive: true,
+                    ...(existingSub ? { id: { not: existingSub.id } } : {})
+                },
+                data: { isActive: false }
+            });
+
+            let subRecord;
+            if (existingSub) {
+                subRecord = await tx.customerSubscription.update({
+                    where: { id: existingSub.id },
+                    data: {
+                        package: pkgPrice.id,
+                        planStart,
+                        planEnd,
+                        isTrial: false,
+                        isActive: true,
+                        isInvoicing: true,
+                        graceDaysBalance: 0,
+                        adminExtensionDays: 0,
+                        updatedAt: new Date()
+                    }
+                });
+            } else {
+                subRecord = await tx.customerSubscription.create({
+                    data: {
+                        customerId: customer.id,
+                        package: pkgPrice.id,
+                        planStart,
+                        planEnd,
+                        isTrial: false,
+                        isActive: true,
+                        isInvoicing: true,
+                        extensionCount: 0,
+                        graceDaysBalance: 0,
+                        compensationDays: 0,
+                        adminExtensionDays: 0
+                    }
+                });
+            }
+
+            const updOrd = await tx.customerOrderManagement.update({
+                where: { id: order.id },
+                data: {
+                    subscriptionId: subRecord.id,
+                    package: pkgPrice.id,
+                    packageStart: planStart,
+                    packageEnd: planEnd,
+                    updatedAt: new Date()
+                }
+            });
+
+            await tx.customer.update({
+                where: { id: customer.id },
+                data: {
+                    subscribedPkgId: pkgPrice.id,
+                    assignedPkg: pkgPrice.id,
+                    isRechargeable: true,
+                    status: isStillValid ? 'active' : 'inactive',
+                    onboardStatus: 'fully_onboarded'
+                }
+            });
+
+            await tx.customerServiceConnection.updateMany({
+                where: { customerId: customer.id },
+                data: { status: isStillValid ? 'active' : 'inactive' }
+            });
+            await tx.connectionUser.updateMany({
+                where: { customerId: customer.id, isDeleted: false },
+                data: { isActive: true }
+            });
+
+            return { subRecord, updOrd };
+        });
+
+        syncedSub = txResult.subRecord;
+        syncedOrder = txResult.updOrd;
+    } else if (existingSub) {
+        await prisma.$transaction(async (tx) => {
+            await tx.customerSubscription.update({
+                where: { id: existingSub.id },
+                data: { isActive: true, isTrial: false, updatedAt: new Date() }
+            });
+            await tx.customer.update({
+                where: { id: customer.id },
+                data: { status: 'active', isRechargeable: true, onboardStatus: 'fully_onboarded' }
+            });
+            await tx.customerServiceConnection.updateMany({
+                where: { customerId: customer.id },
+                data: { status: 'active' }
+            });
+            await tx.connectionUser.updateMany({
+                where: { customerId: customer.id, isDeleted: false },
+                data: { isActive: true }
+            });
+        });
+    }
+
+    const pppUsers = await prisma.connectionUser.findMany({
+        where: { customerId: customer.id, isDeleted: false, isActive: true },
+        select: { username: true, isActive: true, isDeleted: true }
+    }).catch(() => []);
+
+    if (syncedSub?.planEnd && pppUsers.length > 0) {
+        await syncRadiusExpirationAndDisconnect(
+            ispId,
+            pppUsers,
+            syncedSub.planEnd,
+            contextLabel,
+            planGroupName
+        );
+    }
+
+    return {
+        synced: true,
+        order: syncedOrder,
+        subscription: syncedSub,
+        planGroupName
+    };
+}
+
+/**
+ * Sync Billing & Subscription for an already-paid (or stuck trial) order:
+ * POST /billing/orders/:orderId/sync-billing
+ */
+async function syncOrderBilling(req, res, next) {
+    const prisma = req.prisma;
+    const orderId = Number(req.params.orderId || req.body.orderId);
+    if (!orderId || isNaN(orderId)) {
+        return res.status(400).json({ error: 'Valid orderId is required' });
+    }
+
+    try {
+        const order = await prisma.customerOrderManagement.findFirst({
+            where: {
+                id: orderId,
+                isDeleted: false,
+                customer: {
+                    ispId: req.ispId,
+                    ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
+                }
+            },
+            include: {
+                customer: { select: { id: true, branchId: true, subBranchId: true, isRechargeable: true } },
+                subscription: { select: { id: true, isTrial: true } }
+            }
+        });
+
+        if (!order) return res.status(404).json({ error: 'Invoice not found or access denied' });
+        if (!order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED') {
+            return res.status(400).json({ error: 'Cannot sync billing for a cancelled invoice' });
+        }
+        if (!order.isPaid) {
+            return res.status(400).json({ error: 'Only paid invoices can sync & activate billing. Please mark the invoice as paid first.' });
+        }
+
+        const trialCheck = await assertCanConvertTrialToActive(prisma, {
+            req,
+            customer: order.customer,
+            subscription: order.subscription
+        });
+        if (!trialCheck.ok) {
+            return res.status(trialCheck.status || 403).json({ error: trialCheck.error });
+        }
+
+        const syncRes = await activateAndSyncPaidOrderBilling(prisma, {
+            ispId: req.ispId,
+            orderId: order.id,
+            contextLabel: 'manual invoice billing sync'
+        });
+        if (!syncRes.synced) {
+            return res.status(400).json({ error: syncRes.error || 'Failed to sync billing' });
+        }
+
+        await syncPaidOrderAccounting(prisma, req.ispId, order.id);
+
+        await logAudit(prisma, req.user?.id, 'ORDER_BILLING_SYNCED', {
+            orderId: order.id,
+            customerId: order.customer.id,
+            subscriptionId: syncRes.subscription?.id || null,
+            planEnd: syncRes.subscription?.planEnd || null,
+            planGroupName: syncRes.planGroupName || null
+        }, req).catch(() => {});
+
+        return res.json({
+            success: true,
+            message: 'Customer status, package, expiration date, and FreeRADIUS synced successfully',
+            order: syncRes.order,
+            subscription: syncRes.subscription
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
  * Pay an arbitrary order with invoice ID validation
  */
 async function payOrder(req, res, next) {
@@ -1643,11 +2098,13 @@ async function payOrder(req, res, next) {
             },
             select: {
                 id: true,
+                leadId: true,
                 branchId: true,
                 subBranchId: true,
+                isFree: true,
                 isRechargeable: true,
                 customerUniqueId: true,
-                lead: { select: { firstName: true, lastName: true } }
+                lead: { select: { firstName: true, lastName: true, branchId: true, subBranchId: true } }
             }
         });
 
@@ -1655,7 +2112,7 @@ async function payOrder(req, res, next) {
 
         const orderSub = order.subscriptionId
             ? await prisma.customerSubscription.findUnique({ where: { id: order.subscriptionId }, select: { isTrial: true } })
-            : null;
+            : await prisma.customerSubscription.findFirst({ where: { customerId: customer.id }, orderBy: [{ isActive: 'desc' }, { id: 'desc' }], select: { isTrial: true } });
         const trialCheck = await assertCanConvertTrialToActive(prisma, { req, customer, subscription: orderSub });
         if (!trialCheck.ok) {
             return res.status(trialCheck.status || 403).json({ error: trialCheck.error });
@@ -1675,13 +2132,16 @@ async function payOrder(req, res, next) {
             ? await prisma.billingPaymentMethod.findUnique({ where: { id: Number(paymentMethodId) } })
             : null;
 
+        const isZeroChargeOrder = Boolean(customer.isFree) || Number(order.totalAmount || 0) === 0;
         const invValidation = await validateCustomerInvoiceNumber(prisma, {
             ispId: req.ispId,
             customer,
             fiscalYear,
-            invoiceId,
+            invoiceId: isZeroChargeOrder ? null : invoiceId,
             isCredit: false,
-            checkPaidOnlyDuplicate: true
+            checkPaidOnlyDuplicate: true,
+            skipInvoiceRequirement: isZeroChargeOrder,
+            fallbackBranchId: req.branchId || req.selectedBranchId || null
         });
         if (!invValidation.ok) {
             return res.status(400).json({ error: invValidation.error });
@@ -1701,7 +2161,7 @@ async function payOrder(req, res, next) {
         const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
         const payMethodCode = paymentMethodRecord ? paymentMethodRecord.code : (paymentMethod || 'CASH');
 
-        const { updatedOrder, subscription, walletDeduction } = await prisma.$transaction(async (tx) => {
+        const { updatedOrder, walletDeduction } = await prisma.$transaction(async (tx) => {
             const alreadyDeductedOnCredit = await hasCreditOrderWalletDeduction(tx, { ispId: req.ispId, orderId: order.id });
             const walletDeduction = (alreadyDeductedOnCredit || Number(order.totalAmount || 0) <= 0)
                 ? { skipped: true, reason: alreadyDeductedOnCredit ? 'ALREADY_DEDUCTED_ON_CREDIT' : 'ZERO_AMOUNT', amount: 0 }
@@ -1735,47 +2195,19 @@ async function payOrder(req, res, next) {
                 }
             });
 
-            const subscription = await tx.customerSubscription.findUnique({ where: { id: order.subscriptionId || 0 } });
-
-            if (subscription) {
-                await tx.customerSubscription.update({
-                    where: { id: subscription.id },
-                    data: { isActive: true, updatedAt: new Date() }
-                });
-
-                await tx.customer.update({
-                    where: { id: customer.id },
-                    data: {
-                        status: 'active',
-                        onboardStatus: 'fully_onboarded'
-                    }
-                });
-
-                await tx.customerServiceConnection.updateMany({
-                    where: { customerId: customer.id },
-                    data: { status: 'active' }
-                });
-                await tx.connectionUser.updateMany({
-                    where: { customerId: customer.id, isDeleted: false },
-                    data: { isActive: true }
-                });
-            }
-
-            return { updatedOrder, subscription, walletDeduction };
+            return { updatedOrder, walletDeduction };
         });
 
-        const pppUsers = await prisma.connectionUser.findMany({
-            where: { customerId: customer.id, isDeleted: false, isActive: true },
-            select: { username: true }
-        }).catch(() => []);
-
-        if (subscription && pppUsers.length) {
-            await syncRadiusExpirationAndDisconnect(req.ispId, pppUsers, subscription.planEnd, 'payment approval');
-        }
+        // Full billing & RADIUS activation (converts trial -> active, sets subscribedPkgId/isRechargeable, updates planStart/planEnd & syncs FreeRADIUS group + Expiration)
+        const syncRes = await activateAndSyncPaidOrderBilling(prisma, {
+            ispId: req.ispId,
+            orderId: updatedOrder.id,
+            contextLabel: 'payment approval'
+        });
 
         await syncPaidOrderAccounting(prisma, req.ispId, updatedOrder.id);
 
-        res.json({ ...updatedOrder, walletDeduction });
+        res.json({ ...(syncRes.order || updatedOrder), subscription: syncRes.subscription || null, walletDeduction });
     } catch (err) {
         if (err && err.statusCode) {
             return res.status(err.statusCode).json({ error: err.message });
@@ -1934,7 +2366,8 @@ async function renewSubscription(req, res, next) {
             invoiceId: isZeroCharge ? null : invoiceId,
             isCredit,
             checkPaidOnlyDuplicate: false,
-            skipInvoiceRequirement: isZeroCharge
+            skipInvoiceRequirement: isZeroCharge,
+            fallbackBranchId: req.branchId || req.selectedBranchId || null
         });
         if (!invValidation.ok) {
             return res.status(400).json({ error: invValidation.error });
@@ -2125,7 +2558,8 @@ async function renewSubscription(req, res, next) {
         }).catch(() => []);
 
         if (pppUsers.length > 0) {
-            await syncRadiusExpirationAndDisconnect(req.ispId, pppUsers, planEnd, 'subscription renewal');
+            const renewedPlanGroup = pkgPrice.packagePlanDetails?.planName || null;
+            await syncRadiusExpirationAndDisconnect(req.ispId, pppUsers, planEnd, 'subscription renewal', renewedPlanGroup);
         }
 
         // Trigger Recharge Successful Email & SMS notifications
@@ -3051,7 +3485,8 @@ async function createCustomInvoice(req, res, next) {
             invoiceId: isCredit || isZeroCharge ? null : invoiceId,
             isCredit,
             checkPaidOnlyDuplicate: false,
-            skipInvoiceRequirement: isCredit || isZeroCharge
+            skipInvoiceRequirement: isCredit || isZeroCharge,
+            fallbackBranchId: req.branchId || req.selectedBranchId || null
         });
         if (!invValidation.ok) {
             return res.status(400).json({ error: invValidation.error });
@@ -3106,6 +3541,15 @@ async function createCustomInvoice(req, res, next) {
                 itemPrice: i.itemPrice
             }))
         ];
+        const customNonTaxSum = allOrderItems.reduce((sum, item) => sum + Number(item.itemPrice || 0), 0);
+        const customTaxRemainder = isZeroCharge ? 0 : Math.max(0, Math.round((totalAmount - customNonTaxSum) * 100) / 100);
+        if (!isZeroCharge && customTaxRemainder > 0) {
+            allOrderItems.push({
+                itemName: 'Taxes & VAT',
+                referenceId: null,
+                itemPrice: customTaxRemainder
+            });
+        }
 
         const { order, createdSub, walletDeduction } = await prisma.$transaction(async (tx) => {
             let createdSub = null;
@@ -3212,7 +3656,8 @@ async function createCustomInvoice(req, res, next) {
                 select: { username: true }
             }).catch(() => []);
             if (pppUsers.length > 0) {
-                await syncRadiusExpirationAndDisconnect(req.ispId, pppUsers, planEnd, 'custom invoice plan recharge');
+                const customPlanGroup = pkgPrice?.packagePlanDetails?.planName || null;
+                await syncRadiusExpirationAndDisconnect(req.ispId, pppUsers, planEnd, 'custom invoice plan recharge', customPlanGroup);
             }
         }
 
@@ -3242,6 +3687,7 @@ module.exports = {
     cancelInvoice,
     applyDiscount,
     payOrder,
+    syncOrderBilling,
     renewSubscription,
     createCustomInvoice,
     generateManualInvoice,

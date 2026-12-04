@@ -1895,9 +1895,10 @@ class ServiceController {
     try {
       const ispId = req.ispId;
       const { username } = req.params;
+      const limit = Math.min(Math.max(Number(req.query?.limit) || 1000, 50), 5000);
       const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, ispId);
-      const stats = await client.getRadacctByUsername(username);
-      return res.json({ success: true, data: stats });
+      const stats = await client.getRadacctByUsername(username, limit);
+      return res.json({ success: true, data: Array.isArray(stats) ? stats : [] });
     } catch (error) {
       console.error('Error getting Radius stats:', error);
       return res.status(500).json({ success: false, error: 'Failed to get stats', message: error.message });
@@ -4814,22 +4815,79 @@ class ServiceController {
   async sendBulkSms(req, res) {
     try {
       const ispId = Number(req.ispId);
-      const { to, text, type = 'customer', provider } = req.body;
+      const { to, text, type = 'customer', provider, customerId, leadId } = req.body;
 
       if (!to || !text) {
         return res.status(400).json({ success: false, error: 'to and text are required' });
       }
 
       const recipientType = type === 'lead' ? 'lead' : 'customer';
-      const branchProvider = await this.resolveBranchSmsProvider(req, provider);
-      const resolvedProvider = await this.resolveSmsProvider(ispId, branchProvider);
-      const client = await ServiceFactory.getClient(resolvedProvider, ispId);
-
       const recipientPhones = (Array.isArray(to) ? to : [to]).map(p => normalizePhone(p)).filter(Boolean);
 
       if (recipientPhones.length === 0) {
         return res.status(400).json({ success: false, error: 'No valid phone numbers provided' });
       }
+
+      const {
+        getAccessibleSmsBranchScope,
+        resolveRecipientBranchId,
+        resolveBranchSmsPolicyAndClient
+      } = require('../utils/branchSmsHelper');
+
+      const scope = await getAccessibleSmsBranchScope(this.prisma, req);
+      if (!scope.unrestricted && (!scope.accessibleBranchIds || scope.accessibleBranchIds.length === 0)) {
+        return res.status(403).json({ success: false, error: 'SMS sending is disabled for your organization/branch.' });
+      }
+
+      let singleRecipientBranchId = null;
+      for (const phone of recipientPhones) {
+        const recBranchId = await resolveRecipientBranchId(this.prisma, {
+          ispId,
+          customerId: recipientPhones.length === 1 ? customerId : null,
+          leadId: recipientPhones.length === 1 ? leadId : null,
+          phone
+        });
+        if (recBranchId) {
+          if (recipientPhones.length === 1) singleRecipientBranchId = recBranchId;
+          if (!scope.unrestricted && !scope.allAssignedBranchIds.includes(Number(recBranchId))) {
+            return res.status(403).json({
+              success: false,
+              error: 'Access Denied: Cannot send SMS to customers or leads belonging to another organization/branch.'
+            });
+          }
+          const recPolicy = await resolveBranchSmsPolicyAndClient(this.prisma, {
+            ispId,
+            branchId: recBranchId,
+            requestedProvider: provider
+          });
+          if (!recPolicy.allowed) {
+            return res.status(403).json({
+              success: false,
+              error: recPolicy.reason || 'SMS sending is disabled for this recipient branch.'
+            });
+          }
+        }
+      }
+
+      const effectiveGatewayBranchId = req.branchId || req.selectedBranchId || singleRecipientBranchId || null;
+      const senderPolicy = await resolveBranchSmsPolicyAndClient(this.prisma, {
+        ispId,
+        branchId: effectiveGatewayBranchId,
+        requestedProvider: provider
+      });
+      if (!senderPolicy.allowed) {
+        return res.status(403).json({
+          success: false,
+          error: senderPolicy.reason || 'SMS sending is disabled for this branch.'
+        });
+      }
+
+      const resolvedProvider = senderPolicy.useOwnGateway
+        ? senderPolicy.providerCode
+        : await this.resolveSmsProvider(ispId, senderPolicy.providerCode || provider);
+      const client = senderPolicy.useOwnGateway
+        ? senderPolicy.client
+        : await ServiceFactory.getClient(resolvedProvider, ispId);
 
       let result;
       let status = 'completed';
@@ -5083,10 +5141,39 @@ class ServiceController {
     return where;
   }
 
-  async getSmsCampaignRecipients(ispId, recipientType, filters = {}) {
+  async getSmsCampaignRecipients(ispId, recipientType, filters = {}, req = null) {
+    let scopedFilters = { ...(filters || {}) };
+    let smsDisabledBranchIds = [];
+    if (req) {
+      const { getAccessibleSmsBranchScope } = require('../utils/branchSmsHelper');
+      const scope = await getAccessibleSmsBranchScope(this.prisma, req);
+      smsDisabledBranchIds = scope.smsDisabledBranchIds || [];
+      if (!scope.unrestricted) {
+        const requestedIds = Array.isArray(scopedFilters.branchIds)
+          ? scopedFilters.branchIds.map(Number).filter(Boolean)
+          : [];
+        const allowedSet = new Set(scope.accessibleBranchIds || []);
+        const effectiveIds = requestedIds.length > 0
+          ? requestedIds.filter((id) => allowedSet.has(id))
+          : Array.from(allowedSet);
+        if (effectiveIds.length === 0) return [];
+        scopedFilters.branchIds = effectiveIds;
+      }
+    }
+
     if (recipientType === 'lead') {
+      const baseWhere = this.buildSmsLeadWhere(ispId, scopedFilters);
+      if (smsDisabledBranchIds.length > 0) {
+        baseWhere.AND = baseWhere.AND || [];
+        baseWhere.AND.push({
+          NOT: [
+            { branchId: { in: smsDisabledBranchIds } },
+            { subBranchId: { in: smsDisabledBranchIds } }
+          ]
+        });
+      }
       const leads = await this.prisma.lead.findMany({
-        where: this.buildSmsLeadWhere(ispId, filters),
+        where: baseWhere,
         select: { id: true, firstName: true, middleName: true, lastName: true, phoneNumber: true, secondaryContactNumber: true },
         orderBy: { createdAt: 'desc' }
       });
@@ -5104,8 +5191,18 @@ class ServiceController {
       }).filter((recipient) => recipient.phone);
     }
 
+    const baseCustWhere = this.buildSmsCustomerWhere(ispId, scopedFilters);
+    if (smsDisabledBranchIds.length > 0) {
+      baseCustWhere.AND = baseCustWhere.AND || [];
+      baseCustWhere.AND.push({
+        NOT: [
+          { branchId: { in: smsDisabledBranchIds } },
+          { subBranchId: { in: smsDisabledBranchIds } }
+        ]
+      });
+    }
     const customers = await this.prisma.customer.findMany({
-      where: this.buildSmsCustomerWhere(ispId, filters),
+      where: baseCustWhere,
       select: {
         id: true,
         lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true, secondaryContactNumber: true } }
@@ -5163,10 +5260,40 @@ class ServiceController {
       }
 
       const recipientType = type === 'lead' ? 'lead' : 'customer';
-      const branchProvider = await this.resolveBranchSmsProvider(req, provider);
-      const resolvedProvider = await this.resolveSmsProvider(ispId, branchProvider);
+      const {
+        getAccessibleSmsBranchScope,
+        resolveRecipientBranchId,
+        resolveBranchSmsPolicyAndClient
+      } = require('../utils/branchSmsHelper');
+
+      const scope = await getAccessibleSmsBranchScope(this.prisma, req);
+      if (!scope.unrestricted && (!scope.accessibleBranchIds || scope.accessibleBranchIds.length === 0)) {
+        return res.status(403).json({ success: false, error: 'SMS sending is disabled for your organization/branch.' });
+      }
+
+      const senderBranchId =
+        req.branchId ||
+        req.selectedBranchId ||
+        (Array.isArray(filters?.branchIds) && filters.branchIds.length === 1 ? Number(filters.branchIds[0]) : null);
+
+      const senderPolicy = await resolveBranchSmsPolicyAndClient(this.prisma, {
+        ispId,
+        branchId: senderBranchId,
+        requestedProvider: provider
+      });
+      if (!senderPolicy.allowed) {
+        return res.status(403).json({
+          success: false,
+          error: senderPolicy.reason || 'SMS sending is disabled for this branch.'
+        });
+      }
+
+      const resolvedProvider = senderPolicy.useOwnGateway
+        ? senderPolicy.providerCode
+        : await this.resolveSmsProvider(ispId, senderPolicy.providerCode || provider);
+
       let recipients = selectAll
-        ? await this.getSmsCampaignRecipients(ispId, recipientType, filters)
+        ? await this.getSmsCampaignRecipients(ispId, recipientType, filters, req)
         : (Array.isArray(to) ? to : [to]).map((item) => {
           const rawPhone = typeof item === 'object' && item !== null ? item.phone : item;
           const recipientId = typeof item === 'object' && item !== null ? item.recipientId : null;
@@ -5178,6 +5305,23 @@ class ServiceController {
             phone: normalizePhone(rawPhone)
           };
         }).filter((recipient) => recipient.phone);
+
+      if (!selectAll && !scope.unrestricted) {
+        const filteredRecipients = [];
+        for (const rec of recipients) {
+          const recBranchId = await resolveRecipientBranchId(this.prisma, {
+            ispId,
+            customerId: recipientType === 'customer' ? rec.recipientId : null,
+            leadId: recipientType === 'lead' ? rec.recipientId : null,
+            phone: rec.phone
+          });
+          if (recBranchId && !scope.accessibleBranchIds.includes(Number(recBranchId))) {
+            continue;
+          }
+          filteredRecipients.push(rec);
+        }
+        recipients = filteredRecipients;
+      }
 
       // Merge manual numbers from `to` when selectAll is true
       if (selectAll && Array.isArray(to) && to.length > 0) {
@@ -5209,7 +5353,7 @@ class ServiceController {
           recipientType,
           provider: resolvedProvider,
           message: String(text),
-          filters,
+          filters: { ...(filters && typeof filters === 'object' ? filters : {}), __senderBranchId: senderBranchId || null },
           status: 'queued',
           totalCount: unique.length + skipped.length,
           queuedCount: unique.length,
@@ -5314,7 +5458,25 @@ class ServiceController {
         return;
       }
 
-      const client = await ServiceFactory.getClient(campaign.provider, campaign.ispId);
+      let client = null;
+      const campaignSenderBranchId =
+        campaign.filters && typeof campaign.filters === 'object' && campaign.filters.__senderBranchId
+          ? Number(campaign.filters.__senderBranchId)
+          : null;
+      if (campaignSenderBranchId) {
+        const { resolveBranchSmsPolicyAndClient } = require('../utils/branchSmsHelper');
+        const campaignBranchPolicy = await resolveBranchSmsPolicyAndClient(this.prisma, {
+          ispId: campaign.ispId,
+          branchId: campaignSenderBranchId,
+          requestedProvider: campaign.provider
+        });
+        if (campaignBranchPolicy.allowed && campaignBranchPolicy.useOwnGateway && campaignBranchPolicy.client) {
+          client = campaignBranchPolicy.client;
+        }
+      }
+      if (!client) {
+        client = await ServiceFactory.getClient(campaign.provider, campaign.ispId);
+      }
       const phones = pendingLogs.map((log) => log.phone);
 
       try {

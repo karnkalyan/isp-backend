@@ -1,6 +1,7 @@
 // src/middleware/authenticate.js
 const jwt = require('jsonwebtoken');
 const { computeEffectivePermissions } = require('../utils/permissionHelper');
+const { ensureUiPermissionsOnce } = require('../controllers/roles.controller');
 
 if (!process.env.ACCESS_SECRET) {
   throw new Error('ACCESS_SECRET is not defined');
@@ -44,6 +45,7 @@ function invalidateDefaultReadPermissionsCache(ispId) {
 const isAuthenticatedMiddleware = (prisma) => {
   return async (req, res, next) => {
     req.prisma = prisma;
+    await ensureUiPermissionsOnce(prisma);
 
     // 1) Get token (cookie > header)
     let token = req.cookies?.access_token;

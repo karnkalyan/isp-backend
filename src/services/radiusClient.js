@@ -634,8 +634,8 @@ class RadiusClient {
     return this.#apiRequest('get', '/api/radacct');
   }
 
-  async getRadacctlimit(limit) {
-    return this.#apiRequest('get', `/api/radacct?limit=${limit}`);
+  async getRadacctlimit(limit, offset = 0) {
+    return this.#apiRequest('get', offset ? `/api/radacct?limit=${limit}&offset=${offset}` : `/api/radacct?limit=${limit}`);
   }
 
   async getNasreload(limit = 500) {
@@ -713,19 +713,175 @@ class RadiusClient {
     return promise;
   }
 
-  // Get radacct by username
+  #unwrapRadiusRows(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (payload && typeof payload === 'object') {
+      if (Array.isArray(payload.data)) return payload.data;
+      if (Array.isArray(payload.rows)) return payload.rows;
+      if (Array.isArray(payload.items)) return payload.items;
+    }
+    return null;
+  }
+
+  #normalizeRadacctRow(entry) {
+    if (!entry || typeof entry !== 'object') return entry;
+    const GW = 4294967296;
+    const inOctets = Number(entry.acctinputoctets || 0) + Number(entry.acctinputgigawords || 0) * GW;
+    const outOctets = Number(entry.acctoutputoctets || 0) + Number(entry.acctoutputgigawords || 0) * GW;
+    const isOpen = !entry.acctstoptime || entry.acctstoptime === '0000-00-00 00:00:00';
+    let sessionTime = Number(entry.acctsessiontime || 0);
+    if (isOpen && sessionTime <= 0 && entry.acctstarttime) {
+      const startMs = new Date(entry.acctstarttime).getTime();
+      if (!isNaN(startMs) && startMs > 0) {
+        sessionTime = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+      }
+    }
+    return {
+      ...entry,
+      acctinputoctets: inOctets,
+      acctoutputoctets: outOctets,
+      acctsessiontime: sessionTime,
+      acctstoptime: isOpen ? null : entry.acctstoptime
+    };
+  }
+
+  async #getPaginatedUserIndex(cacheName, endpointPath, maxRows = 100000, ttlMs = 20000) {
+    const fullKey = `${this.#config?.baseUrl || this.#ispId || ''}:user_index:${cacheName}:${maxRows}`;
+    const cached = RadiusClient.#tableCache.get(fullKey);
+    if (cached && Date.now() - cached.ts < ttlMs) return cached.data;
+
+    if (RadiusClient.#inFlightCache.has(fullKey)) {
+      return RadiusClient.#inFlightCache.get(fullKey);
+    }
+
+    const promise = (async () => {
+      try {
+        const byUser = new Map();
+        const seenFirstKeys = new Set();
+        const pageSize = 1000;
+        const batchConcurrency = 5;
+        let offset = 0;
+        let stopPaging = false;
+
+        while (offset < maxRows && !stopPaging) {
+          const offsets = [];
+          for (let i = 0; i < batchConcurrency && offset + i * pageSize < maxRows; i++) {
+            offsets.push(offset + i * pageSize);
+          }
+
+          const pages = await Promise.all(
+            offsets.map((off) =>
+              this.#apiRequest('get', `${endpointPath}?limit=${pageSize}&offset=${off}`, undefined, true, { silent: true })
+                .then((res) => this.#unwrapRadiusRows(res))
+                .catch(() => null)
+            )
+          );
+
+          for (const page of pages) {
+            if (!Array.isArray(page) || page.length === 0) {
+              stopPaging = true;
+              break;
+            }
+            const first = page[0];
+            const firstKey = first?.radacctid ?? first?.id ?? first?.acctuniqueid ?? `${first?.username || ''}:${first?.authdate || first?.acctstarttime || ''}`;
+            if (firstKey !== undefined && seenFirstKeys.has(firstKey)) {
+              stopPaging = true;
+              break;
+            }
+            if (firstKey !== undefined) seenFirstKeys.add(firstKey);
+
+            for (const row of page) {
+              const uname = String(row?.username || row?.UserName || '').trim().toLowerCase();
+              if (!uname) continue;
+              let list = byUser.get(uname);
+              if (!list) {
+                list = [];
+                byUser.set(uname, list);
+              }
+              list.push(row);
+            }
+
+            if (page.length < pageSize) {
+              stopPaging = true;
+              break;
+            }
+          }
+
+          offset += offsets.length * pageSize;
+        }
+
+        RadiusClient.#tableCache.set(fullKey, { ts: Date.now(), data: byUser });
+        return byUser;
+      } catch (err) {
+        if (cached && cached.data instanceof Map) return cached.data;
+        throw err;
+      } finally {
+        RadiusClient.#inFlightCache.delete(fullKey);
+      }
+    })();
+
+    RadiusClient.#inFlightCache.set(fullKey, promise);
+    return promise;
+  }
+
+  // Get radacct by username (supports direct filtered endpoints + paginated 100k index + active session merge)
   async getRadacctByUsername(username, limit = 1000) {
     try {
-      const direct = await this.#apiRequest('get', `/api/radacct?username=${encodeURIComponent(username)}&limit=${Math.min(limit, 200)}`).catch(() => null);
-      if (Array.isArray(direct) && (direct.length === 0 || direct.every(e => e.username === username))) return direct.slice(0, limit);
-      const allAcct = await this.#getCachedTable(`radacct:${limit}`, () => this.getRadacctlimit(limit));
-      console.log('total', allAcct.length);
-      if (Array.isArray(allAcct)) {
-        return allAcct
-          .filter(entry => entry.username === username)
-          .slice(0, limit);
+      const cleanUser = String(username || '').trim();
+      const targetLower = cleanUser.toLowerCase();
+      if (!targetLower) return [];
+
+      // 1. Try direct username-filtered endpoints first
+      for (const ep of [
+        `/api/radacct/username/${encodeURIComponent(cleanUser)}`,
+        `/api/radacct/user/${encodeURIComponent(cleanUser)}`,
+        `/api/radacct?username=${encodeURIComponent(cleanUser)}&limit=${Math.min(limit, 500)}`
+      ]) {
+        const raw = await this.#apiRequest('get', ep, undefined, true, { silent: true }).catch(() => null);
+        const rows = this.#unwrapRadiusRows(raw);
+        if (
+          Array.isArray(rows) &&
+          rows.length > 0 &&
+          rows.every((e) => String(e?.username || e?.UserName || '').trim().toLowerCase() === targetLower)
+        ) {
+          return rows
+            .map((r) => this.#normalizeRadacctRow(r))
+            .sort((a, b) => (Number(b.radacctid || 0) - Number(a.radacctid || 0)) || (new Date(b.acctstarttime || 0) - new Date(a.acctstarttime || 0)))
+            .slice(0, limit);
+        }
       }
-      return [];
+
+      // 2. Fallback when FreeRADIUS API ignores `?username=` and returns global rows:
+      //    Scan up to 100,000 recent radacct rows via shared cached index AND merge getActiveSessions()
+      //    so long-running open PPPoE sessions (started days ago beyond top 1000 rows) are NEVER missed!
+      const [acctIndex, activeSessions] = await Promise.all([
+        this.#getPaginatedUserIndex('radacct', '/api/radacct', 100000, 20000),
+        this.getActiveSessions().catch(() => [])
+      ]);
+
+      const mergedByKey = new Map();
+      const addRow = (row) => {
+        if (!row) return;
+        const key = String(row.radacctid ?? row.id ?? row.acctuniqueid ?? `${row.acctsessionid || ''}:${row.acctstarttime || ''}`);
+        if (!mergedByKey.has(key)) {
+          mergedByKey.set(key, this.#normalizeRadacctRow(row));
+        }
+      };
+
+      const indexedRows = acctIndex.get(targetLower) || [];
+      for (const r of indexedRows) addRow(r);
+
+      if (Array.isArray(activeSessions)) {
+        for (const s of activeSessions) {
+          if (String(s?.username || s?.UserName || '').trim().toLowerCase() === targetLower) {
+            addRow(s);
+          }
+        }
+      }
+
+      return Array.from(mergedByKey.values())
+        .sort((a, b) => (Number(b.radacctid || 0) - Number(a.radacctid || 0)) || (new Date(b.acctstarttime || 0) - new Date(a.acctstarttime || 0)))
+        .slice(0, limit);
     } catch (error) {
       throw new Error(`Failed to get radacct for username ${username}: ${error.message}`);
     }
@@ -740,18 +896,31 @@ class RadiusClient {
     return this.#apiRequest('get', offset ? `/api/radpostauth?limit=${limit}&offset=${offset}` : `/api/radpostauth?limit=${limit}`);
   }
 
-  // Get radpostauth by username
+  // Get radpostauth by username (supports direct filtered endpoints + paginated 50k index)
   async getRadpostauthByUsername(username, limit = 1000) {
     try {
-      const direct = await this.#apiRequest('get', `/api/radpostauth?username=${encodeURIComponent(username)}&limit=${Math.min(limit, 200)}`).catch(() => null);
-      if (Array.isArray(direct) && (direct.length === 0 || direct.every(e => e.username === username))) return direct.slice(0, limit);
-      const allPostAuth = await this.#getCachedTable(`radpostauth:${limit}`, () => this.getRadpostauthlimit(limit));
-      if (Array.isArray(allPostAuth)) {
-        return allPostAuth
-          .filter(entry => entry.username === username)
-          .slice(0, limit);
+      const cleanUser = String(username || '').trim();
+      const targetLower = cleanUser.toLowerCase();
+      if (!targetLower) return [];
+
+      for (const ep of [
+        `/api/radpostauth/username/${encodeURIComponent(cleanUser)}`,
+        `/api/radpostauth/user/${encodeURIComponent(cleanUser)}`,
+        `/api/radpostauth?username=${encodeURIComponent(cleanUser)}&limit=${Math.min(limit, 500)}`
+      ]) {
+        const raw = await this.#apiRequest('get', ep, undefined, true, { silent: true }).catch(() => null);
+        const rows = this.#unwrapRadiusRows(raw);
+        if (
+          Array.isArray(rows) &&
+          rows.length > 0 &&
+          rows.every((e) => String(e?.username || e?.UserName || '').trim().toLowerCase() === targetLower)
+        ) {
+          return rows.slice(0, limit);
+        }
       }
-      return [];
+
+      const postAuthIndex = await this.#getPaginatedUserIndex('radpostauth', '/api/radpostauth', 50000, 20000);
+      return (postAuthIndex.get(targetLower) || []).slice(0, limit);
     } catch (error) {
       throw new Error(`Failed to get radpostauth for username ${username}: ${error.message}`);
     }

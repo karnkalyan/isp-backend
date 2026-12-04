@@ -108,7 +108,7 @@ module.exports = (prisma) => {
 
     // Radius Operations
     router.get('/radius/users', checkPermission('services_read'), serviceController.getRadiusUsers.bind(serviceController));
-    router.get('/radius/act/:username', checkPermission('services_read'), serviceController.getRadiusAccountbyUser.bind(serviceController));
+    router.get('/radius/act/:username', checkAnyPermission(['services_read', 'customer_read', 'customers_list', 'tab_customer_usage', 'tab_customer_realtime', 'tab_customer_radius']), serviceController.getRadiusAccountbyUser.bind(serviceController));
     router.get('/radius/users/:username', checkPermission('services_read'), serviceController.getRadiusUser.bind(serviceController));
     router.get('/radius/tables/:table', checkPermission('services_read'), serviceController.getRadiusTable.bind(serviceController));
     router.post('/radius/users', checkPermission('services_manage'), serviceController.createRadiusUser.bind(serviceController));

@@ -12,6 +12,7 @@ const {
     cancelInvoice,
     applyDiscount,
     payOrder,
+    syncOrderBilling,
     renewSubscription,
     createCustomInvoice,
     generateManualInvoice,
@@ -43,7 +44,7 @@ module.exports = (prisma) => {
     // Apply isAuthenticated globally for billing routes
     router.use(isAuthenticated(prisma));
 
-    router.post('/extend', checkAnyPermission(['billing_update', 'customer_update', 'sub_set_expiry_date', 'sub_extend_subscription']), extendSubscription);
+    router.post('/extend', checkAnyPermission(['billing_update', 'customer_update', 'sub_set_expiry_date', 'sub_extend_subscription', 'sub_special_grace', 'sub_normal_grace']), extendSubscription);
     router.post('/pause-play', checkAnyPermission(['billing_update', 'customer_update']), togglePause);
     router.post('/adjustments/add', checkAnyPermission(['billing_update', 'finance_adjust_amount']), addAdjustmentItem);
     router.post('/adjustments/update', checkAnyPermission(['billing_update', 'finance_adjust_amount']), updateAdjustmentItem);
@@ -57,6 +58,7 @@ module.exports = (prisma) => {
     router.post('/invoices/discount', checkAnyPermission(['finance_enable_discount_in_invoice', 'finance_discount_up_to_50', 'finance_discount_up_to_60', 'finance_discount_up_to_70', 'finance_discount_up_to_80', 'finance_discount_up_to_90', 'finance_discount_100_no_invoice']), applyDiscount);
     router.post('/pay', checkPermission('billing_update'), payOrder);
     router.post('/pay-order/:orderId', checkPermission('billing_update'), payOrder);
+    router.post('/orders/:orderId/sync-billing', checkAnyPermission(['billing_update', 'sub_renew', 'customer_update']), syncOrderBilling);
     router.post('/create-custom-invoice', checkPermission('billing_create'), createCustomInvoice);
     router.post('/update-payment-mode', checkPermission('billing_update'), updatePaymentMode);
     router.post('/renew', checkAnyPermission(['billing_create', 'billing_read_self', 'customer_read']), renewSubscription);

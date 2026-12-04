@@ -238,8 +238,8 @@ async function findCustomerForAuthenticatedUser(prisma, req, extraInclude = {}) 
         include: {
           lead: true,
           isp: { select: { id: true, companyName: true } },
-          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
-          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
           subscribedPkg: { include: { packagePlanDetails: true } },
           packagePrice: { include: { packagePlanDetails: true } },
           connectionUsers: { where: { isDeleted: false }, orderBy: { createdAt: 'desc' } },
@@ -304,8 +304,8 @@ async function findCustomerForAuthenticatedUser(prisma, req, extraInclude = {}) 
         include: {
           lead: true,
           isp: { select: { id: true, companyName: true } },
-          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
-          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
           subscribedPkg: { include: { packagePlanDetails: true } },
           packagePrice: { include: { packagePlanDetails: true } },
           connectionUsers: { where: { isDeleted: false }, orderBy: { createdAt: 'desc' } },
@@ -3133,8 +3133,8 @@ async function listCustomers(req, res, next) {
             orderBy: { createdAt: 'desc' },
             include: { packagePrice: { include: { packagePlanDetails: true } } }
           },
-          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
-          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } }
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } }
         } : {
           lead: true,
           packagePrice: { include: { packagePlanDetails: true } },
@@ -3155,8 +3155,8 @@ async function listCustomers(req, res, next) {
             include: { service: true }
           },
           customerType: true,
-          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
-          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } }
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } }
         },
         orderBy: { [sortBy]: sortOrder },
         ...(fetchAll ? {} : { skip, take: parsedLimit })
@@ -3401,8 +3401,8 @@ async function getCustomerById(req, res, next) {
           include: { service: true }
         },
         customerType: true,
-        branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
-        subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
+        branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+        subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
         orders: {
           where: { isDeleted: false },
           include: { items: true, packagePrice: { include: { packagePlanDetails: true } } },
@@ -3429,7 +3429,7 @@ async function getCustomerById(req, res, next) {
       }).catch(() => {});
       const syncedSubBranch = await req.prisma.branch.findUnique({
         where: { id: syncedSubBranchId },
-        select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } }
+        select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } }
       });
       if (syncedSubBranch) {
         customer.subBranchId = syncedSubBranchId;
@@ -3453,9 +3453,10 @@ async function getCustomerById(req, res, next) {
     // Package creation stores its configured add-ons in the explicit join
     // table. Attach those definitions to every order so profile billing can
     // show the same itemized amounts, tax and TSC rules as the invoice.
+    const pkgChargeJoinModel = req.prisma.packageOneTimeCharge || req.prisma.packageonetimecharges;
     const packageIds = [...new Set((customer.orders || []).map(order => order.package).filter(Boolean))];
-    const packageLinks = packageIds.length
-      ? await req.prisma.packageonetimecharges.findMany({ where: { A: { in: packageIds } } })
+    const packageLinks = (packageIds.length && pkgChargeJoinModel)
+      ? await pkgChargeJoinModel.findMany({ where: { A: { in: packageIds } } }).catch(() => [])
       : [];
     const chargeIds = [...new Set(packageLinks.map(link => link.B))];
     const packageCharges = chargeIds.length
@@ -3471,7 +3472,13 @@ async function getCustomerById(req, res, next) {
       chargesByPackage.set(link.A, charges);
     }
     let firstNonTrialOrderId = null;
+    let earliestAnyNonZeroOrderId = null;
     for (const order of customer.orders || []) {
+      if (order.package && Number(order.totalAmount || 0) > 0) {
+        if (earliestAnyNonZeroOrderId === null || order.id < earliestAnyNonZeroOrderId) {
+          earliestAnyNonZeroOrderId = order.id;
+        }
+      }
       const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
       if (isCancelledOrder || !order.package || Number(order.totalAmount || 0) <= 0) continue;
       if (firstNonTrialOrderId === null || order.id < firstNonTrialOrderId) {
@@ -3490,12 +3497,34 @@ async function getCustomerById(req, res, next) {
       const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
       const cancelDetailItem = (order.items || []).find(it => String(it.referenceId || '').toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(it.itemName || '')));
       const isTrialOrder = !isCancelledOrder && Number(order.totalAmount || 0) === 0;
-      const isRenewalOrder = !isCancelledOrder && !isTrialOrder && firstNonTrialOrderId !== null && order.id !== firstNonTrialOrderId;
+      const matchesRenewPricing = Boolean(
+        customer.isRechargeable &&
+        Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
+        Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
+        Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
+          Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+      );
+      const isRenewalOrder = !isCancelledOrder && !isTrialOrder && Boolean(
+        (firstNonTrialOrderId !== null && order.id !== firstNonTrialOrderId) ||
+        (customer.isRechargeable && earliestAnyNonZeroOrderId !== null && order.id > earliestAnyNonZeroOrderId) ||
+        matchesRenewPricing
+      );
       const customPrices = order.packagePrice?.addonPricesJson
         ? (typeof order.packagePrice.addonPricesJson === 'string' ? JSON.parse(order.packagePrice.addonPricesJson) : order.packagePrice.addonPricesJson)
         : {};
-      const packageItems = isTrialOrder ? [] : (chargesByPackage.get(order.package) || order.packagePrice?.oneTimeCharges || [])
-        .filter(item => !isRenewalOrder || item.isRenewal)
+      const allPkgChargesForOrder = chargesByPackage.get(order.package) || order.packagePrice?.oneTimeCharges || [];
+      const nonRecurringRefs = new Set(
+        allPkgChargesForOrder
+          .filter(c => c && c.isRenewal !== true && c.referenceId)
+          .map(c => String(c.referenceId).trim().toUpperCase())
+      );
+      const nonRecurringNames = new Set(
+        allPkgChargesForOrder
+          .filter(c => c && c.isRenewal !== true && c.name)
+          .map(c => String(c.name).trim().toLowerCase())
+      );
+      const packageItems = isTrialOrder ? [] : allPkgChargesForOrder
+        .filter(item => !isRenewalOrder || item.isRenewal === true)
         .map(item => {
           const unitRate = Number(customPrices[String(item.id)] !== undefined ? customPrices[String(item.id)] : (item.amount || 0));
           const isDw = !isRenewalOrder && customerDropWireMeters > 0 && isDropWireOtc(item);
@@ -3511,6 +3540,21 @@ async function getCustomerById(req, res, next) {
         });
 
       let hydratedOrder = order;
+      // On renewal/rechargeable orders, never show non-recurring hardware/one-time charges (Drop Wire, Router, Service Charge)
+      // that may have been mistakenly attached when order.totalAmount equals renewal pricing.
+      if (isRenewalOrder && Array.isArray(order.items) && order.items.length > 0 && (nonRecurringRefs.size > 0 || nonRecurringNames.size > 0)) {
+        const isNonRecurringChargeItem = (it) => {
+          if (!it || Number(it.itemPrice || 0) < 0 || isTaxItemName(it.itemName)) return false;
+          const rKey = it.referenceId ? String(it.referenceId).trim().toUpperCase() : '';
+          const nKey = String(it.itemName || '').trim().toLowerCase().replace(/\s*\([^)]*\)\s*$/, '').trim();
+          return (rKey && nonRecurringRefs.has(rKey)) || (nKey && nonRecurringNames.has(nKey)) || isDropWireOtc(it);
+        };
+        const strayNonRecurring = order.items.filter(isNonRecurringChargeItem);
+        if (strayNonRecurring.length > 0 && (matchesRenewPricing || !order.isPaid)) {
+          const keptItems = order.items.filter(it => !isNonRecurringChargeItem(it));
+          hydratedOrder = { ...order, items: keptItems };
+        }
+      }
       // Auto-heal unpaid initial orders that either:
       // (a) only saved a single legacy package summary row, OR
       // (b) saved package items without Taxes & VAT (causing totalAmount mismatch like 12656.25 vs 18613.25), OR
@@ -3525,7 +3569,9 @@ async function getCustomerById(req, res, next) {
         let effectivePkgId = order.package;
         let effectivePackageItems = packageItems;
         if (!hasManualDiscount && customer.subscribedPkgId && Number(customer.subscribedPkgId) !== Number(order.package)) {
-          const subLinks = await req.prisma.packageOneTimeCharge.findMany({ where: { A: Number(customer.subscribedPkgId) } }).catch(() => []);
+          const subLinks = pkgChargeJoinModel
+            ? await pkgChargeJoinModel.findMany({ where: { A: Number(customer.subscribedPkgId) } }).catch(() => [])
+            : [];
           const subChargeIds = subLinks.map(l => Number(l.B)).filter(Boolean);
           const subCharges = subChargeIds.length
             ? await req.prisma.oneTimeCharge.findMany({ where: { id: { in: subChargeIds }, isDeleted: false }, orderBy: { id: 'asc' } }).catch(() => [])
@@ -4258,8 +4304,8 @@ async function updateCustomer(req, res, next) {
           serviceDetails: true,
           documents: { where: { isDeleted: false }, take: 1 },
           customerType: true,
-          branch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } },
-          subBranch: { select: { id: true, name: true, code: true, parentId: true, parent: { select: { id: true, name: true, code: true } } } }
+          branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+          subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } }
         }
       });
     });

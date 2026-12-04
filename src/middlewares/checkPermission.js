@@ -20,14 +20,20 @@ module.exports = function checkPermission(permissionName) {
             return res.status(403).json({ message: 'Access denied: User authentication incomplete or invalid' });
         }
 
-        const roleName = (req.user.role || '').toLowerCase();
+        const rawRole = typeof req.user.role === 'string' ? req.user.role : (req.user.role?.name || '');
+        const roleName = String(rawRole).trim().toLowerCase();
         if (
             roleName === 'administrator' ||
             roleName === 'admin' ||
             roleName === 'super admin' ||
             roleName === 'superadmin' ||
+            roleName === 'super_admin' ||
             roleName === 'isp_admin' ||
-            roleName === 'isp admin'
+            roleName === 'isp admin' ||
+            roleName === 'global admin' ||
+            roleName === 'global_admin' ||
+            roleName === 'system administrator' ||
+            roleName === 'system admin'
         ) {
             return next();
         }

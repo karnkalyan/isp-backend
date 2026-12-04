@@ -237,7 +237,8 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'nav_tr069', menuName: 'sidebar_network', legacy: ['olt_read'] },
   { name: 'nav_nas_list', menuName: 'sidebar_network', legacy: ['nas_read'], apiDeps: ['nas_read'] },
   { name: 'nav_nas_create', menuName: 'sidebar_network', legacy: ['nas_create'], apiDeps: ['nas_create'] },
-  { name: 'radius_disconnect', menuName: 'sidebar_network', legacy: ['customer_update'] },
+  { name: 'nav_disconnect_sessions', menuName: 'sidebar_network', legacy: [] },
+  { name: 'radius_disconnect', menuName: 'sidebar_network', legacy: [] },
 
   // Access Networks
   { name: 'nav_fiber_networks', menuName: 'sidebar_access_networks', legacy: ['olt_read'], apiDeps: ['olt_read'] },
@@ -287,7 +288,11 @@ const UI_PERMISSION_DEFINITIONS = [
 
   // System & Communications
   { name: 'nav_settings_system', menuName: 'sidebar_system', legacy: ['settings_read'] },
-  { name: 'nav_settings_package', menuName: 'sidebar_system', legacy: ['settings_read'] },
+  { name: 'nav_settings_package', menuName: 'sidebar_system', legacy: ['settings_read'], apiDeps: ['package_plans_read', 'package_plans_create', 'package_plans_update', 'package_plans_delete'] },
+  { name: 'package_plans_read', menuName: 'package_plans', legacy: ['nav_settings_package', 'settings_read'] },
+  { name: 'package_plans_create', menuName: 'package_plans', legacy: ['nav_settings_package', 'settings_update'] },
+  { name: 'package_plans_update', menuName: 'package_plans', legacy: ['nav_settings_package', 'settings_update'] },
+  { name: 'package_plans_delete', menuName: 'package_plans', legacy: ['nav_settings_package', 'settings_update'] },
   { name: 'nav_settings_import', menuName: 'sidebar_system', legacy: ['settings_read'] },
   { name: 'nav_reports', menuName: 'sidebar_system', legacy: ['reports_read'], apiDeps: ['reports_read'] },
   { name: 'nav_system_audit_logs', menuName: 'sidebar_system', legacy: ['audit_log_read'], apiDeps: ['audit_log_read'] },
@@ -316,6 +321,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'customer_open_nettv', menuName: 'special_customer_actions', legacy: ['customer_read'] },
   { name: 'customer_reprovision_account', menuName: 'special_customer_actions', legacy: ['customer_update'] },
   { name: 'customer_edit_lead', menuName: 'special_customer_actions', legacy: ['lead_update'] },
+  { name: 'customer_disconnect_session', menuName: 'special_customer_actions', legacy: [] },
   { name: 'customer_send_sms', menuName: 'special_customer_actions', legacy: [] },
   { name: 'customer_change_to_trial', menuName: 'special_customer_actions', legacy: [] },
 
@@ -345,6 +351,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'sub_renew', menuName: 'special_subscription', legacy: ['billing_update', 'customer_update'] },
   { name: 'sub_disable_renew', menuName: 'special_subscription', legacy: [] },
   { name: 'sub_normal_grace', menuName: 'special_subscription', legacy: ['billing_update'] },
+  { name: 'sub_special_grace', menuName: 'special_subscription', legacy: [] },
   { name: 'sub_grace_topup', menuName: 'special_subscription', legacy: ['billing_update'] },
   { name: 'sub_update_free_period', menuName: 'special_subscription', legacy: ['billing_update'] },
   { name: 'sub_revert_cancel_invoice', menuName: 'special_subscription', legacy: ['billing_update'] },
@@ -439,7 +446,17 @@ async function ensureUiPermissions(prisma) {
 
   for (const role of roles) {
     const legacyNames = new Set(role.permissions.map(permission => permission.name));
-    const isAdministrator = role.name.toLowerCase().includes('administrator') || role.name.toLowerCase() === 'admin';
+    const roleLower = String(role.name || '').trim().toLowerCase();
+    const isAdministrator =
+      roleLower.includes('administrator') ||
+      roleLower === 'admin' ||
+      roleLower === 'super admin' ||
+      roleLower === 'super_admin' ||
+      roleLower === 'superadmin' ||
+      roleLower === 'isp_admin' ||
+      roleLower === 'isp admin' ||
+      roleLower === 'global admin' ||
+      roleLower === 'global_admin';
     const isFieldStaff = role.name.toLowerCase().includes('field staff');
     const permissionIds = missing
       .filter(definition =>

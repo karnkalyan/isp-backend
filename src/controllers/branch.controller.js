@@ -1070,13 +1070,192 @@ async function updateBranchSettings(req, res, next) {
         const operations = settings.map(s => 
             req.prisma.BranchSetting.upsert({
                 where: { branchId_key: { branchId, key: s.key } },
-                update: { value: String(s.value), description: s.description },
-                create: { branchId, key: s.key, value: String(s.value), description: s.description }
+                update: { value: String(s.value), description: s.description, updatedAt: new Date() },
+                create: { branchId, key: s.key, value: String(s.value), description: s.description, updatedAt: new Date() }
             })
         );
 
         await req.prisma.$transaction(operations);
         res.json({ message: 'Branch settings updated successfully' });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function getBranchSmsSettings(req, res, next) {
+    try {
+        const branchId = Number(req.params.id);
+        if (isNaN(branchId)) return res.status(400).json({ error: 'Invalid branch ID' });
+
+        const branch = await req.prisma.Branch.findFirst({
+            where: { id: branchId, ispId: req.ispId, isDeleted: false },
+            select: {
+                id: true,
+                name: true,
+                code: true,
+                parentId: true,
+                smsEnabled: true,
+                smsUseParentProvider: true,
+                smsProviderCode: true
+            }
+        });
+        if (!branch) return res.status(404).json({ error: 'Branch not found' });
+
+        const rows = await req.prisma.BranchSetting.findMany({
+            where: {
+                branchId,
+                key: { in: ['smsApiKey', 'smsSenderId', 'smsUseCustomTemplates', 'smsEventsJson'] }
+            }
+        });
+        const map = rows.reduce((acc, r) => {
+            acc[r.key] = r.value;
+            return acc;
+        }, {});
+
+        const { DEFAULT_BRANCH_SMS_EVENTS } = require('../utils/branchSmsHelper');
+        let parsedEvents = {};
+        try {
+            if (map.smsEventsJson) parsedEvents = JSON.parse(map.smsEventsJson) || {};
+        } catch {
+            parsedEvents = {};
+        }
+
+        const mergedEvents = Object.entries(DEFAULT_BRANCH_SMS_EVENTS).reduce((acc, [key, def]) => {
+            const custom = parsedEvents[key] || {};
+            acc[key] = {
+                enabled: custom.enabled !== undefined ? Boolean(custom.enabled) : def.enabled,
+                label: def.label,
+                template: typeof custom.template === 'string' && custom.template.trim() ? custom.template : def.template
+            };
+            return acc;
+        }, {});
+
+        const hasApiKey = Boolean(map.smsApiKey && String(map.smsApiKey).trim());
+        res.json({
+            branchId: branch.id,
+            branchName: branch.name,
+            branchCode: branch.code,
+            parentId: branch.parentId,
+            smsEnabled: branch.smsEnabled !== false,
+            smsUseParentProvider: branch.smsUseParentProvider !== false,
+            smsProviderCode: branch.smsProviderCode || 'AAKASHSMS',
+            smsApiKeyConfigured: hasApiKey,
+            smsApiKey: hasApiKey ? '********' : '',
+            smsSenderId: map.smsSenderId || '',
+            smsUseCustomTemplates: map.smsUseCustomTemplates === 'true',
+            smsEvents: mergedEvents
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function updateBranchSmsSettings(req, res, next) {
+    try {
+        const branchId = Number(req.params.id);
+        if (isNaN(branchId)) return res.status(400).json({ error: 'Invalid branch ID' });
+
+        const branch = await req.prisma.Branch.findFirst({
+            where: { id: branchId, ispId: req.ispId, isDeleted: false },
+            select: { id: true, name: true }
+        });
+        if (!branch) return res.status(404).json({ error: 'Branch not found' });
+
+        // Verify branch access for non-global users
+        if (req.branchId && Number(req.branchId) !== branchId) {
+            const allBranches = await req.prisma.Branch.findMany({
+                where: { ispId: req.ispId, isDeleted: false },
+                select: { id: true, parentId: true }
+            });
+            const allowed = new Set([Number(req.branchId)]);
+            let added = false;
+            do {
+                added = false;
+                for (const b of allBranches) {
+                    if (b.parentId && allowed.has(b.parentId) && !allowed.has(b.id)) {
+                        allowed.add(b.id);
+                        added = true;
+                    }
+                }
+            } while (added);
+            if (!allowed.has(branchId)) {
+                return res.status(403).json({ error: 'Access denied for this branch SMS configuration' });
+            }
+        }
+
+        const {
+            smsEnabled,
+            smsUseParentProvider,
+            smsProviderCode,
+            smsApiKey,
+            smsSenderId,
+            smsUseCustomTemplates,
+            smsEvents
+        } = req.body || {};
+
+        const useParent = smsUseParentProvider !== false;
+        const normalizedProvider = String(smsProviderCode || 'AAKASHSMS').trim().toUpperCase();
+        if (!useParent && !['AAKASHSMS', 'SPARROWSMS'].includes(normalizedProvider)) {
+            return res.status(400).json({ error: 'Invalid SMS gateway provider. Choose AAKASHSMS or SPARROWSMS.' });
+        }
+
+        // If using own gateway, ensure API key exists either in payload or already stored
+        const cleanNewApiKey = typeof smsApiKey === 'string' && smsApiKey.trim() && smsApiKey.trim() !== '********'
+            ? smsApiKey.trim()
+            : null;
+        if (!useParent && !cleanNewApiKey) {
+            const existingKey = await req.prisma.BranchSetting.findUnique({
+                where: { branchId_key: { branchId, key: 'smsApiKey' } }
+            });
+            if (!existingKey?.value?.trim()) {
+                return res.status(400).json({ error: 'API Key / Auth Token is required when using Own SMS Gateway.' });
+            }
+        }
+
+        const now = new Date();
+        const txOps = [
+            req.prisma.Branch.update({
+                where: { id: branchId },
+                data: {
+                    smsEnabled: smsEnabled !== false,
+                    smsUseParentProvider: useParent,
+                    smsProviderCode: useParent ? (smsProviderCode || null) : normalizedProvider
+                }
+            }),
+            req.prisma.BranchSetting.upsert({
+                where: { branchId_key: { branchId, key: 'smsSenderId' } },
+                update: { value: String(smsSenderId || '').trim(), description: 'Branch SMS Sender ID', updatedAt: now },
+                create: { branchId, key: 'smsSenderId', value: String(smsSenderId || '').trim(), description: 'Branch SMS Sender ID', updatedAt: now }
+            }),
+            req.prisma.BranchSetting.upsert({
+                where: { branchId_key: { branchId, key: 'smsUseCustomTemplates' } },
+                update: { value: smsUseCustomTemplates ? 'true' : 'false', description: 'Use per-branch SMS event templates', updatedAt: now },
+                create: { branchId, key: 'smsUseCustomTemplates', value: smsUseCustomTemplates ? 'true' : 'false', description: 'Use per-branch SMS event templates', updatedAt: now }
+            })
+        ];
+
+        if (cleanNewApiKey) {
+            txOps.push(
+                req.prisma.BranchSetting.upsert({
+                    where: { branchId_key: { branchId, key: 'smsApiKey' } },
+                    update: { value: cleanNewApiKey, description: 'Branch Own SMS Gateway API Key', updatedAt: now },
+                    create: { branchId, key: 'smsApiKey', value: cleanNewApiKey, description: 'Branch Own SMS Gateway API Key', updatedAt: now }
+                })
+            );
+        }
+
+        if (smsEvents && typeof smsEvents === 'object') {
+            txOps.push(
+                req.prisma.BranchSetting.upsert({
+                    where: { branchId_key: { branchId, key: 'smsEventsJson' } },
+                    update: { value: JSON.stringify(smsEvents), description: 'Branch SMS Event Templates JSON', updatedAt: now },
+                    create: { branchId, key: 'smsEventsJson', value: JSON.stringify(smsEvents), description: 'Branch SMS Event Templates JSON', updatedAt: now }
+                })
+            );
+        }
+
+        await req.prisma.$transaction(txOps);
+        res.json({ success: true, message: `SMS settings updated for ${branch.name}` });
     } catch (err) {
         next(err);
     }
@@ -1313,6 +1492,8 @@ module.exports = {
     getMyAccess,
     getBranchSettings,
     updateBranchSettings,
+    getBranchSmsSettings,
+    updateBranchSmsSettings,
     listInvoiceRanges,
     createInvoiceRange,
     updateInvoiceRange

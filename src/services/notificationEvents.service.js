@@ -1,6 +1,11 @@
 const crypto = require('crypto');
 const { ServiceFactory } = require('../lib/clients/ServiceFactory');
 const { SERVICE_CODES } = require('../lib/serviceConstants');
+const {
+  resolveRecipientBranchId,
+  resolveBranchSmsPolicyAndClient,
+  renderSmsPlaceholders
+} = require('../utils/branchSmsHelper');
 
 const DEFAULT_RULES = [
   {
@@ -141,12 +146,15 @@ async function getNotificationChannelFlags(prisma, ispId) {
 async function sendAndLogNotification(prisma, {
   ispId,
   customerId,
+  branchId = null,
+  subBranchId = null,
   ruleId = null,
   eventKey,
   channel,
   recipient,
   subject = null,
   message,
+  vars = null,
   dedupKey
 }) {
   const cleanRecipient = String(recipient || '').trim();
@@ -154,8 +162,31 @@ async function sendAndLogNotification(prisma, {
 
   const channelUpper = String(channel || '').toUpperCase();
   const flags = await getNotificationChannelFlags(prisma, ispId);
-  if (channelUpper === 'SMS' && !flags.smsAllowed) {
-    return { skipped: true, reason: 'SMS_NOTIFICATIONS_DISABLED' };
+
+  let branchSms = null;
+  let finalMessage = message;
+  if (channelUpper === 'SMS') {
+    const resolvedBranchId = await resolveRecipientBranchId(prisma, {
+      ispId,
+      branchId,
+      subBranchId,
+      customerId,
+      phone: cleanRecipient
+    });
+    branchSms = await resolveBranchSmsPolicyAndClient(prisma, {
+      ispId,
+      branchId: resolvedBranchId,
+      eventKey
+    });
+    if (!branchSms.allowed) {
+      return { skipped: true, reason: branchSms.reason || 'BRANCH_SMS_DISABLED' };
+    }
+    if (!branchSms.useOwnGateway && !flags.smsAllowed) {
+      return { skipped: true, reason: 'SMS_NOTIFICATIONS_DISABLED' };
+    }
+    if (branchSms.eventOverride?.template && vars) {
+      finalMessage = renderSmsPlaceholders(branchSms.eventOverride.template, vars);
+    }
   }
   if (channelUpper === 'EMAIL' && !flags.emailAllowed) {
     return { skipped: true, reason: 'EMAIL_NOTIFICATIONS_DISABLED' };
@@ -163,7 +194,7 @@ async function sendAndLogNotification(prisma, {
 
   const finalDedupKey = String(
     dedupKey ||
-    `${eventKey}:${new Date().toISOString().slice(0, 10)}:${crypto.createHash('sha1').update(message).digest('hex').slice(0, 12)}`
+    `${eventKey}:${new Date().toISOString().slice(0, 10)}:${crypto.createHash('sha1').update(finalMessage).digest('hex').slice(0, 12)}`
   ).slice(0, 155);
 
   const dup = await prisma.customerNotificationLog.findFirst({
@@ -184,19 +215,21 @@ async function sendAndLogNotification(prisma, {
 
   try {
     if (channelUpper === 'SMS') {
-      const client = await resolveActiveSmsClient(prisma, ispId);
+      const client = branchSms?.useOwnGateway
+        ? branchSms.client
+        : await resolveActiveSmsClient(prisma, ispId);
       if (!client) {
         return { skipped: true, reason: 'SMS_SERVICE_NOT_ENABLED' };
       }
-      const res = await client.sendSms(cleanRecipient, message);
+      const res = await client.sendSms(cleanRecipient, finalMessage);
       providerResponse = JSON.stringify(res || {});
     } else if (channelUpper === 'EMAIL') {
       const { sendMail } = require('../utils/mailHelper');
       const res = await sendMail(ispId, {
         to: cleanRecipient,
         subject: subject || 'Notification',
-        text: message,
-        html: `<p>${String(message).replace(/\n/g, '<br/>')}</p>`
+        text: finalMessage,
+        html: `<p>${String(finalMessage).replace(/\n/g, '<br/>')}</p>`
       });
       providerResponse = JSON.stringify(res || { sent: true });
     }
@@ -214,7 +247,7 @@ async function sendAndLogNotification(prisma, {
       channel: channelUpper,
       recipient: cleanRecipient,
       subject: subject ? String(subject).slice(0, 200) : null,
-      message,
+      message: finalMessage,
       dedupKey: finalDedupKey,
       status,
       providerResponse: providerResponse ? String(providerResponse).slice(0, 2000) : null
@@ -265,7 +298,7 @@ async function runScheduledNotificationEvents(prisma, ispId, options = {}) {
       include: {
         customer: {
           include: {
-            lead: { select: { firstName: true, lastName: true, phoneNumber: true, email: true } },
+            lead: { select: { firstName: true, lastName: true, phoneNumber: true, email: true, branchId: true, subBranchId: true } },
             connectionUsers: { where: { isDeleted: false }, take: 1, select: { username: true } }
           }
         },
@@ -297,11 +330,14 @@ async function runScheduledNotificationEvents(prisma, ispId, options = {}) {
           const r = await sendAndLogNotification(prisma, {
             ispId,
             customerId: cust.id,
+            branchId: cust.branchId || cust.lead?.branchId || null,
+            subBranchId: cust.subBranchId || cust.lead?.subBranchId || null,
             ruleId: rule.id,
             eventKey: rule.eventKey,
             channel: 'SMS',
             recipient: phone,
             message: renderVars(rule.smsTemplate, vars),
+            vars,
             dedupKey
           });
           if (r.sent) summary.smsSent++;
