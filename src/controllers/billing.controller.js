@@ -736,7 +736,7 @@ async function recalculateOrder(req, res, next) {
             const isRenewalOrder = Boolean(
                 (firstNonTrialAnyPkg && firstNonTrialAnyPkg.id !== order.id) ||
                 matchesRenewPricing ||
-                (order.customer?.isRechargeable && order.subscriptionId)
+                (order.customer?.isRechargeable && (!order.isPaid || order.subscriptionId))
             );
 
             // If this is an unpaid initial order and the customer's subscribedPkgId was changed, align order.package
@@ -2969,7 +2969,18 @@ async function listInvoices(req, res, next) {
 
             const firstOrderId = firstOrderIdByCustomer.get(order.customerId);
             const isTrialInvoice = Number(order.totalAmount || 0) === 0;
-            const isRenewalInvoice = !isTrialInvoice && Boolean(firstOrderId && order.id !== firstOrderId);
+            const matchesRenewPricing = Boolean(
+                order.customer?.isRechargeable &&
+                Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
+                Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
+                Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
+                    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+            );
+            const isRenewalInvoice = !isTrialInvoice && Boolean(
+                (firstOrderId && order.id !== firstOrderId) ||
+                matchesRenewPricing ||
+                (order.customer?.isRechargeable && !order.isPaid)
+            );
             const configuredAddons = legacyChargesByPackage.get(order.package)
                 || order.packagePrice?.oneTimeCharges
                 || [];

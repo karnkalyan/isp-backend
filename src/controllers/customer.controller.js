@@ -1512,7 +1512,8 @@ async function createCustomer(req, res, next) {
         for (const otc of [...(Array.isArray(subscribedPackage.oneTimeCharges) ? subscribedPackage.oneTimeCharges : []), ...linkedOtc]) {
           if (otc && otc.id) otcMap.set(otc.id, otc);
         }
-        const otcList = Array.from(otcMap.values());
+        const otcList = Array.from(otcMap.values())
+          .filter(o => !createdCustomer.isRechargeable || o.isRenewal === true);
         const customPrices = subscribedPackage.addonPricesJson
           ? (typeof subscribedPackage.addonPricesJson === 'string' ? JSON.parse(subscribedPackage.addonPricesJson) : subscribedPackage.addonPricesJson)
           : {};
@@ -3507,6 +3508,7 @@ async function getCustomerById(req, res, next) {
       const isRenewalOrder = !isCancelledOrder && !isTrialOrder && Boolean(
         (firstNonTrialOrderId !== null && order.id !== firstNonTrialOrderId) ||
         (customer.isRechargeable && earliestAnyNonZeroOrderId !== null && order.id > earliestAnyNonZeroOrderId) ||
+        (customer.isRechargeable && !order.isPaid) ||
         matchesRenewPricing
       );
       const customPrices = order.packagePrice?.addonPricesJson
