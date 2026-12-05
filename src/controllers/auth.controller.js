@@ -8,6 +8,113 @@ const { renderTemplate, textToHtml } = require('../utils/templateHelper');
 const { getRequestBaseUrl } = require('../utils/requestBaseUrl');
 const { enqueueJob } = require('../utils/backgroundQueue');
 const { serializeAuthUser } = require('../utils/permissionHelper');
+const createRateLimit = require('../middlewares/rateLimit');
+
+const loginAttemptBuckets = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, b] of loginAttemptBuckets.entries()) {
+    if (b.resetAt <= now) loginAttemptBuckets.delete(k);
+  }
+}, 60000).unref?.();
+
+function checkLoginRateLimit(key, maxAttempts = 5, windowMs = 60000) {
+  const now = Date.now();
+  const cur = loginAttemptBuckets.get(key);
+  if (!cur || cur.resetAt <= now) {
+    loginAttemptBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  cur.count += 1;
+  return cur.count <= maxAttempts;
+}
+
+function ipv4ToInt(ip) {
+  const parts = String(ip || '').trim().split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const oct = Number(p);
+    if (oct < 0 || oct > 255) return null;
+    num = (num << 8) + oct;
+  }
+  return num >>> 0;
+}
+
+function isIpInCidrOrEntry(clientIp, entry) {
+  const ip = String(clientIp || '').trim().replace(/^::ffff:/i, '');
+  const rule = String(entry || '').trim().replace(/^::ffff:/i, '');
+  if (!ip || !rule) return false;
+  if (ip === rule) return true;
+
+  // Wildcard prefix e.g. 10.10.100.*
+  if (rule.includes('*')) {
+    const escaped = rule.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp(`^${escaped}$`).test(ip);
+  }
+
+  // CIDR e.g. 10.10.100.0/24
+  if (rule.includes('/')) {
+    const [netIp, prefixStr] = rule.split('/');
+    const prefix = parseInt(prefixStr, 10);
+    const ipInt = ipv4ToInt(ip);
+    const netInt = ipv4ToInt(netIp);
+    if (ipInt !== null && netInt !== null && !isNaN(prefix) && prefix >= 0 && prefix <= 32) {
+      const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+      return (ipInt & mask) === (netInt & mask);
+    }
+  }
+  return false;
+}
+
+function isIpAllowedByWhitelist(clientIp, whitelistRaw) {
+  const entries = String(whitelistRaw || '')
+    .split(/[\s,;]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (entries.length === 0) return false;
+  return entries.some(entry => isIpInCidrOrEntry(clientIp, entry));
+}
+
+async function enforceLoginSecurityPolicies(req, res, user, identifier) {
+  const clientIp = createRateLimit.getClientIp(req);
+  const ispId = user?.ispId;
+
+  const settingsRows = ispId
+    ? await prisma.iSPSettings.findMany({
+        where: {
+          ispId: Number(ispId),
+          key: { in: ['maxLoginAttempts', 'loginIpWhitelistEnabled', 'loginIpWhitelist'] }
+        }
+      }).catch(() => [])
+    : [];
+  const settingsMap = Object.fromEntries(settingsRows.map(r => [r.key, r.value]));
+
+  // 1. Per-account + per-IP 1-minute rate limit
+  const maxPerMin = Math.max(1, parseInt(settingsMap.maxLoginAttempts, 10) || 5);
+  const acctKey = `acct:${ispId || 0}:${String(identifier || user?.email || '').trim().toLowerCase()}`;
+  if (!checkLoginRateLimit(acctKey, maxPerMin, 60000)) {
+    res.status(429).json({
+      error: `Too many login attempts (${maxPerMin}/min limit). Please wait 1 minute and try again.`
+    });
+    return false;
+  }
+
+  // 2. IP / Network Whitelist (disabled by default -> allow all; when enabled -> allow whitelisted IPs/CIDRs only)
+  const whitelistEnabled = String(settingsMap.loginIpWhitelistEnabled || 'false').toLowerCase() === 'true';
+  if (whitelistEnabled) {
+    if (!isIpAllowedByWhitelist(clientIp, settingsMap.loginIpWhitelist)) {
+      console.warn(`[AUTH SECURITY] Blocked login from non-whitelisted IP ${clientIp} for ${user?.email}`);
+      res.status(403).json({
+        error: `Access denied: Your IP (${clientIp || 'unknown'}) is not in the allowed login IP/Network whitelist.`
+      });
+      return false;
+    }
+  }
+
+  return true;
+}
 
 // --- CONFIGURATION ---
 const ACCESS_SECRET = process.env.ACCESS_SECRET || 'IspMainAdminPanel123@!23';
@@ -144,6 +251,9 @@ async function login(req, res) {
   const user = await findUserByLoginIdentifier(email);
   if (!user) return res.status(401).json({ error: 'Invalid credentials.' });
 
+  const securityAllowed = await enforceLoginSecurityPolicies(req, res, user, email);
+  if (!securityAllowed) return;
+
   const userStatus = String(user.status || '').toLowerCase();
   if (userStatus === 'inactive' || userStatus === 'disabled') {
     return res.status(403).json({ error: 'Your account is inactive or disabled. Please contact your administrator.' });
@@ -182,6 +292,9 @@ async function googleLogin(req, res) {
     if (!user || user.isDeleted) {
       return res.status(403).json({ error: 'No account is associated with this Google email.' });
     }
+
+    const securityAllowed = await enforceLoginSecurityPolicies(req, res, user, email);
+    if (!securityAllowed) return;
 
     // Optional: Update user's name if changed
     if (payload.name && user.name !== payload.name) {

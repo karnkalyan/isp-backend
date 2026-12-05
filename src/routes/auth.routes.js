@@ -3,6 +3,21 @@ const express           = require('express');
 const multer            = require('multer');
 const path              = require('path');
 const { login, refresh, logout, googleLogin, forgotPassword, resetPassword, me, switchBranch, switchUser, updateMyProfile, changeMyPassword } = require('../controllers/auth.controller');
+const createRateLimit = require('../middlewares/rateLimit');
+
+const loginIpLimiter = createRateLimit({
+  windowMs: 60 * 1000,
+  max: 10,
+  keyGenerator: (req) => `login_ip:${createRateLimit.getClientIp(req)}`,
+  message: 'Too many login attempts from this IP. Please wait 1 minute and try again.'
+});
+
+const resetIpLimiter = createRateLimit({
+  windowMs: 60 * 1000,
+  max: 5,
+  keyGenerator: (req) => `reset_ip:${createRateLimit.getClientIp(req)}`,
+  message: 'Too many password reset requests. Please wait 1 minute and try again.'
+});
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, path.resolve(__dirname, '../../uploads')),
@@ -15,12 +30,12 @@ module.exports = (prisma) => {
   const isAuthenticated = require('../middlewares/isAuthenticated')(prisma);
 
   // Public routes (no auth required)
-  router.post('/login',   login);
+  router.post('/login',   loginIpLimiter, login);
   router.post('/refresh', refresh);
   router.post('/logout',  logout);
-  router.post('/google', googleLogin);
-  router.post('/forgot-password', forgotPassword);
-  router.post('/reset-password', resetPassword);
+  router.post('/google', loginIpLimiter, googleLogin);
+  router.post('/forgot-password', resetIpLimiter, forgotPassword);
+  router.post('/reset-password', resetIpLimiter, resetPassword);
 
   // Protected routes (auth required)
   router.get('/me', isAuthenticated, me);
