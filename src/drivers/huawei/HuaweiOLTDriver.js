@@ -910,6 +910,153 @@ class HuaweiOLTDriver {
         const match = text.match(regex);
         return match ? match[1].trim() : "N/A";
     }
+
+    _parseBandwidthKbps(value) {
+        if (!value) return 102400;
+        const raw = String(value).trim().toLowerCase();
+        const num = parseFloat(raw);
+        if (isNaN(num) || num <= 0) return 102400;
+        if (raw.includes('g')) return Math.round(num * 1000000);
+        if (raw.includes('m') || num < 1000) return Math.round(num * 1000);
+        return Math.round(num);
+    }
+
+    async createVlan({ vlanId, name, description, vlanType = 'smart' }) {
+        const id = Number(vlanId);
+        if (!id || id < 1 || id > 4094) throw new Error('Invalid VLAN ID');
+        const mode = ['smart', 'mux', 'super', 'standard'].includes(String(vlanType).toLowerCase())
+            ? (String(vlanType).toLowerCase() === 'standard' ? 'smart' : String(vlanType).toLowerCase())
+            : 'smart';
+        const desc = String(description || name || `VLAN_${id}`).replace(/"/g, '').trim();
+
+        return this.runSession(async (send) => {
+            const out1 = await send(`vlan ${id} ${mode}`);
+            let out2 = '';
+            if (desc) {
+                out2 = await send(`vlan desc ${id} description "${desc}"`).catch(() => '');
+            }
+            return { success: true, output: `${out1}\n${out2}`.trim() };
+        });
+    }
+
+    async deleteVlan(vlanId) {
+        const id = Number(vlanId);
+        if (!id || id < 1 || id > 4094) throw new Error('Invalid VLAN ID');
+        return this.runSession(async (send) => {
+            const out = await send(`undo vlan ${id}`);
+            return { success: true, output: out };
+        });
+    }
+
+    async getVlans() {
+        return this.runSession(async (send) => {
+            const raw = await send('display vlan all');
+            const descRaw = await send('display current-configuration | include vlan desc').catch(() => '');
+            const descMap = new Map();
+            for (const line of String(descRaw || '').replace(/\r/g, '').split('\n')) {
+                const dm = line.match(/vlan\s+desc\s+(\d+)\s+description\s+"?([^"\r\n]+)"?/i);
+                if (dm) descMap.set(Number(dm[1]), dm[2].trim());
+            }
+
+            const vlans = [];
+            const seen = new Set();
+            const lines = String(raw || '').replace(/\r/g, '').replace(/---- More.*?\n/g, '').split('\n');
+            for (const line of lines) {
+                const m = line.match(/^\s*(\d{1,4})\s+(smart|mux|super|standard|common)\s+(\S+)/i);
+                if (!m) continue;
+                const vlanId = Number(m[1]);
+                if (vlanId < 1 || vlanId > 4094 || seen.has(vlanId)) continue;
+                seen.add(vlanId);
+                const desc = descMap.get(vlanId) || '';
+                vlans.push({
+                    vlanId,
+                    name: desc || `VLAN ${vlanId}`,
+                    description: desc,
+                    vlanType: m[2].toLowerCase(),
+                    status: 'active'
+                });
+            }
+            return vlans;
+        });
+    }
+
+    async createProfile(profile) {
+        const profileId = Number(profile.profileId);
+        const name = String(profile.name || `Profile_${profileId}`).replace(/"/g, '').trim();
+        const type = String(profile.type || 'line').toLowerCase();
+        if (!profileId || isNaN(profileId)) throw new Error('Numeric Profile ID is required for Huawei OLT');
+
+        return this.runSession(async (send) => {
+            const outputs = [];
+            if (type === 'line') {
+                const maxKbps = this._parseBandwidthKbps(profile.upstreamBandwidth || profile.downstreamBandwidth);
+                const dbaRes = await send(`dba-profile add profile-id ${profileId} profile-name "DBA-${name}" type4 max ${maxKbps}`).catch((e) => e.message);
+                outputs.push(dbaRes);
+                outputs.push(await send(`ont-lineprofile gpon profile-id ${profileId} profile-name "${name}"`));
+                outputs.push(await send(`tcont 1 dba-profile-id ${profileId}`).catch(() => ''));
+                outputs.push(await send(`gem add 1 eth tcont 1`).catch(() => ''));
+                const vlans = Array.isArray(profile.vlans) ? profile.vlans : [];
+                let mapIdx = 0;
+                for (const v of vlans) {
+                    const vid = Number(v);
+                    if (vid >= 1 && vid <= 4094) {
+                        outputs.push(await send(`gem mapping 1 ${mapIdx} vlan ${vid}`).catch(() => ''));
+                        mapIdx++;
+                    }
+                }
+                outputs.push(await send('commit'));
+                outputs.push(await send('quit'));
+            } else {
+                outputs.push(await send(`ont-srvprofile gpon profile-id ${profileId} profile-name "${name}"`));
+                outputs.push(await send('ont-port eth adaptive 4 pots adaptive 2').catch(() => ''));
+                outputs.push(await send('commit'));
+                outputs.push(await send('quit'));
+            }
+            return { success: true, output: outputs.filter(Boolean).join('\n') };
+        });
+    }
+
+    async deleteProfile({ profileId, type }) {
+        const id = Number(profileId);
+        if (!id || isNaN(id)) throw new Error('Numeric Profile ID is required for Huawei OLT');
+        const cmd = String(type || 'line').toLowerCase() === 'service'
+            ? `undo ont-srvprofile gpon profile-id ${id}`
+            : `undo ont-lineprofile gpon profile-id ${id}`;
+        return this.runSession(async (send) => {
+            const out = await send(cmd);
+            return { success: true, output: out };
+        });
+    }
+
+    async getProfiles() {
+        return this.runSession(async (send) => {
+            const profiles = [];
+            const parseProfileTable = (raw, type) => {
+                const lines = String(raw || '').replace(/\r/g, '').replace(/---- More.*?\n/g, '').split('\n');
+                for (const line of lines) {
+                    const m = line.match(/^\s*(\d+)\s+(\S+(?:\s+\S+)*?)\s+\d+\s*$/);
+                    if (!m) continue;
+                    const profileId = String(m[1]).trim();
+                    const name = String(m[2]).trim();
+                    if (!profileId || !name || /^profile/i.test(profileId)) continue;
+                    profiles.push({
+                        profileId,
+                        name,
+                        type,
+                        description: `Synced from Huawei OLT (${type})`
+                    });
+                }
+            };
+
+            const lineRaw = await send('display ont-lineprofile gpon all').catch(() => '');
+            parseProfileTable(lineRaw, 'line');
+
+            const srvRaw = await send('display ont-srvprofile gpon all').catch(() => '');
+            parseProfileTable(srvRaw, 'service');
+
+            return profiles;
+        });
+    }
 }
 
 module.exports = HuaweiOLTDriver;

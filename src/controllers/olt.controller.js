@@ -3713,9 +3713,38 @@ async function createOltVlan(req, res, next) {
       }
     });
 
+    let oltSynced = false;
+    let oltSyncMessage = 'OLT SSH/Telnet not configured';
+    if (olt.sshHost && req.body?.pushToOlt !== false) {
+      let driver;
+      try {
+        driver = getDriver(olt);
+        if (typeof driver.createVlan === 'function') {
+          await driver.connect();
+          await driver.createVlan({
+            vlanId: vlan.vlanId,
+            name: vlan.name,
+            description: vlan.description,
+            vlanType: vlan.vlanType
+          });
+          oltSynced = true;
+          oltSyncMessage = `VLAN ${vlan.vlanId} pushed to live OLT`;
+        } else {
+          oltSyncMessage = `Driver ${olt.vendor} does not support VLAN push`;
+        }
+      } catch (pushErr) {
+        console.warn(`[OLT VLAN PUSH] Failed for OLT ${olt.id}:`, pushErr.message);
+        oltSyncMessage = `Saved in DB, but OLT push failed: ${pushErr.message}`;
+      } finally {
+        try { driver?.ssh?.close?.(); } catch {}
+      }
+    }
+
     return res.status(201).json({
       success: true,
-      message: `VLAN ${vlanId} created successfully`,
+      oltSynced,
+      oltSyncMessage,
+      message: oltSynced ? `VLAN ${vlanId} created & pushed to OLT` : `VLAN ${vlanId} created in DB (${oltSyncMessage})`,
       data: {
         id: vlan.id.toString(),
         vlanId: vlan.vlanId,
@@ -3870,7 +3899,8 @@ async function deleteOltVlan(req, res, next) {
         olt: {
           ispId: req.ispId
         }
-      }
+      },
+      include: { olt: true }
     });
 
     if (!vlan) {
@@ -3882,9 +3912,30 @@ async function deleteOltVlan(req, res, next) {
       where: { id: vlan.id }
     });
 
+    let oltSynced = false;
+    let oltSyncMessage = null;
+    if (vlan.olt?.sshHost && req.query?.pushToOlt !== 'false') {
+      let driver;
+      try {
+        driver = getDriver(vlan.olt);
+        if (typeof driver.deleteVlan === 'function') {
+          await driver.connect();
+          await driver.deleteVlan(vlan.vlanId);
+          oltSynced = true;
+          oltSyncMessage = `VLAN ${vlan.vlanId} removed from live OLT`;
+        }
+      } catch (pushErr) {
+        oltSyncMessage = `Deleted from DB, OLT delete skipped: ${pushErr.message}`;
+      } finally {
+        try { driver?.ssh?.close?.(); } catch {}
+      }
+    }
+
     return res.json({
       success: true,
-      message: `VLAN ${vlan.vlanId} deleted successfully`
+      oltSynced,
+      oltSyncMessage,
+      message: oltSynced ? `VLAN ${vlan.vlanId} deleted from DB & OLT` : `VLAN ${vlan.vlanId} deleted successfully`
     });
   } catch (err) {
     console.error("deleteOltVlan error:", err);
@@ -4043,9 +4094,41 @@ async function createOltProfile(req, res, next) {
       data: profileData
     });
 
+    let oltSynced = false;
+    let oltSyncMessage = 'OLT SSH/Telnet not configured';
+    if (olt.sshHost && req.body?.pushToOlt !== false) {
+      let driver;
+      try {
+        driver = getDriver(olt);
+        if (typeof driver.createProfile === 'function') {
+          await driver.connect();
+          await driver.createProfile({
+            profileId: profile.profileId,
+            name: profile.name,
+            type: profile.type,
+            upstreamBandwidth: profile.upstreamBandwidth,
+            downstreamBandwidth: profile.downstreamBandwidth,
+            tcontType: profile.tcontType,
+            vlans: Array.isArray(vlans) ? vlans : []
+          });
+          oltSynced = true;
+          oltSyncMessage = `Profile '${profile.name}' pushed to live OLT`;
+        } else {
+          oltSyncMessage = `Driver ${olt.vendor} does not support profile push`;
+        }
+      } catch (pushErr) {
+        console.warn(`[OLT PROFILE PUSH] Failed for OLT ${olt.id}:`, pushErr.message);
+        oltSyncMessage = `Saved in DB, but OLT push failed: ${pushErr.message}`;
+      } finally {
+        try { driver?.ssh?.close?.(); } catch {}
+      }
+    }
+
     return res.status(201).json({
       success: true,
-      message: `Profile '${name}' created successfully`,
+      oltSynced,
+      oltSyncMessage,
+      message: oltSynced ? `Profile '${name}' created & pushed to OLT` : `Profile '${name}' created in DB (${oltSyncMessage})`,
       data: {
         id: profile.id.toString(),
         profileId: profile.profileId,
@@ -4207,7 +4290,8 @@ async function deleteOltProfile(req, res, next) {
         olt: {
           ispId: req.ispId
         }
-      }
+      },
+      include: { olt: true }
     });
 
     if (!profile) {
@@ -4219,9 +4303,34 @@ async function deleteOltProfile(req, res, next) {
       where: { id: profile.id }
     });
 
+    let oltSynced = false;
+    let oltSyncMessage = null;
+    if (profile.olt?.sshHost && req.query?.pushToOlt !== 'false') {
+      let driver;
+      try {
+        driver = getDriver(profile.olt);
+        if (typeof driver.deleteProfile === 'function') {
+          await driver.connect();
+          await driver.deleteProfile({
+            profileId: profile.profileId,
+            name: profile.name,
+            type: profile.type
+          });
+          oltSynced = true;
+          oltSyncMessage = `Profile '${profile.name}' removed from live OLT`;
+        }
+      } catch (pushErr) {
+        oltSyncMessage = `Deleted from DB, OLT delete skipped: ${pushErr.message}`;
+      } finally {
+        try { driver?.ssh?.close?.(); } catch {}
+      }
+    }
+
     return res.json({
       success: true,
-      message: `Profile '${profile.name}' deleted successfully`
+      oltSynced,
+      oltSyncMessage,
+      message: oltSynced ? `Profile '${profile.name}' deleted from DB & OLT` : `Profile '${profile.name}' deleted successfully`
     });
   } catch (err) {
     console.error("deleteOltProfile error:", err);
@@ -4549,6 +4658,151 @@ async function syncOntsViaSnmp(req, res, next) {
   }
 }
 
+async function syncVlansFromOlt(req, res, next) {
+  let driver;
+  try {
+    const oltId = parseInt(req.params.id);
+    if (isNaN(oltId)) return res.status(400).json({ error: "Invalid OLT ID" });
+
+    const olt = await req.prisma.oLT.findFirst({
+      where: { id: oltId, ispId: req.ispId, isDeleted: false }
+    });
+    if (!olt) return res.status(404).json({ error: "OLT not found" });
+
+    driver = getDriver(olt);
+    if (typeof driver.getVlans !== 'function') {
+      return res.status(400).json({ error: `VLAN sync is not supported for vendor ${olt.vendor}` });
+    }
+    await driver.connect();
+    const liveVlans = await driver.getVlans();
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    for (const v of (liveVlans || [])) {
+      const existing = await req.prisma.oLTVLAN.findFirst({
+        where: { oltId, vlanId: Number(v.vlanId) }
+      });
+      if (existing) {
+        await req.prisma.oLTVLAN.update({
+          where: { id: existing.id },
+          data: {
+            name: v.name || existing.name,
+            description: v.description || existing.description,
+            vlanType: v.vlanType || existing.vlanType,
+            status: 'active'
+          }
+        });
+        updatedCount++;
+      } else {
+        await req.prisma.oLTVLAN.create({
+          data: {
+            oltId,
+            vlanId: Number(v.vlanId),
+            name: v.name || `VLAN ${v.vlanId}`,
+            description: v.description || '',
+            vlanType: v.vlanType || 'standard',
+            priority: 0,
+            status: 'active'
+          }
+        });
+        createdCount++;
+      }
+    }
+
+    const allVlans = await req.prisma.oLTVLAN.findMany({
+      where: { oltId },
+      orderBy: { vlanId: 'asc' }
+    });
+    return res.json({
+      success: true,
+      syncedCount: (liveVlans || []).length,
+      createdCount,
+      updatedCount,
+      data: allVlans.map(v => ({ ...v, id: v.id.toString() }))
+    });
+  } catch (err) {
+    console.error("syncVlansFromOlt error:", err);
+    return next(err);
+  } finally {
+    try { driver?.ssh?.close?.(); } catch {}
+  }
+}
+
+async function syncProfilesFromOlt(req, res, next) {
+  let driver;
+  try {
+    const oltId = parseInt(req.params.id);
+    if (isNaN(oltId)) return res.status(400).json({ error: "Invalid OLT ID" });
+
+    const olt = await req.prisma.oLT.findFirst({
+      where: { id: oltId, ispId: req.ispId, isDeleted: false }
+    });
+    if (!olt) return res.status(404).json({ error: "OLT not found" });
+
+    driver = getDriver(olt);
+    if (typeof driver.getProfiles !== 'function') {
+      return res.status(400).json({ error: `Profile sync is not supported for vendor ${olt.vendor}` });
+    }
+    await driver.connect();
+    const liveProfiles = await driver.getProfiles();
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    for (const p of (liveProfiles || [])) {
+      const pid = String(p.profileId || p.name).trim();
+      const pname = String(p.name || pid).trim();
+      const ptype = p.type === 'service' ? 'service' : 'line';
+      const existing = await req.prisma.oLTProfile.findFirst({
+        where: { oltId, type: ptype, OR: [{ profileId: pid }, { name: pname }] }
+      });
+      if (existing) {
+        await req.prisma.oLTProfile.update({
+          where: { id: existing.id },
+          data: {
+            name: pname,
+            description: p.description || existing.description,
+            ...(p.upstreamBandwidth ? { upstreamBandwidth: String(p.upstreamBandwidth) } : {})
+          }
+        });
+        updatedCount++;
+      } else {
+        await req.prisma.oLTProfile.create({
+          data: {
+            oltId,
+            profileId: pid,
+            name: pname,
+            type: ptype,
+            description: p.description || ''
+          }
+        });
+        createdCount++;
+      }
+    }
+
+    const allProfiles = await req.prisma.oLTProfile.findMany({
+      where: { oltId },
+      orderBy: [{ type: 'asc' }, { profileId: 'asc' }]
+    });
+    return res.json({
+      success: true,
+      syncedCount: (liveProfiles || []).length,
+      createdCount,
+      updatedCount,
+      data: allProfiles.map(pr => ({
+        ...pr,
+        id: pr.id.toString(),
+        services: pr.services ? JSON.parse(pr.services) : [],
+        vlans: pr.vlans ? JSON.parse(pr.vlans) : []
+      }))
+    });
+  } catch (err) {
+    console.error("syncProfilesFromOlt error:", err);
+    return next(err);
+  } finally {
+    try { driver?.ssh?.close?.(); } catch {}
+  }
+}
+
 module.exports = {
   testSnmpConnection,
   getOltSnmpInfo,
@@ -4577,10 +4831,12 @@ module.exports = {
   createOltVlan,
   updateOltVlan,
   deleteOltVlan,
+  syncVlansFromOlt,
   getOltProfiles,
   createOltProfile,
   updateOltProfile,
   deleteOltProfile,
+  syncProfilesFromOlt,
   getAvailablePorts,
   getActiveSessions,
   getOltLoadFiles,

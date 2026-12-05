@@ -28,10 +28,12 @@ const {
   createOltVlan,
   updateOltVlan,
   deleteOltVlan,
+  syncVlansFromOlt,
   getOltProfiles,
   createOltProfile,
   updateOltProfile,
   deleteOltProfile,
+  syncProfilesFromOlt,
   getAvailablePorts,
   getOltLoadFiles,
   createOltLoadFile,
@@ -86,12 +88,14 @@ module.exports = (prisma) => {
 
 
   router.get('/:id/vlans', checkPermission('olt_read'), getOltVlans);
+  router.post('/:id/vlans/sync', checkPermission('olt_update'), syncVlansFromOlt);
   router.post('/:id/vlans', checkPermission('olt_update'), createOltVlan);
   router.put('/:id/vlans/:vlanId', checkPermission('olt_update'), updateOltVlan);
   router.delete('/:id/vlans/:vlanId', checkPermission('olt_update'), deleteOltVlan);
 
   // Profile Management Routes
   router.get('/:id/profiles', checkPermission('olt_read'), getOltProfiles);
+  router.post('/:id/profiles/sync', checkPermission('olt_update'), syncProfilesFromOlt);
   router.post('/:id/profiles', checkPermission('olt_update'), createOltProfile);
   router.put('/:id/profiles/:profileId', checkPermission('olt_update'), updateOltProfile);
   router.delete('/:id/profiles/:profileId', checkPermission('olt_update'), deleteOltProfile);

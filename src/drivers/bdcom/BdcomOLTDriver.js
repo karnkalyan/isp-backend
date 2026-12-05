@@ -1146,6 +1146,171 @@ class BdcomOLTDriver {
         const match = String(text || '').match(regex);
         return match ? match[1].trim() : "N/A";
     }
+
+    _parseBandwidthKbps(value) {
+        if (!value) return 102400;
+        const raw = String(value).trim().toLowerCase();
+        const num = parseFloat(raw);
+        if (isNaN(num) || num <= 0) return 102400;
+        if (raw.includes('g')) return Math.round(num * 1000000);
+        if (raw.includes('m') || num < 1000) return Math.round(num * 1000);
+        return Math.round(num);
+    }
+
+    async createVlan({ vlanId, name }) {
+        const id = Number(vlanId);
+        if (!id || id < 1 || id > 4094) throw new Error('Invalid VLAN ID');
+        const safeName = String(name || `VLAN_${id}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+
+        return this.runSession(async (send) => {
+            const outputs = [];
+            outputs.push(await send(`vlan ${id}`));
+            if (safeName) {
+                outputs.push(await send(`name ${safeName}`).catch(() => ''));
+            }
+            outputs.push(await send('exit').catch(() => ''));
+            return { success: true, output: outputs.filter(Boolean).join('\n') };
+        });
+    }
+
+    async deleteVlan(vlanId) {
+        const id = Number(vlanId);
+        if (!id || id < 1 || id > 4094) throw new Error('Invalid VLAN ID');
+        return this.runSession(async (send) => {
+            const out = await send(`no vlan ${id}`);
+            return { success: true, output: out };
+        });
+    }
+
+    async getVlans() {
+        return this.runSession(async (send) => {
+            const raw = await send('show vlan');
+            const vlans = [];
+            const seen = new Set();
+            const lines = String(raw || '').replace(/\r/g, '').split('\n');
+            for (const line of lines) {
+                const m = line.match(/^\s*(\d{1,4})\s+(\S+)\s+(Static|Dynamic|Active|Inactive)/i);
+                if (!m) continue;
+                const vlanId = Number(m[1]);
+                if (vlanId < 1 || vlanId > 4094 || seen.has(vlanId)) continue;
+                seen.add(vlanId);
+                vlans.push({
+                    vlanId,
+                    name: m[2].trim(),
+                    description: `Synced from BDCOM OLT (${m[3]})`,
+                    vlanType: 'standard',
+                    status: 'active'
+                });
+            }
+            return vlans;
+        });
+    }
+
+    async createProfile(profile) {
+        const boardType = await this.serviceBoardType();
+        const profileId = String(profile.profileId || '').trim();
+        const safeName = String(profile.name || `Profile_${profileId}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+        const type = String(profile.type || 'line').toLowerCase();
+
+        return this.runSession(async (send) => {
+            const outputs = [];
+            if (boardType === 'gpon') {
+                if (type === 'line') {
+                    const maxKbps = this._parseBandwidthKbps(profile.upstreamBandwidth || profile.downstreamBandwidth);
+                    outputs.push(await send(`gpon profile dba ${profileId}`).catch(() => ''));
+                    outputs.push(await send(`bandwidth maximum ${maxKbps}`).catch(() => ''));
+                    outputs.push(await send('exit').catch(() => ''));
+
+                    outputs.push(await send(`gpon profile line ${profileId}`));
+                    outputs.push(await send(`tcont 1 dba-profile ${profileId}`).catch(() => ''));
+                    outputs.push(await send(`gemport 1 tcont 1`).catch(() => ''));
+                    outputs.push(await send('exit').catch(() => ''));
+
+                    const vlans = Array.isArray(profile.vlans) ? profile.vlans : [];
+                    if (vlans.length > 0 && Number(vlans[0]) > 0) {
+                        outputs.push(await send(`gpon profile onu-vlan ${safeName}`).catch(() => ''));
+                        outputs.push(await send(`gpon-profile vlan mode tag`).catch(() => ''));
+                        outputs.push(await send(`gpon-profile vlan pvid ${Number(vlans[0])}`).catch(() => ''));
+                        outputs.push(await send('exit').catch(() => ''));
+                    }
+                } else {
+                    outputs.push(await send(`gpon profile srv ${profileId}`));
+                    outputs.push(await send('rx-capability 1 tx-capability 1').catch(() => ''));
+                    outputs.push(await send('exit').catch(() => ''));
+                }
+            } else {
+                // EPON
+                if (type === 'line') {
+                    outputs.push(await send(`epon onu-config-template ${safeName}`).catch(() => ''));
+                    outputs.push(await send('exit').catch(() => ''));
+                } else {
+                    outputs.push(await send(`epon sla-profile ${safeName}`).catch(() => ''));
+                    outputs.push(await send('exit').catch(() => ''));
+                }
+            }
+            return { success: true, output: outputs.filter(Boolean).join('\n') };
+        });
+    }
+
+    async deleteProfile({ profileId, name, type }) {
+        const boardType = await this.serviceBoardType();
+        const safeName = String(name || profileId).replace(/[^a-zA-Z0-9_-]/g, '_');
+        return this.runSession(async (send) => {
+            if (boardType === 'gpon') {
+                const cmd = String(type || 'line').toLowerCase() === 'service'
+                    ? `no gpon profile srv ${profileId}`
+                    : `no gpon profile line ${profileId}`;
+                const out = await send(cmd);
+                return { success: true, output: out };
+            }
+            const cmd = String(type || 'line').toLowerCase() === 'service'
+                ? `no epon sla-profile ${safeName}`
+                : `no epon onu-config-template ${safeName}`;
+            const out = await send(cmd);
+            return { success: true, output: out };
+        });
+    }
+
+    async getProfiles() {
+        const boardType = await this.serviceBoardType();
+        return this.runSession(async (send) => {
+            const profiles = [];
+            const seen = new Set();
+            const addProfile = (p) => {
+                const key = `${p.type}:${p.profileId}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+                profiles.push(p);
+            };
+
+            if (boardType === 'gpon') {
+                const lineRaw = await send('show profile line').catch(() => '');
+                for (const line of String(lineRaw || '').replace(/\r/g, '').split('\n')) {
+                    const m = line.match(/^\s*(\d+)\s+(\S+)/);
+                    if (m) addProfile({ profileId: m[1], name: m[2], type: 'line', description: 'Synced from BDCOM GPON Line Profile' });
+                }
+                const srvRaw = await send('show profile srv').catch(() => '');
+                for (const line of String(srvRaw || '').replace(/\r/g, '').split('\n')) {
+                    const m = line.match(/^\s*(\d+)\s+(\S+)/);
+                    if (m) addProfile({ profileId: m[1], name: m[2], type: 'service', description: 'Synced from BDCOM GPON Service Profile' });
+                }
+                const onuVlanRaw = await send('show gpon profile onu-vlan').catch(() => '');
+                for (const line of String(onuVlanRaw || '').replace(/\r/g, '').split('\n')) {
+                    const m = line.match(/gpon\s+profile\s+onu-vlan\s+(\S+)/i);
+                    if (m) addProfile({ profileId: m[1], name: m[1], type: 'service', description: 'Synced from BDCOM ONU-VLAN Profile' });
+                }
+            } else {
+                const runRaw = await send('show running-config').catch(() => '');
+                for (const line of String(runRaw || '').replace(/\r/g, '').split('\n')) {
+                    const m1 = line.match(/^epon\s+onu-config-template\s+(\S+)/i);
+                    if (m1) addProfile({ profileId: m1[1], name: m1[1], type: 'line', description: 'Synced from BDCOM EPON Template' });
+                    const m2 = line.match(/^epon\s+sla-profile\s+(\S+)/i);
+                    if (m2) addProfile({ profileId: m2[1], name: m2[1], type: 'service', description: 'Synced from BDCOM EPON SLA Profile' });
+                }
+            }
+            return profiles;
+        });
+    }
 }
 
 module.exports = BdcomOLTDriver;
