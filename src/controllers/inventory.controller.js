@@ -70,18 +70,26 @@ async function listInventoryItems(req, res, next) {
                 }
 
                 const { getAllSubBranchIds } = require('../utils/branchHelper');
-                const allSubBranchIds = await getAllSubBranchIds(req.prisma, requestedBranchId);
+                const [reqBranchRow, allSubBranchIds] = await Promise.all([
+                    req.prisma.branch.findUnique({ where: { id: requestedBranchId }, select: { id: true, parentId: true } }).catch(() => null),
+                    getAllSubBranchIds(req.prisma, requestedBranchId)
+                ]);
+                const scopeBranchIds = Array.from(new Set([
+                    requestedBranchId,
+                    ...(reqBranchRow?.parentId ? [Number(reqBranchRow.parentId)] : []),
+                    ...allSubBranchIds
+                ].filter(Boolean)));
                 if (forProvisioning === 'true' && !branchFilter) {
                     where.AND = [
                         ...(where.AND || []),
                         {
                             OR: [
-                                { branchId: { in: allSubBranchIds } },
+                                { branchId: { in: scopeBranchIds } },
                                 {
                                     user: {
                                         OR: [
-                                            { branchId: { in: allSubBranchIds } },
-                                            { userBranches: { some: { branchId: { in: allSubBranchIds } } } }
+                                            { branchId: { in: scopeBranchIds } },
+                                            { userBranches: { some: { branchId: { in: scopeBranchIds } } } }
                                         ]
                                     }
                                 }

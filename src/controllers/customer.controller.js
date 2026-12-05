@@ -1335,25 +1335,63 @@ async function createCustomer(req, res, next) {
 
             let inventoryItem = null;
             if (device.inventoryItemId) {
-              inventoryItem = await tx.InventoryItem.findFirst({
-                where: {
-                  id: Number(device.inventoryItemId),
-                  ispId: req.ispId,
-                  OR: [
-                    { status: 'ASSIGNED_TO_USER', userId: req.user.id },
-                    { customerId: createdCustomer.id }
-                  ]
-                },
+              const candidateItem = await tx.InventoryItem.findFirst({
+                where: { id: Number(device.inventoryItemId), ispId: req.ispId }
               });
+              if (!candidateItem) {
+                throw Object.assign(new Error('Selected inventory device was not found.'), { statusCode: 400 });
+              }
+              if (candidateItem.customerId && candidateItem.customerId !== createdCustomer.id) {
+                throw Object.assign(new Error('Selected inventory device is already assigned to another customer.'), { statusCode: 400 });
+              }
 
-              if (!inventoryItem) {
-                const anyItem = await tx.InventoryItem.findFirst({
-                  where: { id: Number(device.inventoryItemId), ispId: req.ispId }
-                });
-                if (anyItem) {
-                  inventoryItem = anyItem;
+              const reqBranchFilter = await getBranchFilter(req);
+              if (reqBranchFilter) {
+                // Branch-scoped / non-global user: must be assigned to this user
+                if (!(candidateItem.status === 'ASSIGNED_TO_USER' && Number(candidateItem.userId) === Number(req.user.id)) && candidateItem.customerId !== createdCustomer.id) {
+                  throw Object.assign(new Error('You can only assign devices currently assigned to your user.'), { statusCode: 403 });
+                }
+              } else {
+                // Global / Admin user: if customer belongs to an org or branch, device must belong to that org, branch, or any staff of that branch/org.
+                // If customer is central (no branchId & no subBranchId), global role can assign any available central device without branch validation.
+                const targetCustomerBranchId = createdCustomer.subBranchId || createdCustomer.branchId || null;
+                if (targetCustomerBranchId) {
+                  const [branchRow, subIds] = await Promise.all([
+                    tx.branch.findUnique({ where: { id: Number(targetCustomerBranchId) }, select: { id: true, parentId: true } }).catch(() => null),
+                    getAllSubBranchIds(tx, Number(targetCustomerBranchId)).catch(() => [Number(targetCustomerBranchId)])
+                  ]);
+                  const scopeIds = Array.from(new Set([
+                    Number(targetCustomerBranchId),
+                    ...(createdCustomer.branchId ? [Number(createdCustomer.branchId)] : []),
+                    ...(createdCustomer.subBranchId ? [Number(createdCustomer.subBranchId)] : []),
+                    ...(branchRow?.parentId ? [Number(branchRow.parentId)] : []),
+                    ...subIds
+                  ].filter(Boolean)));
+
+                  let belongsToScope = Boolean(candidateItem.branchId && scopeIds.includes(Number(candidateItem.branchId)));
+                  if (!belongsToScope && candidateItem.userId) {
+                    const holder = await tx.user.findUnique({
+                      where: { id: Number(candidateItem.userId) },
+                      select: { branchId: true, userBranches: { select: { branchId: true } } }
+                    }).catch(() => null);
+                    if (holder) {
+                      const holderBranches = [
+                        ...(holder.branchId ? [Number(holder.branchId)] : []),
+                        ...(holder.userBranches || []).map(ub => Number(ub.branchId))
+                      ];
+                      belongsToScope = holderBranches.some(b => scopeIds.includes(b));
+                    }
+                  }
+                  if (!belongsToScope) {
+                    throw Object.assign(
+                      new Error("Selected device does not belong to the customer's organization, branch, or branch staff."),
+                      { statusCode: 400 }
+                    );
+                  }
                 }
               }
+
+              inventoryItem = candidateItem;
             }
 
             if (inventoryItem) {
