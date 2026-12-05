@@ -27,7 +27,7 @@ function formatEponMacAddress(value) {
 
 async function listInventoryItems(req, res, next) {
     try {
-        const { type, status, branchId, userId, customerId, serialNumber, search, forProvisioning, itemGroup } = req.query;
+        const { type, status, statusFilter, branchId, userId, customerId, serialNumber, search, forProvisioning, itemGroup, page, limit } = req.query;
         const ispId = req.ispId;
         const normalizedType = normalizeInventoryType(type);
 
@@ -144,13 +144,57 @@ async function listInventoryItems(req, res, next) {
             ];
         }
 
+        const baseWhereWithoutStatusFilter = { ...where };
+        if (statusFilter && statusFilter !== 'all') {
+            if (statusFilter === 'customer_assigned') {
+                where.AND = [
+                    ...(where.AND || []),
+                    { OR: [{ customerId: { not: null } }, { status: { in: ['ASSIGNED_TO_CUSTOMER', 'INSTALLED_AT_CUSTOMER'] } }] }
+                ];
+            } else if (statusFilter === 'user_assigned') {
+                where.AND = [
+                    ...(where.AND || []),
+                    { OR: [{ userId: { not: null } }, { status: { in: ['ASSIGNED_TO_USER', 'ASSIGNED_TO_ROLE'] } }] }
+                ];
+            } else if (statusFilter === 'unassigned') {
+                where.AND = [
+                    ...(where.AND || []),
+                    { customerId: null, userId: null, assignedRoleId: null, status: { in: ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'RETURNED'] } }
+                ];
+            }
+        }
 
         const includeLogsFlag = req.query.includeLogs === 'true';
+        const hasPagination = page !== undefined || limit !== undefined;
+        const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+        const parsedLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 25));
 
-        const items = await req.prisma.InventoryItem.findMany({
-            where,
-            orderBy: { updatedAt: 'desc' }
-        });
+        let items = [];
+        let total = 0;
+        let statusGroups = [];
+
+        if (hasPagination) {
+            [items, total, statusGroups] = await Promise.all([
+                req.prisma.InventoryItem.findMany({
+                    where,
+                    orderBy: { updatedAt: 'desc' },
+                    skip: (parsedPage - 1) * parsedLimit,
+                    take: parsedLimit
+                }),
+                req.prisma.InventoryItem.count({ where }),
+                req.prisma.InventoryItem.groupBy({
+                    by: ['status'],
+                    where: baseWhereWithoutStatusFilter,
+                    _count: { _all: true }
+                }).catch(() => [])
+            ]);
+        } else {
+            items = await req.prisma.InventoryItem.findMany({
+                where,
+                orderBy: { updatedAt: 'desc' },
+                ...(forProvisioning === 'true' ? { take: 250 } : {})
+            });
+        }
 
         const branchIds = [...new Set(items.map(item => item.branchId).filter(Boolean))];
         const userIds = [...new Set(items.map(item => item.userId).filter(Boolean))];
@@ -209,6 +253,36 @@ async function listInventoryItems(req, res, next) {
         // The frontend expects { success: true, data: items } for the lifecycle component
         if (includeLogsFlag) {
             return res.json({ success: true, data: enrichedItems });
+        }
+
+        if (hasPagination) {
+            const countByStatus = new Map(statusGroups.map(g => [g.status, Number(g._count?._all || 0)]));
+            const totalAll = Array.from(countByStatus.values()).reduce((s, c) => s + c, 0);
+            const inStockCount = countByStatus.get('IN_STOCK') || 0;
+            const branchAssignedCount = countByStatus.get('ASSIGNED_TO_BRANCH') || 0;
+            const userAssignedCount = (countByStatus.get('ASSIGNED_TO_USER') || 0) + (countByStatus.get('ASSIGNED_TO_ROLE') || 0);
+            const customerAssignedCount = (countByStatus.get('ASSIGNED_TO_CUSTOMER') || 0) + (countByStatus.get('INSTALLED_AT_CUSTOMER') || 0);
+            const faultyCount = countByStatus.get('FAULTY') || 0;
+            const returnedCount = countByStatus.get('RETURNED') || 0;
+
+            return res.json({
+                items: enrichedItems,
+                pagination: {
+                    total,
+                    page: parsedPage,
+                    limit: parsedLimit,
+                    totalPages: Math.max(1, Math.ceil(total / parsedLimit))
+                },
+                stats: {
+                    total: totalAll,
+                    inStock: inStockCount,
+                    installed: customerAssignedCount,
+                    faulty: faultyCount,
+                    customerAssigned: customerAssignedCount,
+                    userAssigned: userAssignedCount,
+                    unassigned: inStockCount + branchAssignedCount + returnedCount
+                }
+            });
         }
 
         res.json(enrichedItems);

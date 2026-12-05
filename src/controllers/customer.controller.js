@@ -486,8 +486,14 @@ async function getCustomerOwnedDeviceSerials(prisma, customer) {
   return { serials: Array.from(serials), tr069Devices: [] };
 }
 
+const _lastDeactivateCheckMap = new Map();
+
 async function deactivateExpiredCustomers(prisma, ispId) {
   if (!ispId) return 0;
+  const nowMs = Date.now();
+  const lastRun = _lastDeactivateCheckMap.get(Number(ispId)) || 0;
+  if (nowMs - lastRun < 60000) return 0;
+  _lastDeactivateCheckMap.set(Number(ispId), nowMs);
 
   const expired = await prisma.customerSubscription.findMany({
     where: {
