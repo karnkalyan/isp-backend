@@ -37,7 +37,7 @@ async function listInventoryItems(req, res, next) {
         const where = {
             ispId,
             ...(normalizedType && { type: normalizedType }),
-            ...(itemGroup && { itemGroup: { contains: String(itemGroup).trim() } }),
+            ...(itemGroup && itemGroup !== 'ALL' && { itemGroup: String(itemGroup).trim() }),
             ...(userId && !forProvisioning && { userId: Number(userId) }),
             ...(customerId && { customerId: Number(customerId) }),
             ...(serialNumber && { serialNumber: { contains: serialNumber } })
@@ -197,7 +197,7 @@ async function listInventoryItems(req, res, next) {
                     _count: { _all: true }
                 }).catch(() => []),
                 req.prisma.InventoryItem.groupBy({
-                    by: ['type', 'status', 'branchId'],
+                    by: ['itemGroup', 'type', 'status', 'branchId'],
                     where: baseWhereWithoutStatusFilter,
                     _sum: { qty: true },
                     _count: { _all: true }
@@ -287,13 +287,37 @@ async function listInventoryItems(req, res, next) {
             const bdBranchMap = new Map(bdBranches.map(b => [b.id, b.name]));
 
             const typeMap = new Map();
+            const groupCountMap = new Map();
             for (const row of breakdownGroups) {
-                const t = String(row.type || 'OTHER').toUpperCase().trim();
+                const rawGroup = row.itemGroup ? String(row.itemGroup).trim() : '';
+                const rawType = String(row.type || 'OTHER').toUpperCase().trim();
+                const displayLabel = rawGroup || rawType;
+                const mapKey = `${rawGroup ? 'G' : 'T'}:${displayLabel.toLowerCase()}`;
                 const qty = Number(row._sum?.qty ?? row._count?._all ?? 0);
-                if (!typeMap.has(t)) {
-                    typeMap.set(t, { type: t, total: 0, inStock: 0, branch: 0, customer: 0, technician: 0, faulty: 0, branchMap: new Map() });
+                const rowCount = Number(row._count?._all ?? 0);
+
+                if (rawGroup) {
+                    const gKey = rawGroup.toLowerCase();
+                    const prev = groupCountMap.get(gKey) || { name: rawGroup, count: 0 };
+                    prev.count += rowCount;
+                    groupCountMap.set(gKey, prev);
                 }
-                const tb = typeMap.get(t);
+
+                if (!typeMap.has(mapKey)) {
+                    typeMap.set(mapKey, {
+                        type: displayLabel,
+                        filterKind: rawGroup ? 'itemGroup' : 'type',
+                        filterValue: displayLabel,
+                        total: 0,
+                        inStock: 0,
+                        branch: 0,
+                        customer: 0,
+                        technician: 0,
+                        faulty: 0,
+                        branchMap: new Map()
+                    });
+                }
+                const tb = typeMap.get(mapKey);
                 tb.total += qty;
                 const bId = row.branchId || null;
                 const bName = bId ? (bdBranchMap.get(bId) || `Branch #${bId}`) : 'Main Office / HQ';
@@ -313,6 +337,8 @@ async function listInventoryItems(req, res, next) {
             }
             const breakdown = Array.from(typeMap.values()).map(tb => ({
                 type: tb.type,
+                filterKind: tb.filterKind,
+                filterValue: tb.filterValue,
                 total: tb.total,
                 inStock: tb.inStock,
                 branch: tb.branch,
@@ -321,6 +347,7 @@ async function listInventoryItems(req, res, next) {
                 faulty: tb.faulty,
                 branchBreakdown: Array.from(tb.branchMap.values()).sort((x, y) => y.total - x.total)
             })).sort((a, b) => b.total - a.total);
+            const itemGroups = Array.from(groupCountMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 
             return res.json({
                 items: enrichedItems,
@@ -339,7 +366,8 @@ async function listInventoryItems(req, res, next) {
                     userAssigned: userAssignedCount,
                     unassigned: inStockCount + branchAssignedCount + returnedCount
                 },
-                breakdown
+                breakdown,
+                itemGroups
             });
         }
 
