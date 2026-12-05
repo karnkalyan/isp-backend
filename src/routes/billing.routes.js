@@ -10,6 +10,7 @@ const {
     recalculateOrder,
     updateCustomerDropWire,
     cancelInvoice,
+    getCancelInvoicePreview,
     applyDiscount,
     payOrder,
     syncOrderBilling,
@@ -58,7 +59,7 @@ module.exports = (prisma) => {
     router.post('/invoices/discount', checkAnyPermission(['finance_enable_discount_in_invoice', 'finance_discount_up_to_50', 'finance_discount_up_to_60', 'finance_discount_up_to_70', 'finance_discount_up_to_80', 'finance_discount_up_to_90', 'finance_discount_100_no_invoice']), applyDiscount);
     router.post('/pay', checkPermission('billing_update'), payOrder);
     router.post('/pay-order/:orderId', checkPermission('billing_update'), payOrder);
-    router.get('/orders/:orderId/cancel-preview', checkPermission('billing_update'), billingController.getCancelInvoicePreview);
+    router.get('/orders/:orderId/cancel-preview', checkPermission('billing_update'), getCancelInvoicePreview);
     router.post('/orders/:orderId/sync-billing', checkAnyPermission(['billing_update', 'sub_renew', 'customer_update']), syncOrderBilling);
     router.post('/create-custom-invoice', checkPermission('billing_create'), createCustomInvoice);
     router.post('/update-payment-mode', checkPermission('billing_update'), updatePaymentMode);
