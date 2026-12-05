@@ -571,17 +571,17 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
 
         const nonTaxItems = allItems.filter((item) => !isTaxLineItem(item.itemName) && !isCancelAuditLineItem(item));
         const hasPackageCharges = chargeByRef.size > 0 || chargeByName.size > 0;
-        let itemsSubtotal = 0;
-        let grossPositiveNonTax = 0;
-        let tscAmount = 0;
-        let taxableBase = 0;
+        const positiveCalcItems = [];
+        let discountWithTax = 0;
 
         for (const item of nonTaxItems) {
             const price = Number(item.itemPrice || 0);
-            itemsSubtotal += price;
-            if (price > 0) grossPositiveNonTax += price;
-
             const refKey = item.referenceId ? String(item.referenceId).trim().toUpperCase() : '';
+            if (refKey === 'DISCOUNT' || price < 0) {
+                discountWithTax += Math.abs(price);
+                continue;
+            }
+
             const nameKey = String(item.itemName || '').trim().toLowerCase();
             const matchedCharge = (refKey && chargeByRef.get(refKey))
                 || chargeByName.get(nameKey)
@@ -594,28 +594,37 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
                 : (matchedCharge
                     ? matchedCharge.isTscApplicable === true
                     : (price > 0 && /internet/i.test(String(item.itemName || ''))));
+            const allowDiscount = matchedCharge ? matchedCharge.allowDiscount === true : false;
 
-            const itemTsc = isTscApplicable && price > 0 ? price * (tscRate / 100) : 0;
-            tscAmount += itemTsc;
-            if (isTaxable) {
-                taxableBase += price + itemTsc;
+            positiveCalcItems.push({
+                id: item.id,
+                itemName: item.itemName,
+                referenceId: item.referenceId,
+                itemPrice: price,
+                isTaxable,
+                isTscApplicable,
+                allowDiscount
+            });
+        }
+
+        const { allocateTaxAwareDiscount } = require('../utils/discountHelper');
+        const allocation = allocateTaxAwareDiscount(positiveCalcItems, discountWithTax, tscRate / 100);
+
+        for (const line of allocation.lines) {
+            if (line.id) {
+                await tx.orderDetail.update({
+                    where: { id: line.id },
+                    data: {
+                        rate: line.rate,
+                        discountAmount: line.discountAmount
+                    }
+                }).catch(() => {});
             }
         }
 
-        const roundedSubtotal = Math.max(0, Math.round(itemsSubtotal * 100) / 100);
-        // When discounts bring subtotal to 0 (e.g. 100% discount), all taxes (TSC & VAT) must also be 0.
-        // When a partial discount reduces subtotal below grossPositiveNonTax, scale TSC proportionally and adjust taxableBase.
-        if (roundedSubtotal <= 0) {
-            tscAmount = 0;
-            taxableBase = 0;
-        } else if (grossPositiveNonTax > 0 && roundedSubtotal < grossPositiveNonTax) {
-            const rawTsc = tscAmount;
-            const scaleRatio = roundedSubtotal / grossPositiveNonTax;
-            tscAmount = Math.round(rawTsc * scaleRatio * 100) / 100;
-            taxableBase = Math.max(0, taxableBase - (rawTsc - tscAmount));
-        }
-        const vatAmount = roundedSubtotal > 0 ? Math.round(Math.max(0, taxableBase) * 0.13 * 100) / 100 : 0;
-        const recalculatedTax = roundedSubtotal > 0
+        const tscAmount = allocation.tscTotal;
+        const vatAmount = allocation.vatAmount;
+        const recalculatedTax = allocation.netSubTotal > 0
             ? Math.max(0, Math.round((tscAmount + vatAmount) * 100) / 100)
             : 0;
 
@@ -635,7 +644,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
             });
         }
 
-        const totalAmount = Math.max(0, Math.round((roundedSubtotal + tscAmount + vatAmount) * 100) / 100);
+        const totalAmount = allocation.netTotal;
         return await tx.customerOrderManagement.update({
             where: { id: orderId },
             data: { totalAmount },
