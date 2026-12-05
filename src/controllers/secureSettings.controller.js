@@ -163,7 +163,7 @@ async function createDatabaseBackupBuffer(prisma) {
   const dateTag = now.toISOString().slice(0, 10);
   const timeTag = now.toISOString().slice(11, 19).replace(/:/g, '');
   const sqlFilename = `${dbName}-${dateTag}-${timeTag}.sql`;
-  const zipFilename = `${sqlFilename}.zip`;
+  const gzFilename = `${sqlFilename}.gz`;
   const tmpFile = path.join(os.tmpdir(), `isp-backup-${Date.now()}.sql`);
 
   let sqlBuffer = null;
@@ -185,8 +185,8 @@ async function createDatabaseBackupBuffer(prisma) {
     sqlBuffer = await buildPureNodeSqlDump(prisma, dbName);
   }
 
-  const zipBuffer = createZipBuffer(sqlFilename, sqlBuffer);
-  return { buffer: zipBuffer, filename: zipFilename, contentType: 'application/zip' };
+  const gzBuffer = zlib.gzipSync(sqlBuffer, { level: 6 });
+  return { buffer: gzBuffer, filename: gzFilename, contentType: 'application/gzip' };
 }
 
 function parseBackupEmails(raw) {
@@ -500,7 +500,7 @@ async function listLocalBackups(req, res, next) {
     }
     const dir = getLocalBackupDir(req.ispId);
     const files = fs.readdirSync(dir)
-      .filter(f => f.endsWith('.sql.zip'))
+      .filter(f => f.endsWith('.sql.gz') || f.endsWith('.sql.zip'))
       .map(f => {
         const st = fs.statSync(path.join(dir, f));
         return {
@@ -522,14 +522,14 @@ async function downloadLocalBackup(req, res, next) {
       return res.status(403).json({ error: 'Only system administrators can download local database backups.' });
     }
     const safeName = path.basename(String(req.params.filename || ''));
-    if (!safeName || !safeName.endsWith('.sql.zip')) {
+    if (!safeName || (!safeName.endsWith('.sql.gz') && !safeName.endsWith('.sql.zip'))) {
       return res.status(400).json({ error: 'Invalid backup filename' });
     }
     const filepath = path.join(getLocalBackupDir(req.ispId), safeName);
     if (!fs.existsSync(filepath)) {
       return res.status(404).json({ error: 'Backup file not found' });
     }
-    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Type', safeName.endsWith('.sql.gz') ? 'application/gzip' : 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     return res.sendFile(filepath);
   } catch (err) {
@@ -543,7 +543,7 @@ async function deleteLocalBackup(req, res, next) {
       return res.status(403).json({ error: 'Only system administrators can delete local database backups.' });
     }
     const safeName = path.basename(String(req.params.filename || ''));
-    if (!safeName || !safeName.endsWith('.sql.zip')) {
+    if (!safeName || (!safeName.endsWith('.sql.gz') && !safeName.endsWith('.sql.zip'))) {
       return res.status(400).json({ error: 'Invalid backup filename' });
     }
     const filepath = path.join(getLocalBackupDir(req.ispId), safeName);
