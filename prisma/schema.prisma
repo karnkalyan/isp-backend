@@ -415,6 +415,9 @@ model OneTimeCharge {
   forPackageCreation Boolean        @default(false)
   isRenewal          Boolean        @default(false)
   isDropWireDynamic  Boolean        @default(false)
+  itemType           String?        @default("OTHER")
+  allowDiscount      Boolean        @default(false)
+  inventoryItemGroup String?
   ispId              Int?
   isActive           Boolean        @default(true)
   isDeleted          Boolean        @default(false)
@@ -613,6 +616,9 @@ model CustomerDevice {
   ponVendorIdIncluded Boolean  @default(true)
   provisioningStatus  String   @default("pending")
   notes               String?
+  inventoryItemId     Int?
+  accountingItemName  String?
+  quantity            Float?   @default(1)
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
 
@@ -1222,6 +1228,9 @@ model OrderDetail {
   itemName    String
   referenceId String?
   itemPrice   Float
+  rate        Float?
+  discountAmount Float?               @default(0)
+  quantity    Float?                  @default(1)
   createdAt   DateTime                @default(now())
 }
 
@@ -1776,6 +1785,19 @@ model InventoryItem {
   availableQty        Int                  @default(1)
   vendorId            Int?
   vendor              Vendor?              @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  accountingItemId    String?
+  accountingItemKey   String?
+  accountingProvider  String?
+  itemGroup           String?
+  itemCode            String?
+  unit                String?
+  unitSymbol          String?
+  isTaxable           Boolean              @default(true)
+  isTscApplied        Boolean              @default(false)
+  salesRate           Float?
+  purchaseRate        Float?
+  isUsedInAccounting  Boolean              @default(false)
+  accountingUsedNote  String?
 
   @@index([branchId], map: "InventoryItem_branchId_idx")
   @@index([customerId], map: "InventoryItem_customerId_idx")

@@ -8,6 +8,9 @@ module.exports = (prisma) => {
     const auth = isAuthenticated(prisma);
 
     router.get('/', auth, checkPermission('inventory_read'), inventoryController.listInventoryItems);
+    router.get('/item-groups', auth, checkPermission('inventory_read'), inventoryController.listInventoryItemGroups);
+    router.post('/sync-accounting', auth, checkPermission('inventory_manage'), inventoryController.syncItemsFromAccounting);
+    router.post('/revalidate-accounting', auth, checkPermission('inventory_manage'), inventoryController.revalidateAccountingItems);
     router.get('/assigned/me', auth, inventoryController.listMyAssignedInventory);
     router.post('/', auth, checkPermission('inventory_manage'), inventoryController.addInventoryItem);
     router.put('/:itemId', auth, checkPermission('inventory_manage'), inventoryController.updateInventoryItem);

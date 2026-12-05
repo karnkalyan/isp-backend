@@ -1,6 +1,7 @@
 const { ServiceFactory } = require('../lib/clients/ServiceFactory');
 const { SERVICE_CODES } = require('../lib/serviceConstants');
 const { convertToNepaliDate } = require('../utils/dateHelper');
+const { allocateTaxAwareDiscount } = require('../utils/discountHelper');
 
 const number = value => Number(value || 0);
 const round = value => Math.round((number(value) + Number.EPSILON) * 100) / 100;
@@ -38,6 +39,7 @@ async function loadOrder(prisma, ispId, orderId) {
         include: {
           lead: true,
           connectionUsers: { where: { isDeleted: false } },
+          devices: true,
           branch: true,
           subBranch: true
         }
@@ -152,10 +154,26 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
       : customPrices[String(charge.id)];
 
     let finalName = charge.name || 'Package Item';
+    const devices = Array.isArray(order.customer?.devices) ? order.customer.devices : [];
+    const cType = String(charge.itemType || '').toUpperCase();
+    if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(finalName)) {
+      const dwDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
+      if (dwDev?.accountingItemName) finalName = dwDev.accountingItemName;
+    } else if (cType === 'ONT' || /\bont\b/i.test(finalName)) {
+      const ontDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ONT');
+      if (ontDev?.accountingItemName) finalName = ontDev.accountingItemName;
+    } else if (cType === 'ROUTER' || /router/i.test(finalName)) {
+      const rDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
+      if (rDev?.accountingItemName) finalName = rDev.accountingItemName;
+    } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(finalName)) {
+      const stbDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
+      if (stbDev?.accountingItemName) finalName = stbDev.accountingItemName;
+    }
     
     // Tax rules from database OneTimeCharge record
     let finalIsTaxable = charge.isTaxable !== false;
     let finalIsTscApplicable = charge.isTscApplicable === true;
+    const finalAllowDiscount = charge.allowDiscount === true;
 
     console.log(`[ACCOUNTING ITEM] "${finalName}" DB: isTaxable=${charge.isTaxable}, isTscApplicable=${charge.isTscApplicable} => resolved: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
 
@@ -189,7 +207,9 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
       referenceId: charge.referenceId || null,
       itemPrice: customVal !== undefined ? Number(customVal) : Number(charge.amount || 0),
       isTaxable: finalIsTaxable,
-      isTscApplicable: finalIsTscApplicable
+      isTscApplicable: finalIsTscApplicable,
+      allowDiscount: finalAllowDiscount,
+      quantity: 1
     };
   });
 
@@ -269,44 +289,23 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   });
 
   const orderDiscount = extractOrderDiscountAmount(order);
-  let grossSubTotal = 0;
-  let grossTaxableItems = 0;
-  let rawTscTotal = 0;
+  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate);
 
-  const detail = itemsToUse.map(item => {
-    const isTaxable = item.isTaxable !== false;
-    const isTscApplicable = item.isTscApplicable === true;
-    const basicAmount = round(item.itemPrice);
+  const detail = allocation.lines.map(line => ({
+    item: line.itemName,
+    quantity: line.quantity || 1,
+    rate: line.rate,
+    basicAmount: line.basicAmount,
+    discountAmount: line.discountAmount > 0 ? line.discountAmount : null,
+    amount: line.newAmount,
+    tax: taxName(line.isTaxable !== false, line.isTscApplicable === true)
+  })).filter(d => d.rate > 0 || isTrial);
 
-    const itemTsc = isTscApplicable && basicAmount > 0 ? round(basicAmount * tscRate) : 0;
-    rawTscTotal += itemTsc;
-    grossSubTotal += basicAmount;
-    if (isTaxable) {
-      grossTaxableItems += basicAmount;
-    }
-
-    return {
-      item: item.itemName,
-      quantity: 1,
-      rate: basicAmount,
-      basicAmount,
-      discountAmount: null,
-      amount: basicAmount,
-      tax: taxName(isTaxable, isTscApplicable)
-    };
-  }).filter(d => d.rate > 0 || isTrial);
-
-  const subTotal = round(grossSubTotal);
-  const effectiveDiscount = Math.min(subTotal, orderDiscount);
-  const netSubTotal = Math.max(0, round(subTotal - effectiveDiscount));
-  const scaledTsc = netSubTotal <= 0
-    ? 0
-    : (subTotal > 0 && netSubTotal < subTotal ? round(rawTscTotal * (netSubTotal / subTotal)) : round(rawTscTotal));
-  const taxableAmount = netSubTotal <= 0
-    ? 0
-    : Math.max(0, round(grossTaxableItems - effectiveDiscount + scaledTsc));
-  const vatAmount = netSubTotal <= 0 ? 0 : round(taxableAmount * 0.13);
-  const calculatedNet = netSubTotal <= 0 ? 0 : Math.max(0, round(netSubTotal + scaledTsc + vatAmount));
+  const subTotal = allocation.subTotal;
+  const effectiveDiscount = allocation.totalPreTaxDiscount;
+  const netSubTotal = allocation.netSubTotal;
+  const taxableAmount = allocation.taxableAmount;
+  const calculatedNet = allocation.netTotal;
 
   const lead = order.customer?.lead || {};
   const customerName = `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || order.customer?.customerUniqueId;
@@ -372,37 +371,29 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10) {
     return ref !== 'DISCOUNT' && number(item.itemPrice) >= 0;
   });
   const tscRate = number(tscPercentage || 10) / 100;
-  const subTotal = round(itemsToUse.reduce((sum, item) => sum + number(item.itemPrice), 0));
-  const orderDiscount = Math.min(subTotal, extractOrderDiscountAmount(order));
-  const netSubTotal = Math.max(0, round(subTotal - orderDiscount));
-  const rawTsc = itemsToUse.reduce((sum, item) => sum + (item.isTscApplicable === true && number(item.itemPrice) > 0 ? round(number(item.itemPrice) * tscRate) : 0), 0);
-  const scaledTsc = netSubTotal <= 0
-    ? 0
-    : (subTotal > 0 && netSubTotal < subTotal ? round(rawTsc * (netSubTotal / subTotal)) : round(rawTsc));
-  const grossTaxable = itemsToUse.reduce((sum, item) => sum + (item.isTaxable !== false ? number(item.itemPrice) : 0), 0);
-  const taxableAmount = netSubTotal <= 0 ? 0 : Math.max(0, round(grossTaxable - orderDiscount + scaledTsc));
-  const vatAmount = netSubTotal <= 0 ? 0 : round(taxableAmount * 0.13);
-  const netAmount = netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : (netSubTotal + scaledTsc + vatAmount));
+  const orderDiscount = extractOrderDiscountAmount(order);
+  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate);
+  const netAmount = allocation.netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : allocation.netTotal);
 
   return {
     InvoiceType: resolvedInvoiceType,
     PaymentMode: isCreditInvoice ? 'Credit' : paymentMode(order.paymentId),
     Date: dateOnly(order.orderDate),
-    SubTotal: subTotal,
-    Discount: orderDiscount,
-    DiscountAmount: orderDiscount,
-    TaxableAmount: taxableAmount,
+    SubTotal: allocation.subTotal,
+    Discount: allocation.totalPreTaxDiscount,
+    DiscountAmount: allocation.totalPreTaxDiscount,
+    TaxableAmount: allocation.taxableAmount,
     NetAmount: netAmount,
     CustomerReferenceId: customerReferenceId,
     OtherCustomerName: `${lead.firstName || ''} ${lead.lastName || ''}`.trim(),
     OtherCustomerMobile: lead.phoneNumber || '',
-    Detail: itemsToUse.map(item => ({
-      ItemReferenceId: item.referenceId,
-      Quantity: 1,
-      Rate: round(item.itemPrice),
-      BasicAmount: round(item.itemPrice),
-      Amount: round(item.itemPrice),
-      DiscountAmount: 0
+    Detail: allocation.lines.map(line => ({
+      ItemReferenceId: line.referenceId,
+      Quantity: line.quantity || 1,
+      Rate: line.rate,
+      BasicAmount: line.basicAmount,
+      Amount: line.newAmount,
+      DiscountAmount: line.discountAmount || 0
     }))
   };
 }
@@ -411,6 +402,28 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
   const order = await loadOrder(prisma, ispId, orderId);
   if (!order || !order.isPaid || !order.items.length) return null;
   if (order.accountingInvoiceId) return { provider: order.accountingProvider, id: order.accountingInvoiceId, url: order.accountingInvoiceUrl };
+
+  // Respect System Setting: syncFirstInvoiceToAccounting (default true)
+  const firstInvSetting = await prisma.iSPSettings.findFirst({
+    where: { ispId: Number(ispId), key: 'syncFirstInvoiceToAccounting' },
+    select: { value: true }
+  }).catch(() => null);
+  if (firstInvSetting && String(firstInvSetting.value).toLowerCase() === 'false') {
+    const earlierPaidCount = await prisma.customerOrderManagement.count({
+      where: {
+        customerId: order.customerId,
+        id: { lt: order.id },
+        isDeleted: false,
+        isActive: true,
+        isPaid: true,
+        totalAmount: { gt: 0 }
+      }
+    }).catch(() => 0);
+    if (earlierPaidCount === 0) {
+      console.log(`[ACCOUNTING SYNC] Skipped first invoice #${order.id} (syncFirstInvoiceToAccounting=false)`);
+      return { skipped: true, reason: 'First invoice accounting sync is disabled in System Settings' };
+    }
+  }
 
   const service = await getEnabledAccountingClient(prisma, ispId);
   if (!service) {

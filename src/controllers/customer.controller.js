@@ -1293,6 +1293,9 @@ async function createCustomer(req, res, next) {
                     macAddress: device.macAddress || existing.macAddress,
                     ponSerial: device.ponSerial || device.serialNumber || existing.ponSerial,
                     ponVendorIdIncluded: device.ponVendorIdIncluded !== false,
+                    inventoryItemId: device.inventoryItemId ? Number(device.inventoryItemId) : existing.inventoryItemId,
+                    accountingItemName: device.accountingItemName || existing.accountingItemName || null,
+                    quantity: device.quantity !== undefined && device.quantity !== null ? Number(device.quantity) : (existing.quantity ?? 1),
                     provisioningStatus: 'pending',
                     updatedAt: new Date()
                   }
@@ -1316,6 +1319,9 @@ async function createCustomer(req, res, next) {
                   macAddress: device.macAddress,
                   ponSerial: device.ponSerial || device.serialNumber || null,
                   ponVendorIdIncluded: device.ponVendorIdIncluded !== false,
+                  inventoryItemId: device.inventoryItemId ? Number(device.inventoryItemId) : null,
+                  accountingItemName: device.accountingItemName || null,
+                  quantity: device.quantity !== undefined && device.quantity !== null ? Number(device.quantity) : 1,
                   provisioningStatus: 'pending',
                 },
               });

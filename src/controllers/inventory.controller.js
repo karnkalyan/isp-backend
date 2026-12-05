@@ -27,7 +27,7 @@ function formatEponMacAddress(value) {
 
 async function listInventoryItems(req, res, next) {
     try {
-        const { type, status, branchId, userId, customerId, serialNumber, search, forProvisioning } = req.query;
+        const { type, status, branchId, userId, customerId, serialNumber, search, forProvisioning, itemGroup } = req.query;
         const ispId = req.ispId;
         const normalizedType = normalizeInventoryType(type);
 
@@ -37,6 +37,7 @@ async function listInventoryItems(req, res, next) {
         const where = {
             ispId,
             ...(normalizedType && { type: normalizedType }),
+            ...(itemGroup && { itemGroup: { contains: String(itemGroup).trim() } }),
             ...(userId && !forProvisioning && { userId: Number(userId) }),
             ...(customerId && { customerId: Number(customerId) }),
             ...(serialNumber && { serialNumber: { contains: serialNumber } })
@@ -976,8 +977,243 @@ async function assignInventoryItem(req, res, next) {
     }
 }
 
+function mapAccountingGroupToInventoryType(itemGroup, itemName) {
+    const raw = `${itemGroup || ''} ${itemName || ''}`.trim();
+    if (/drop\s*wire/i.test(raw)) return 'DROPWIRE';
+    if (/\bont\b|\bonu\b/i.test(raw)) return 'ONT';
+    if (/\bolt\b/i.test(raw)) return 'OLT';
+    if (/router/i.test(raw)) return 'ROUTE';
+    if (/switch/i.test(raw)) return 'SWITCH';
+    if (/\bstb\b|set\s*top\s*box/i.test(raw)) return 'STB';
+    return 'OTHER';
+}
+
+async function listInventoryItemGroups(req, res, next) {
+    try {
+        const rows = await req.prisma.inventoryItem.findMany({
+            where: { ispId: req.ispId, itemGroup: { not: null } },
+            select: { itemGroup: true },
+            distinct: ['itemGroup'],
+            orderBy: { itemGroup: 'asc' }
+        });
+        const groups = rows.map(r => r.itemGroup).filter(Boolean);
+        res.json({ itemGroups: groups });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function syncItemsFromAccounting(req, res, next) {
+    try {
+        const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+        const billingClients = await ServiceFactory.getActiveBillingClients(req.ispId, req.prisma);
+        if (!Array.isArray(billingClients) || billingClients.length === 0) {
+            return res.status(400).json({ error: 'No active accounting integration (Tshul / Nepurix) is enabled for this ISP.' });
+        }
+
+        let totalSynced = 0;
+        let createdCount = 0;
+        let updatedCount = 0;
+        const providers = [];
+        const syncedGroups = new Set();
+
+        for (const { code, client } of billingClients) {
+            if (!client?.item?.list) continue;
+            const rawResp = await client.item.list();
+            const items = Array.isArray(rawResp)
+                ? rawResp
+                : (Array.isArray(rawResp?.Data) ? rawResp.Data : (Array.isArray(rawResp?.data) ? rawResp.data : []));
+            if (!items.length) continue;
+            providers.push(code);
+
+            for (const src of items) {
+                const extId = src.Id ?? src.id;
+                const extKey = src.ItemKey ?? src.itemKey ?? src.ReferenceId ?? src.referenceId ?? null;
+                const itemName = String(src.Name ?? src.name ?? '').trim();
+                if (!itemName) continue;
+                const itemGroup = src.ItemGroup ?? src.itemGroup ?? null;
+                const itemCode = src.Code ?? src.code ?? null;
+                const unit = src.Unit ?? src.unit ?? null;
+                const unitSymbol = src.Symbol ?? src.symbol ?? src.UnitSymbol ?? src.unitSymbol ?? null;
+                const isTaxable = src.IsTaxable !== undefined ? Boolean(src.IsTaxable) : true;
+                const isTscApplied = Boolean(src.IsTSCApplied ?? src.IsExcisable ?? false);
+                const salesRate = src.SalesRate !== undefined && src.SalesRate !== null ? Number(src.SalesRate) : null;
+                const purchaseRate = src.PurchaseRate !== undefined && src.PurchaseRate !== null ? Number(src.PurchaseRate) : null;
+                const mappedType = mapAccountingGroupToInventoryType(itemGroup, itemName);
+                if (itemGroup) syncedGroups.add(String(itemGroup));
+
+                const orConds = [];
+                if (extId !== undefined && extId !== null) {
+                    orConds.push({ accountingItemId: String(extId), accountingProvider: code });
+                }
+                if (extKey) orConds.push({ accountingItemKey: String(extKey) });
+                if (itemCode) orConds.push({ itemCode: String(itemCode), accountingProvider: code });
+
+                const existing = orConds.length > 0
+                    ? await req.prisma.inventoryItem.findFirst({
+                        where: { ispId: req.ispId, OR: orConds }
+                    })
+                    : null;
+
+                const metadataPayload = {
+                    name: itemName,
+                    type: existing ? existing.type : mappedType,
+                    accountingItemId: extId !== undefined && extId !== null ? String(extId) : null,
+                    accountingItemKey: extKey ? String(extKey) : null,
+                    accountingProvider: code,
+                    itemGroup: itemGroup ? String(itemGroup) : null,
+                    itemCode: itemCode ? String(itemCode) : null,
+                    unit: unit ? String(unit) : null,
+                    unitSymbol: unitSymbol ? String(unitSymbol) : null,
+                    isTaxable,
+                    isTscApplied,
+                    salesRate,
+                    purchaseRate,
+                    updatedAt: new Date()
+                };
+
+                if (existing) {
+                    await req.prisma.inventoryItem.update({
+                        where: { id: existing.id },
+                        data: metadataPayload
+                    });
+                    updatedCount++;
+                } else {
+                    await req.prisma.inventoryItem.create({
+                        data: {
+                            ...metadataPayload,
+                            type: mappedType,
+                            status: 'IN_STOCK',
+                            condition: 'Good',
+                            ispId: req.ispId,
+                            qty: 1,
+                            availableQty: 1
+                        }
+                    });
+                    createdCount++;
+                }
+                totalSynced++;
+            }
+        }
+
+        res.json({
+            success: true,
+            providers,
+            syncedCount: totalSynced,
+            createdCount,
+            updatedCount,
+            itemGroups: Array.from(syncedGroups).sort()
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function revalidateAccountingItems(req, res, next) {
+    try {
+        const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+        const billingClients = await ServiceFactory.getActiveBillingClients(req.ispId, req.prisma);
+
+        const localItems = await req.prisma.inventoryItem.findMany({
+            where: { ispId: req.ispId }
+        });
+
+        // Gather used item names / codes from local paid orders and accounting sales invoices
+        const usedKeys = new Set();
+        const localPaidOrderDetails = await req.prisma.orderDetail.findMany({
+            where: {
+                order: { customer: { ispId: req.ispId }, isDeleted: false, isActive: true }
+            },
+            select: { itemName: true, referenceId: true }
+        }).catch(() => []);
+        for (const d of localPaidOrderDetails) {
+            if (d.itemName) usedKeys.add(String(d.itemName).trim().toLowerCase());
+            if (d.referenceId) usedKeys.add(String(d.referenceId).trim().toUpperCase());
+        }
+
+        const accountingItemMap = new Map();
+        for (const { code, client } of (billingClients || [])) {
+            try {
+                if (client?.item?.list) {
+                    const rawResp = await client.item.list();
+                    const extItems = Array.isArray(rawResp)
+                        ? rawResp
+                        : (Array.isArray(rawResp?.Data) ? rawResp.Data : (Array.isArray(rawResp?.data) ? rawResp.data : []));
+                    for (const it of extItems) {
+                        const kId = it.Id ?? it.id;
+                        const kCode = String(it.Code ?? it.code ?? '').trim().toUpperCase();
+                        const kName = String(it.Name ?? it.name ?? '').trim().toLowerCase();
+                        if (kId !== undefined) accountingItemMap.set(`id:${code}:${kId}`, it);
+                        if (kCode) accountingItemMap.set(`code:${kCode}`, it);
+                        if (kName) accountingItemMap.set(`name:${kName}`, it);
+                    }
+                }
+                if (client?.sales?.list) {
+                    const rawSales = await client.sales.list().catch(() => []);
+                    const salesList = Array.isArray(rawSales)
+                        ? rawSales
+                        : (Array.isArray(rawSales?.Data) ? rawSales.Data : (Array.isArray(rawSales?.data) ? rawSales.data : []));
+                    for (const inv of salesList) {
+                        const details = inv.Detail || inv.detail || inv.Details || inv.details || [];
+                        if (Array.isArray(details)) {
+                            for (const line of details) {
+                                const n = line.Item || line.item || line.ItemName || line.itemName;
+                                const ref = line.ItemReferenceId || line.itemReferenceId || line.Code || line.code;
+                                if (n) usedKeys.add(String(n).trim().toLowerCase());
+                                if (ref) usedKeys.add(String(ref).trim().toUpperCase());
+                            }
+                        }
+                    }
+                }
+            } catch (err) {
+                console.warn(`[Revalidate] Provider ${code} check warning:`, err.message);
+            }
+        }
+
+        let revalidatedCount = 0;
+        let usedCount = 0;
+        for (const item of localItems) {
+            const nameKey = String(item.name || '').trim().toLowerCase();
+            const codeKey = String(item.itemCode || '').trim().toUpperCase();
+            const extMatch =
+                (item.accountingItemId && item.accountingProvider && accountingItemMap.get(`id:${item.accountingProvider}:${item.accountingItemId}`)) ||
+                (codeKey && accountingItemMap.get(`code:${codeKey}`)) ||
+                (nameKey && accountingItemMap.get(`name:${nameKey}`));
+
+            const isUsed = Boolean(
+                item.customerId ||
+                item.status === 'ASSIGNED_TO_CUSTOMER' ||
+                (nameKey && usedKeys.has(nameKey)) ||
+                (codeKey && usedKeys.has(codeKey)) ||
+                Boolean(extMatch?.IsUsed ?? extMatch?.isUsed)
+            );
+            const note = isUsed
+                ? (item.customerId ? 'Assigned to customer & synced' : 'Used in accounting / invoice')
+                : (extMatch ? 'Verified in accounting catalog' : null);
+
+            await req.prisma.inventoryItem.update({
+                where: { id: item.id },
+                data: {
+                    isUsedInAccounting: isUsed,
+                    accountingUsedNote: note,
+                    updatedAt: new Date()
+                }
+            });
+            revalidatedCount++;
+            if (isUsed) usedCount++;
+        }
+
+        res.json({ success: true, revalidatedCount, usedCount });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     listInventoryItems,
+    listInventoryItemGroups,
+    syncItemsFromAccounting,
+    revalidateAccountingItems,
     addInventoryItem,
     updateInventoryItem,
     deleteInventoryItem,

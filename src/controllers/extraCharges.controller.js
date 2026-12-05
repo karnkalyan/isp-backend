@@ -61,6 +61,9 @@ async function createOneTimeCharge(req, res, next) {
       forPackageCreation,
       isRenewal,
       isDropWireDynamic,
+      itemType,
+      allowDiscount,
+      inventoryItemGroup,
       applicablePackageIds = []
     } = req.body;
 
@@ -89,6 +92,9 @@ async function createOneTimeCharge(req, res, next) {
         forPackageCreation: Boolean(forPackageCreation),
         isRenewal: Boolean(isRenewal),
         isDropWireDynamic: Boolean(isDropWireDynamic),
+        itemType: itemType ? String(itemType).trim().toUpperCase() : 'OTHER',
+        allowDiscount: Boolean(allowDiscount),
+        inventoryItemGroup: inventoryItemGroup ? String(inventoryItemGroup).trim() : null,
         code: cleanCode,
         isTaxable: Boolean(isTaxable),
         isTscApplicable: Boolean(isTscApplicable),
@@ -190,7 +196,7 @@ async function updateOneTimeCharge(req, res, next) {
       select: { referenceId: true }
     });
 
-    const { name, description, amount, ispId, isTaxable, isTscApplicable, forPackageCreation, isRenewal, isDropWireDynamic, applicablePackageIds = [] } = req.body;
+    const { name, description, amount, ispId, isTaxable, isTscApplicable, forPackageCreation, isRenewal, isDropWireDynamic, itemType, allowDiscount, inventoryItemGroup, applicablePackageIds = [] } = req.body;
     const updated = await req.prisma.OneTimeCharge.update({
       where: { id },
       data: {
@@ -202,6 +208,9 @@ async function updateOneTimeCharge(req, res, next) {
         forPackageCreation: forPackageCreation !== undefined ? Boolean(forPackageCreation) : undefined,
         isRenewal: isRenewal !== undefined ? Boolean(isRenewal) : undefined,
         isDropWireDynamic: isDropWireDynamic !== undefined ? Boolean(isDropWireDynamic) : undefined,
+        itemType: itemType !== undefined ? (itemType ? String(itemType).trim().toUpperCase() : 'OTHER') : undefined,
+        allowDiscount: allowDiscount !== undefined ? Boolean(allowDiscount) : undefined,
+        inventoryItemGroup: inventoryItemGroup !== undefined ? (inventoryItemGroup ? String(inventoryItemGroup).trim() : null) : undefined,
         ispId: ispId !== undefined ? Number(ispId) : undefined,
         updatedAt: new Date()
       }

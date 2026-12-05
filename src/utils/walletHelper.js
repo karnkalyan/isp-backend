@@ -19,6 +19,7 @@ async function validateAndDeductWalletForRecharge(tx, {
   paymentMethod = 'CASH',
   referenceNumber = null,
   notes = null,
+  orderId = null,
   performedById = null,
   performedByName = 'System'
 }) {
@@ -95,9 +96,10 @@ async function validateAndDeductWalletForRecharge(tx, {
     const fromEntityType = isSubBranch ? 'BRANCH' : 'ORGANIZATION';
     await tx.$executeRawUnsafe(
       `INSERT INTO \`wallet_transactions\`
-        (ispId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
-       VALUES (?, 'RECHARGE_DEDUCTION', ?, ?, 'CUSTOMER', NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NOW(3))`,
+        (ispId, orderId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
+       VALUES (?, ?, 'RECHARGE_DEDUCTION', ?, ?, 'CUSTOMER', NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NOW(3))`,
       numericIspId,
+      orderId ? Number(orderId) : null,
       fromEntityType,
       effectiveBranchId,
       numericAmount,
@@ -150,9 +152,10 @@ async function validateAndDeductWalletForRecharge(tx, {
 
   await tx.$executeRawUnsafe(
     `INSERT INTO \`wallet_transactions\`
-      (ispId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
-     VALUES (?, 'RECHARGE_DEDUCTION', 'COMPANY', NULL, 'CUSTOMER', NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NOW(3))`,
+      (ispId, orderId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
+     VALUES (?, ?, 'RECHARGE_DEDUCTION', 'COMPANY', NULL, 'CUSTOMER', NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NOW(3))`,
     numericIspId,
+    orderId ? Number(orderId) : null,
     numericAmount,
     methodCode,
     refStr,
@@ -217,9 +220,188 @@ async function hasCreditOrderWalletDeduction(tx, { ispId, orderId }) {
   return Array.isArray(rows) && rows.length > 0;
 }
 
+async function findWalletDeductionForOrder(prismaOrTx, { ispId, order }) {
+  if (!order?.id) return null;
+  const numericIspId = Number(ispId);
+  const ordId = Number(order.id);
+
+  const byOrderId = await prismaOrTx.$queryRawUnsafe(
+    'SELECT id, fromEntityType, fromBranchId, amount, paymentMethod, referenceNumber, createdAt FROM `wallet_transactions` WHERE ispId = ? AND transactionType = ? AND orderId = ? ORDER BY id DESC LIMIT 1',
+    numericIspId,
+    'RECHARGE_DEDUCTION',
+    ordId
+  ).catch(() => []);
+  if (Array.isArray(byOrderId) && byOrderId.length > 0) return byOrderId[0];
+
+  const refCandidates = [
+    `CREDIT-ORD-${ordId}`,
+    `ORD-${ordId}`,
+    order.invoiceId ? String(order.invoiceId).trim() : null
+  ].filter(Boolean);
+  if (refCandidates.length > 0) {
+    const placeholders = refCandidates.map(() => '?').join(', ');
+    const byRef = await prismaOrTx.$queryRawUnsafe(
+      `SELECT id, fromEntityType, fromBranchId, amount, paymentMethod, referenceNumber, createdAt FROM \`wallet_transactions\` WHERE ispId = ? AND transactionType = 'RECHARGE_DEDUCTION' AND referenceNumber IN (${placeholders}) ORDER BY id DESC LIMIT 1`,
+      numericIspId,
+      ...refCandidates
+    ).catch(() => []);
+    if (Array.isArray(byRef) && byRef.length > 0) return byRef[0];
+  }
+
+  // Fallback for legacy deductions created before orderId column (match by amount + orderDate window + customer branch)
+  const amt = roundMoney(order.totalAmount);
+  if (amt > 0 && order.orderDate) {
+    const branchId = order.customer?.subBranchId || order.customer?.branchId || null;
+    const byWindow = await prismaOrTx.$queryRawUnsafe(
+      `SELECT id, fromEntityType, fromBranchId, amount, paymentMethod, referenceNumber, createdAt FROM \`wallet_transactions\` WHERE ispId = ? AND transactionType = 'RECHARGE_DEDUCTION' AND ABS(amount - ?) < 0.05 ${branchId ? 'AND fromBranchId = ?' : ''} AND ABS(TIMESTAMPDIFF(SECOND, createdAt, ?)) <= 300 ORDER BY id DESC LIMIT 1`,
+      numericIspId,
+      amt,
+      ...(branchId ? [Number(branchId)] : []),
+      new Date(order.orderDate)
+    ).catch(() => []);
+    if (Array.isArray(byWindow) && byWindow.length > 0) return byWindow[0];
+  }
+
+  return null;
+}
+
+async function refundWalletForCancelledOrder(tx, {
+  ispId,
+  order,
+  deductionAmount = 0,
+  performedById = null,
+  performedByName = 'System',
+  reason = null
+}) {
+  const numericIspId = Number(ispId);
+  const ordId = Number(order.id);
+  const refundRef = `CANCEL-REFUND-ORD-${ordId}`;
+
+  const existingRefund = await tx.$queryRawUnsafe(
+    'SELECT id, amount FROM `wallet_transactions` WHERE ispId = ? AND transactionType = ? AND referenceNumber = ? LIMIT 1',
+    numericIspId,
+    'INVOICE_CANCEL_REFUND',
+    refundRef
+  ).catch(() => []);
+  if (Array.isArray(existingRefund) && existingRefund.length > 0) {
+    return { refunded: false, alreadyRefunded: true, originalDeducted: 0, deductionAmount: 0, refundableAmount: 0 };
+  }
+
+  const deductionRow = await findWalletDeductionForOrder(tx, { ispId: numericIspId, order });
+  if (!deductionRow || roundMoney(deductionRow.amount) <= 0) {
+    return { refunded: false, originalDeducted: 0, deductionAmount: 0, refundableAmount: 0 };
+  }
+
+  const originalDeducted = roundMoney(deductionRow.amount);
+  const usedDeduction = Math.min(originalDeducted, Math.max(0, roundMoney(deductionAmount)));
+  const refundableAmount = Math.max(0, roundMoney(originalDeducted - usedDeduction));
+
+  if (refundableAmount <= 0) {
+    return {
+      refunded: false,
+      entityType: deductionRow.fromEntityType,
+      branchId: deductionRow.fromBranchId,
+      originalDeducted,
+      deductionAmount: usedDeduction,
+      refundableAmount: 0
+    };
+  }
+
+  const refundNotes = `Cancel refund for Order #${ordId}${order.invoiceId ? ` (Inv #${order.invoiceId})` : ''} | Paid/Deducted: NPR ${originalDeducted}, Used Deduction: NPR ${usedDeduction}, Refunded: NPR ${refundableAmount}${reason ? ` | Reason: ${reason}` : ''}`;
+
+  if ((deductionRow.fromEntityType === 'BRANCH' || deductionRow.fromEntityType === 'ORGANIZATION') && deductionRow.fromBranchId) {
+    const branchRows = await tx.$queryRawUnsafe(
+      'SELECT id, name, walletBalance FROM `branches` WHERE id = ? AND ispId = ? FOR UPDATE',
+      Number(deductionRow.fromBranchId),
+      numericIspId
+    );
+    const branch = branchRows?.[0];
+    if (branch) {
+      const balBefore = roundMoney(branch.walletBalance);
+      const balAfter = roundMoney(balBefore + refundableAmount);
+      await tx.$executeRawUnsafe(
+        'UPDATE `branches` SET walletBalance = ? WHERE id = ?',
+        balAfter,
+        Number(deductionRow.fromBranchId)
+      );
+      await tx.$executeRawUnsafe(
+        `INSERT INTO \`wallet_transactions\`
+          (ispId, orderId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
+         VALUES (?, ?, 'INVOICE_CANCEL_REFUND', 'CUSTOMER', NULL, ?, ?, ?, 'REFUND', ?, ?, NULL, NULL, ?, ?, ?, ?, NOW(3))`,
+        numericIspId,
+        ordId,
+        deductionRow.fromEntityType,
+        Number(deductionRow.fromBranchId),
+        refundableAmount,
+        refundRef,
+        refundNotes,
+        balBefore,
+        balAfter,
+        performedById ? Number(performedById) : null,
+        performedByName
+      );
+      return {
+        refunded: true,
+        entityType: deductionRow.fromEntityType,
+        branchId: Number(deductionRow.fromBranchId),
+        entityName: branch.name,
+        originalDeducted,
+        deductionAmount: usedDeduction,
+        refundableAmount,
+        balanceBefore: balBefore,
+        balanceAfter: balAfter
+      };
+    }
+  } else if (deductionRow.fromEntityType === 'COMPANY') {
+    const ispRows = await tx.$queryRawUnsafe(
+      'SELECT id, companyName, walletBalance FROM `ISP` WHERE id = ? FOR UPDATE',
+      numericIspId
+    );
+    const isp = ispRows?.[0];
+    if (isp) {
+      const balBefore = roundMoney(isp.walletBalance);
+      const balAfter = roundMoney(balBefore + refundableAmount);
+      await tx.$executeRawUnsafe(
+        'UPDATE `ISP` SET walletBalance = ? WHERE id = ?',
+        balAfter,
+        numericIspId
+      );
+      await tx.$executeRawUnsafe(
+        `INSERT INTO \`wallet_transactions\`
+          (ispId, orderId, transactionType, fromEntityType, fromBranchId, toEntityType, toBranchId, amount, paymentMethod, referenceNumber, notes, fromBalanceBefore, fromBalanceAfter, toBalanceBefore, toBalanceAfter, performedById, performedByName, createdAt)
+         VALUES (?, ?, 'INVOICE_CANCEL_REFUND', 'CUSTOMER', NULL, 'COMPANY', NULL, ?, 'REFUND', ?, ?, NULL, NULL, ?, ?, ?, ?, NOW(3))`,
+        numericIspId,
+        ordId,
+        refundableAmount,
+        refundRef,
+        refundNotes,
+        balBefore,
+        balAfter,
+        performedById ? Number(performedById) : null,
+        performedByName
+      );
+      return {
+        refunded: true,
+        entityType: 'COMPANY',
+        branchId: null,
+        entityName: isp.companyName || 'Company Main Account',
+        originalDeducted,
+        deductionAmount: usedDeduction,
+        refundableAmount,
+        balanceBefore: balBefore,
+        balanceAfter: balAfter
+      };
+    }
+  }
+
+  return { refunded: false, originalDeducted, deductionAmount: usedDeduction, refundableAmount: 0 };
+}
+
 module.exports = {
   roundMoney,
   validateAndDeductWalletForRecharge,
+  findWalletDeductionForOrder,
+  refundWalletForCancelledOrder,
   ensureWalletSchemaBeforeTx,
   getBranchCreditPolicy,
   hasCreditOrderWalletDeduction

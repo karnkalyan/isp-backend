@@ -1067,13 +1067,18 @@ async function addAdjustmentItem(req, res, next) {
 async function cancelInvoice(req, res, next) {
     const prisma = req.prisma;
     const orderId = Number(req.params.orderId || req.body.orderId);
-    const { reason, releaseInvoiceNumber = true } = req.body || {};
+    const { reason, releaseInvoiceNumber = true, deductionAmount = 0 } = req.body || {};
 
     if (!orderId || isNaN(orderId)) {
         return res.status(400).json({ error: 'Valid orderId is required' });
     }
 
     try {
+        const {
+            ensureWalletSchemaBeforeTx,
+            refundWalletForCancelledOrder
+        } = require('../utils/walletHelper');
+        await ensureWalletSchemaBeforeTx(prisma);
         const branchFilter = req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {};
         const order = await prisma.customerOrderManagement.findFirst({
             where: {
@@ -1305,6 +1310,15 @@ async function cancelInvoice(req, res, next) {
                 });
             }
 
+            const walletRefund = await refundWalletForCancelledOrder(tx, {
+                ispId: req.ispId,
+                order,
+                deductionAmount: Number(deductionAmount || 0),
+                performedById: req.user?.id || null,
+                performedByName: req.user?.name || req.user?.email || `User #${req.user?.id || 0}`,
+                reason: cleanReason
+            });
+
             await logAudit(tx, req.user?.id, 'INVOICE_CANCELLED', {
                 orderId: order.id,
                 customerId: order.customerId,
@@ -1312,7 +1326,8 @@ async function cancelInvoice(req, res, next) {
                 releaseInvoiceNumber: shouldReleaseInvoice,
                 reason: cleanReason,
                 previousExpiryBeforeCancel,
-                revertedExpiryDate
+                revertedExpiryDate,
+                walletRefund
             }, req);
 
             return {
@@ -1321,7 +1336,8 @@ async function cancelInvoice(req, res, next) {
                 releasedInvoiceNumber: shouldReleaseInvoice ? originalInvoiceId : null,
                 revertedExpiryDate,
                 revertedPlanGroupName,
-                cancelNote
+                cancelNote,
+                walletRefund
             };
         });
 
@@ -1345,7 +1361,65 @@ async function cancelInvoice(req, res, next) {
             originalInvoiceId: result.originalInvoiceId,
             releasedInvoiceNumber: result.releasedInvoiceNumber,
             revertedExpiryDate: result.revertedExpiryDate,
-            cancelNote: result.cancelNote
+            cancelNote: result.cancelNote,
+            walletRefund: result.walletRefund
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function getCancelInvoicePreview(req, res, next) {
+    const prisma = req.prisma;
+    const orderId = Number(req.params.orderId);
+    if (!orderId || isNaN(orderId)) {
+        return res.status(400).json({ error: 'Valid orderId is required' });
+    }
+    try {
+        const {
+            ensureWalletSchemaBeforeTx,
+            findWalletDeductionForOrder,
+            roundMoney
+        } = require('../utils/walletHelper');
+        await ensureWalletSchemaBeforeTx(prisma);
+
+        const branchFilter = req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {};
+        const order = await prisma.customerOrderManagement.findFirst({
+            where: {
+                id: orderId,
+                isDeleted: false,
+                customer: { ispId: req.ispId, ...branchFilter }
+            },
+            include: {
+                customer: { select: { id: true, branchId: true, subBranchId: true } },
+                subscription: { select: { id: true, planStart: true, planEnd: true } }
+            }
+        });
+        if (!order) return res.status(404).json({ error: 'Invoice not found or access denied' });
+
+        const walletDeduction = await findWalletDeductionForOrder(prisma, { ispId: req.ispId, order });
+        const originalDeducted = roundMoney(walletDeduction?.amount || 0);
+
+        const startRaw = order.packageStart || order.orderDate;
+        const endRaw = order.packageEnd || order.subscription?.planEnd;
+        const startMs = startRaw ? new Date(startRaw).getTime() : Date.now();
+        const endMs = endRaw ? new Date(endRaw).getTime() : startMs + 30 * 86400000;
+        const totalDays = Math.max(1, Math.round((endMs - startMs) / 86400000));
+        const usedDays = Math.min(totalDays, Math.max(0, Math.floor((Date.now() - startMs) / 86400000)));
+
+        const suggestedDeduction = originalDeducted > 0
+            ? roundMoney((originalDeducted / totalDays) * usedDays)
+            : 0;
+        const suggestedRefund = Math.max(0, roundMoney(originalDeducted - suggestedDeduction));
+
+        res.json({
+            orderId: order.id,
+            originalDeducted,
+            entityType: walletDeduction?.fromEntityType || null,
+            usedDays,
+            totalDays,
+            suggestedDeduction,
+            suggestedRefund
         });
     } catch (err) {
         next(err);
@@ -2168,6 +2242,7 @@ async function payOrder(req, res, next) {
                 : await validateAndDeductWalletForRecharge(tx, {
                     ispId: req.ispId,
                     customer,
+                    orderId: order.id,
                     amount: Number(order.totalAmount || 0),
                     paymentMethod: payMethodCode,
                     referenceNumber: hasInvoiceId ? invoiceId.toString() : (order.invoiceId || `ORD-${order.id}`),
@@ -2507,6 +2582,7 @@ async function renewSubscription(req, res, next) {
                 walletDeduction = await validateAndDeductWalletForRecharge(tx, {
                     ispId: req.ispId,
                     customer,
+                    orderId: createdOrder.id,
                     amount: finalOrderTotal,
                     paymentMethod: isCredit ? 'CREDIT' : (paymentMethod?.code || 'CASH'),
                     referenceNumber: isCredit
@@ -3678,6 +3754,7 @@ async function createCustomInvoice(req, res, next) {
                 walletDeduction = await validateAndDeductWalletForRecharge(tx, {
                     ispId: req.ispId,
                     customer,
+                    orderId: order.id,
                     amount: totalAmount,
                     paymentMethod: isCredit ? 'CREDIT' : (paymentMethod?.code || 'CASH'),
                     referenceNumber: isCredit
@@ -3727,6 +3804,7 @@ module.exports = {
     recalculateOrder,
     updateCustomerDropWire,
     cancelInvoice,
+    getCancelInvoicePreview,
     applyDiscount,
     payOrder,
     syncOrderBilling,

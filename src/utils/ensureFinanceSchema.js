@@ -72,6 +72,148 @@ async function runEnsureFinanceSchema(prisma) {
     'ALTER TABLE `ISP` ADD COLUMN `walletBalance` DOUBLE NOT NULL DEFAULT 0'
   );
 
+  await ensureColumnExists(
+    prisma,
+    'OneTimeCharge',
+    'itemType',
+    'ALTER TABLE `OneTimeCharge` ADD COLUMN `itemType` VARCHAR(50) NULL DEFAULT \'OTHER\''
+  );
+  await ensureColumnExists(
+    prisma,
+    'OneTimeCharge',
+    'allowDiscount',
+    'ALTER TABLE `OneTimeCharge` ADD COLUMN `allowDiscount` BOOLEAN NOT NULL DEFAULT FALSE'
+  );
+  await ensureColumnExists(
+    prisma,
+    'OneTimeCharge',
+    'inventoryItemGroup',
+    'ALTER TABLE `OneTimeCharge` ADD COLUMN `inventoryItemGroup` VARCHAR(120) NULL'
+  );
+
+  await ensureColumnExists(
+    prisma,
+    'CustomerDevice',
+    'inventoryItemId',
+    'ALTER TABLE `CustomerDevice` ADD COLUMN `inventoryItemId` INT NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'CustomerDevice',
+    'accountingItemName',
+    'ALTER TABLE `CustomerDevice` ADD COLUMN `accountingItemName` VARCHAR(255) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'CustomerDevice',
+    'quantity',
+    'ALTER TABLE `CustomerDevice` ADD COLUMN `quantity` DOUBLE NULL DEFAULT 1'
+  );
+
+  await ensureColumnExists(
+    prisma,
+    'OrderDetail',
+    'rate',
+    'ALTER TABLE `OrderDetail` ADD COLUMN `rate` DOUBLE NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'OrderDetail',
+    'discountAmount',
+    'ALTER TABLE `OrderDetail` ADD COLUMN `discountAmount` DOUBLE NULL DEFAULT 0'
+  );
+  await ensureColumnExists(
+    prisma,
+    'OrderDetail',
+    'quantity',
+    'ALTER TABLE `OrderDetail` ADD COLUMN `quantity` DOUBLE NULL DEFAULT 1'
+  );
+
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'accountingItemId',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `accountingItemId` VARCHAR(80) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'accountingItemKey',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `accountingItemKey` VARCHAR(120) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'accountingProvider',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `accountingProvider` VARCHAR(40) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'itemGroup',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `itemGroup` VARCHAR(120) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'itemCode',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `itemCode` VARCHAR(80) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'unit',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `unit` VARCHAR(60) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'unitSymbol',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `unitSymbol` VARCHAR(30) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'isTaxable',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `isTaxable` BOOLEAN NOT NULL DEFAULT TRUE'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'isTscApplied',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `isTscApplied` BOOLEAN NOT NULL DEFAULT FALSE'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'salesRate',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `salesRate` DOUBLE NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'purchaseRate',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `purchaseRate` DOUBLE NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'isUsedInAccounting',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `isUsedInAccounting` BOOLEAN NOT NULL DEFAULT FALSE'
+  );
+  await ensureColumnExists(
+    prisma,
+    'inventoryitem',
+    'accountingUsedNote',
+    'ALTER TABLE `inventoryitem` ADD COLUMN `accountingUsedNote` VARCHAR(255) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'wallet_transactions',
+    'orderId',
+    'ALTER TABLE `wallet_transactions` ADD COLUMN `orderId` INT NULL'
+  );
+
   try {
     await prisma.$executeRawUnsafe(`
       CREATE TABLE IF NOT EXISTS \`wallet_transactions\` (
