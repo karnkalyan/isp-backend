@@ -607,8 +607,17 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
             });
         }
 
+        const discModeSetting = await tx.iSPSettings.findFirst({
+            where: { ispId, key: 'discountAllocationMode' },
+            select: { value: true }
+        }).catch(() => null);
         const { allocateTaxAwareDiscount } = require('../utils/discountHelper');
-        const allocation = allocateTaxAwareDiscount(positiveCalcItems, discountWithTax, tscRate / 100);
+        const allocation = allocateTaxAwareDiscount(
+            positiveCalcItems,
+            discountWithTax,
+            tscRate / 100,
+            discModeSetting?.value || 'PROPORTIONAL_AMOUNT'
+        );
 
         for (const line of allocation.lines) {
             if (line.id) {

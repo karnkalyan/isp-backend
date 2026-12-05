@@ -288,8 +288,9 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     return ref !== 'DISCOUNT' && number(item.itemPrice) >= 0;
   });
 
+  const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
   const orderDiscount = extractOrderDiscountAmount(order);
-  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate);
+  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
 
   const detail = allocation.lines.map(line => ({
     item: line.itemName,
@@ -358,7 +359,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   return payload;
 }
 
-function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10) {
+function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAllocationMode = 'PROPORTIONAL_AMOUNT') {
   const lead = order.customer?.lead || {};
   const customerReferenceId = order.customer?.customerUniqueId || `CUST-${order.customerId}`;
   const isCreditInvoice =
@@ -372,7 +373,7 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10) {
   });
   const tscRate = number(tscPercentage || 10) / 100;
   const orderDiscount = extractOrderDiscountAmount(order);
-  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate);
+  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate, discountAllocationMode);
   const netAmount = allocation.netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : allocation.netTotal);
 
   return {
@@ -461,10 +462,11 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
   try {
     const itemsToUse = await buildAccountingItems(prisma, ispId, order, service);
     const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
+    const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
     const tscPct = number(tscSetting?.value || 10);
     const payload = service.code === SERVICE_CODES.NEPURIX
       ? await buildNepurixPayload(prisma, ispId, order, itemsToUse, service)
-      : buildTshulPayload(order, itemsToUse, tscPct);
+      : buildTshulPayload(order, itemsToUse, tscPct, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
     
     console.log(`[ACCOUNTING SYNC] Creating invoice on ${service.code} with payload:`, JSON.stringify(payload));
     const result = await service.client.sales.create(payload);

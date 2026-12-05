@@ -10,7 +10,7 @@ const round2 = (val) => Math.round((Number(val || 0) + Number.EPSILON) * 100) / 
  *   k   = totalDiscountWithTax / sum_{j in D}(W_j * M_j)
  *   d_i = k * W_i
  */
-function allocateTaxAwareDiscount(items, totalDiscountWithTax = 0, tscRate = 0.10) {
+function allocateTaxAwareDiscount(items, totalDiscountWithTax = 0, tscRate = 0.10, mode = 'PROPORTIONAL_AMOUNT') {
   const safeItems = Array.isArray(items) ? items : [];
   const targetDisc = Math.max(0, Number(totalDiscountWithTax || 0));
 
@@ -26,16 +26,32 @@ function allocateTaxAwareDiscount(items, totalDiscountWithTax = 0, tscRate = 0.1
   }
 
   const discountableSet = new Set(discountables);
+  const normMode = String(mode || 'PROPORTIONAL_AMOUNT').toUpperCase();
+
+  // Determine relative weight per discountable item:
+  // - PROPORTIONAL_AMOUNT (default): weight = pre-tax amount W_i
+  // - EQUAL_SPLIT: equal weight = 1 for every discountable item
+  // - HIGHEST_FIRST: 100% weight on the highest-priced discountable item
+  const weightMap = new Map();
+  if (normMode === 'HIGHEST_FIRST' && discountables.length > 0) {
+    const top = discountables.reduce((best, cur) => (Number(cur.itemPrice || 0) > Number(best.itemPrice || 0) ? cur : best), discountables[0]);
+    for (const it of discountables) weightMap.set(it, it === top ? Math.max(0, Number(it.itemPrice || 0)) : 0);
+  } else if (normMode === 'EQUAL_SPLIT') {
+    for (const it of discountables) weightMap.set(it, 1);
+  } else {
+    for (const it of discountables) weightMap.set(it, Math.max(0, Number(it.itemPrice || 0)));
+  }
+
   let denom = 0;
   for (const it of discountables) {
-    const w = Math.max(0, Number(it.itemPrice || 0));
+    const w = weightMap.get(it) || 0;
     const t = it.isTscApplicable === true ? Number(tscRate || 0) : 0;
     const v = it.isTaxable !== false ? 0.13 : 0;
     const m = (1 + t) * (1 + v);
     denom += w * m;
   }
 
-  const k = denom > 0 && targetDisc > 0 ? Math.min(1, targetDisc / denom) : 0;
+  const k = denom > 0 && targetDisc > 0 ? targetDisc / denom : 0;
 
   let subTotal = 0;
   let totalPreTaxDiscount = 0;
@@ -48,7 +64,8 @@ function allocateTaxAwareDiscount(items, totalDiscountWithTax = 0, tscRate = 0.1
   const lines = safeItems.map((it) => {
     const basic = Math.max(0, Number(it.itemPrice || 0));
     const isDisc = discountableSet.has(it) && k > 0;
-    const preTaxDisc = isDisc ? round2(basic * k) : 0;
+    const rawPreTaxDisc = isDisc ? (weightMap.get(it) || 0) * k : 0;
+    const preTaxDisc = isDisc ? Math.min(round2(basic), round2(rawPreTaxDisc)) : 0;
     const newBasic = Math.max(0, round2(basic - preTaxDisc));
     const t = it.isTscApplicable === true && newBasic > 0 ? Number(tscRate || 0) : 0;
     const isTaxable = it.isTaxable !== false;
