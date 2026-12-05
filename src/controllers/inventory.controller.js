@@ -180,9 +180,10 @@ async function listInventoryItems(req, res, next) {
         let items = [];
         let total = 0;
         let statusGroups = [];
+        let breakdownGroups = [];
 
         if (hasPagination) {
-            [items, total, statusGroups] = await Promise.all([
+            [items, total, statusGroups, breakdownGroups] = await Promise.all([
                 req.prisma.InventoryItem.findMany({
                     where,
                     orderBy: { updatedAt: 'desc' },
@@ -193,6 +194,12 @@ async function listInventoryItems(req, res, next) {
                 req.prisma.InventoryItem.groupBy({
                     by: ['status'],
                     where: baseWhereWithoutStatusFilter,
+                    _count: { _all: true }
+                }).catch(() => []),
+                req.prisma.InventoryItem.groupBy({
+                    by: ['type', 'status', 'branchId'],
+                    where: baseWhereWithoutStatusFilter,
+                    _sum: { qty: true },
                     _count: { _all: true }
                 }).catch(() => [])
             ]);
@@ -273,6 +280,48 @@ async function listInventoryItems(req, res, next) {
             const faultyCount = countByStatus.get('FAULTY') || 0;
             const returnedCount = countByStatus.get('RETURNED') || 0;
 
+            const bdBranchIds = [...new Set(breakdownGroups.map(g => g.branchId).filter(Boolean))];
+            const bdBranches = bdBranchIds.length
+                ? await req.prisma.Branch.findMany({ where: { id: { in: bdBranchIds } }, select: { id: true, name: true } }).catch(() => [])
+                : [];
+            const bdBranchMap = new Map(bdBranches.map(b => [b.id, b.name]));
+
+            const typeMap = new Map();
+            for (const row of breakdownGroups) {
+                const t = String(row.type || 'OTHER').toUpperCase().trim();
+                const qty = Number(row._sum?.qty ?? row._count?._all ?? 0);
+                if (!typeMap.has(t)) {
+                    typeMap.set(t, { type: t, total: 0, inStock: 0, branch: 0, customer: 0, technician: 0, faulty: 0, branchMap: new Map() });
+                }
+                const tb = typeMap.get(t);
+                tb.total += qty;
+                const bId = row.branchId || null;
+                const bName = bId ? (bdBranchMap.get(bId) || `Branch #${bId}`) : 'Main Office / HQ';
+                const bKey = String(bId || bName);
+                if (!tb.branchMap.has(bKey)) {
+                    tb.branchMap.set(bKey, { branchId: bId, branchName: bName, total: 0, inStock: 0, branch: 0, customer: 0, technician: 0, faulty: 0 });
+                }
+                const be = tb.branchMap.get(bKey);
+                be.total += qty;
+                const st = row.status;
+                if (st === 'IN_STOCK' || st === 'RETURNED') { tb.inStock += qty; be.inStock += qty; }
+                else if (st === 'ASSIGNED_TO_BRANCH') { tb.branch += qty; be.branch += qty; }
+                else if (st === 'ASSIGNED_TO_CUSTOMER' || st === 'INSTALLED_AT_CUSTOMER') { tb.customer += qty; be.customer += qty; }
+                else if (st === 'ASSIGNED_TO_USER' || st === 'ASSIGNED_TO_ROLE') { tb.technician += qty; be.technician += qty; }
+                else if (st === 'FAULTY') { tb.faulty += qty; be.faulty += qty; }
+                else { tb.inStock += qty; be.inStock += qty; }
+            }
+            const breakdown = Array.from(typeMap.values()).map(tb => ({
+                type: tb.type,
+                total: tb.total,
+                inStock: tb.inStock,
+                branch: tb.branch,
+                customer: tb.customer,
+                technician: tb.technician,
+                faulty: tb.faulty,
+                branchBreakdown: Array.from(tb.branchMap.values()).sort((x, y) => y.total - x.total)
+            })).sort((a, b) => b.total - a.total);
+
             return res.json({
                 items: enrichedItems,
                 pagination: {
@@ -289,7 +338,8 @@ async function listInventoryItems(req, res, next) {
                     customerAssigned: customerAssignedCount,
                     userAssigned: userAssignedCount,
                     unassigned: inStockCount + branchAssignedCount + returnedCount
-                }
+                },
+                breakdown
             });
         }
 
@@ -1115,8 +1165,10 @@ async function syncItemsFromAccounting(req, res, next) {
                 if (!itemName) continue;
                 const itemGroup = src.ItemGroup ?? src.itemGroup ?? null;
                 const itemCode = src.Code ?? src.code ?? null;
-                const unit = src.Unit ?? src.unit ?? null;
-                const unitSymbol = src.Symbol ?? src.symbol ?? src.UnitSymbol ?? src.unitSymbol ?? null;
+                const unit = src.Unit ?? src.unit ?? src.SalesUnit ?? src.PurchaseUnit ?? null;
+                const unitSymbol = src.Symbol ?? src.symbol ?? src.UnitSymbol ?? src.unitSymbol ?? src.SalesUnitSymbol ?? src.PurchaseUnitSymbol ?? null;
+                const rawQty = src.Quantity ?? src.StockQty ?? src.AvailableQty ?? src.CurrentStock ?? src.ClosingQty ?? src.Qty;
+                const parsedQty = rawQty !== undefined && rawQty !== null && !isNaN(Number(rawQty)) ? Math.max(0, Math.round(Number(rawQty))) : null;
                 const isTaxable = src.IsTaxable !== undefined ? Boolean(src.IsTaxable) : true;
                 const isTscApplied = Boolean(src.IsTSCApplied ?? src.IsExcisable ?? false);
                 const salesRate = src.SalesRate !== undefined && src.SalesRate !== null ? Number(src.SalesRate) : null;
@@ -1139,7 +1191,8 @@ async function syncItemsFromAccounting(req, res, next) {
 
                 const metadataPayload = {
                     name: itemName,
-                    type: existing ? existing.type : mappedType,
+                    type: existing ? (existing.accountingItemId ? mappedType : existing.type) : mappedType,
+                    ...(parsedQty !== null ? { qty: Math.max(1, parsedQty), availableQty: parsedQty } : {}),
                     accountingItemId: extId !== undefined && extId !== null ? String(extId) : null,
                     accountingItemKey: extKey ? String(extKey) : null,
                     accountingProvider: code,
