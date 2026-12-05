@@ -9,6 +9,7 @@ const { getRequestBaseUrl } = require('../utils/requestBaseUrl');
 const { enqueueJob } = require('../utils/backgroundQueue');
 const { serializeAuthUser } = require('../utils/permissionHelper');
 const createRateLimit = require('../middlewares/rateLimit');
+const { isIpAllowedByWhitelist, checkIspIpWhitelist } = require('../utils/ipWhitelistHelper');
 
 const loginAttemptBuckets = new Map();
 setInterval(() => {
@@ -27,54 +28,6 @@ function checkLoginRateLimit(key, maxAttempts = 5, windowMs = 60000) {
   }
   cur.count += 1;
   return cur.count <= maxAttempts;
-}
-
-function ipv4ToInt(ip) {
-  const parts = String(ip || '').trim().split('.');
-  if (parts.length !== 4) return null;
-  let num = 0;
-  for (const p of parts) {
-    if (!/^\d+$/.test(p)) return null;
-    const oct = Number(p);
-    if (oct < 0 || oct > 255) return null;
-    num = (num << 8) + oct;
-  }
-  return num >>> 0;
-}
-
-function isIpInCidrOrEntry(clientIp, entry) {
-  const ip = String(clientIp || '').trim().replace(/^::ffff:/i, '');
-  const rule = String(entry || '').trim().replace(/^::ffff:/i, '');
-  if (!ip || !rule) return false;
-  if (ip === rule) return true;
-
-  // Wildcard prefix e.g. 10.10.100.*
-  if (rule.includes('*')) {
-    const escaped = rule.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-    return new RegExp(`^${escaped}$`).test(ip);
-  }
-
-  // CIDR e.g. 10.10.100.0/24
-  if (rule.includes('/')) {
-    const [netIp, prefixStr] = rule.split('/');
-    const prefix = parseInt(prefixStr, 10);
-    const ipInt = ipv4ToInt(ip);
-    const netInt = ipv4ToInt(netIp);
-    if (ipInt !== null && netInt !== null && !isNaN(prefix) && prefix >= 0 && prefix <= 32) {
-      const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
-      return (ipInt & mask) === (netInt & mask);
-    }
-  }
-  return false;
-}
-
-function isIpAllowedByWhitelist(clientIp, whitelistRaw) {
-  const entries = String(whitelistRaw || '')
-    .split(/[\s,;]+/)
-    .map(s => s.trim())
-    .filter(Boolean);
-  if (entries.length === 0) return false;
-  return entries.some(entry => isIpInCidrOrEntry(clientIp, entry));
 }
 
 async function enforceLoginSecurityPolicies(req, res, user, identifier) {
@@ -103,6 +56,7 @@ async function enforceLoginSecurityPolicies(req, res, user, identifier) {
 
   // 2. IP / Network Whitelist (disabled by default -> allow all; when enabled -> allow whitelisted IPs/CIDRs only)
   const whitelistEnabled = String(settingsMap.loginIpWhitelistEnabled || 'false').toLowerCase() === 'true';
+  console.log(`[AUTH SECURITY] Login IP check user=${user?.email} clientIp=${clientIp} xff=${req.headers?.['x-forwarded-for'] || ''} xreal=${req.headers?.['x-real-ip'] || ''} req.ip=${req.ip} whitelistEnabled=${whitelistEnabled}`);
   if (whitelistEnabled) {
     if (!isIpAllowedByWhitelist(clientIp, settingsMap.loginIpWhitelist)) {
       console.warn(`[AUTH SECURITY] Blocked login from non-whitelisted IP ${clientIp} for ${user?.email}`);
@@ -409,6 +363,12 @@ async function refresh(req, res) {
 
   const user = await prisma.user.findUnique({ where: { id: payload.userId } });
   if (!user || user.isDeleted) return res.status(401).json({ error: 'User not found.' });
+
+  const ipCheck = await checkIspIpWhitelist(prisma, user.ispId, req);
+  if (!ipCheck.allowed) {
+    console.warn(`[AUTH SECURITY] Blocked token refresh from non-whitelisted IP ${ipCheck.clientIp} for ${user.email}`);
+    return res.status(403).json({ error: `Access denied: Your IP (${ipCheck.clientIp || 'unknown'}) is not in the allowed login IP/Network whitelist.` });
+  }
 
   const newAccessToken = signAccessToken(user.id, user.ispId);
 

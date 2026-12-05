@@ -2,6 +2,7 @@
 const jwt = require('jsonwebtoken');
 const { computeEffectivePermissions } = require('../utils/permissionHelper');
 const { ensureUiPermissionsOnce } = require('../controllers/roles.controller');
+const { checkIspIpWhitelist } = require('../utils/ipWhitelistHelper');
 
 if (!process.env.ACCESS_SECRET) {
   throw new Error('ACCESS_SECRET is not defined');
@@ -108,6 +109,13 @@ const isAuthenticatedMiddleware = (prisma) => {
 
     if (!user || user.isDeleted) {
       return res.status(401).json({ error: 'Unauthorized: User not found or deleted' });
+    }
+
+    const ipCheck = await checkIspIpWhitelist(prisma, user.ispId, req);
+    if (!ipCheck.allowed) {
+      return res.status(403).json({
+        error: `Access denied: Your IP (${ipCheck.clientIp || 'unknown'}) is not in the allowed login IP/Network whitelist.`
+      });
     }
 
     const userStatus = String(user.status || '').toLowerCase();
