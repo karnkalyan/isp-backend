@@ -159,8 +159,10 @@ async function buildPureNodeSqlDump(prisma, dbName) {
 async function createDatabaseBackupBuffer(prisma) {
   const dbInfo = parseMysqlUrl(process.env.DATABASE_URL || '');
   const dbName = dbInfo?.database || 'radius_manager';
-  const dateTag = new Date().toISOString().slice(0, 10);
-  const sqlFilename = `${dbName}-${dateTag}.sql`;
+  const now = new Date();
+  const dateTag = now.toISOString().slice(0, 10);
+  const timeTag = now.toISOString().slice(11, 19).replace(/:/g, '');
+  const sqlFilename = `${dbName}-${dateTag}-${timeTag}.sql`;
   const zipFilename = `${sqlFilename}.zip`;
   const tmpFile = path.join(os.tmpdir(), `isp-backup-${Date.now()}.sql`);
 
@@ -194,19 +196,49 @@ function parseBackupEmails(raw) {
     .filter(e => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
 }
 
-async function sendBackupEmail(prisma, ispId, recipientEmail) {
-  const mailHelper = require('../utils/mailHelper');
-  const recipients = parseBackupEmails(recipientEmail);
-  if (recipients.length === 0) {
-    throw new Error('At least one valid recipient email is required');
+function getLocalBackupDir(ispId) {
+  const dir = path.join(process.cwd(), 'backups', 'db', `isp-${Number(ispId) || 0}`);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
-  const { buffer, filename } = await createDatabaseBackupBuffer(prisma);
-  await mailHelper.sendMail(ispId, {
-    to: recipients.join(', '),
-    subject: `Database Backup - ${new Date().toISOString().slice(0, 10)}`,
-    html: `<p>Attached is your scheduled database backup (<strong>${filename}</strong>) generated at ${new Date().toLocaleString()}.</p>`,
-    attachments: [{ filename, content: buffer }]
-  }, { ignoreNotificationSetting: true });
+  return dir;
+}
+
+async function saveLocalDatabaseBackup(prisma, ispId, existingBackup = null) {
+  const backup = existingBackup || await createDatabaseBackupBuffer(prisma);
+  const dir = getLocalBackupDir(ispId);
+  const filepath = path.join(dir, path.basename(backup.filename));
+  fs.writeFileSync(filepath, backup.buffer);
+  const stat = fs.statSync(filepath);
+  return {
+    filename: path.basename(backup.filename),
+    filepath,
+    sizeBytes: stat.size,
+    createdAt: stat.mtime.toISOString(),
+    backup
+  };
+}
+
+async function runBackupAndOptionalEmail(prisma, ispId, recipientEmail) {
+  const saved = await saveLocalDatabaseBackup(prisma, ispId);
+  const recipients = parseBackupEmails(recipientEmail);
+  let emailedTo = [];
+  if (recipients.length > 0) {
+    const mailHelper = require('../utils/mailHelper');
+    await mailHelper.sendMail(ispId, {
+      to: recipients.join(', '),
+      subject: `Database Backup - ${new Date().toISOString().slice(0, 10)}`,
+      html: `<p>Attached is your scheduled database backup (<strong>${saved.filename}</strong>) generated at ${new Date().toLocaleString()}.</p>`,
+      attachments: [{ filename: saved.filename, content: saved.backup.buffer }]
+    }, { ignoreNotificationSetting: true });
+    emailedTo = recipients;
+  }
+  return {
+    filename: saved.filename,
+    sizeBytes: saved.sizeBytes,
+    createdAt: saved.createdAt,
+    emailedTo
+  };
 }
 
 function scheduleBackupJob(prisma, ispId, enabled, cronExpression, email) {
@@ -215,11 +247,11 @@ function scheduleBackupJob(prisma, ispId, enabled, cronExpression, email) {
     try { activeBackupTasks.get(key).stop(); } catch {}
     activeBackupTasks.delete(key);
   }
+  if (!enabled || !cron.validate(cronExpression)) return;
   const recipients = parseBackupEmails(email);
-  if (!enabled || recipients.length === 0 || !cron.validate(cronExpression)) return;
   const task = cron.schedule(cronExpression, async () => {
     try {
-      await sendBackupEmail(prisma, ispId, recipients.join(', '));
+      await runBackupAndOptionalEmail(prisma, ispId, recipients.join(', '));
     } catch (err) {
       console.error(`[DB BACKUP CRON] Failed for ISP ${ispId}:`, err.message);
     }
@@ -420,15 +452,12 @@ async function saveBackupSchedule(req, res, next) {
       return res.status(400).json({ error: 'Invalid cron expression (e.g. 0 2 * * *)' });
     }
     const recipients = parseBackupEmails(email);
-    if (enabled && recipients.length === 0) {
-      return res.status(400).json({ error: 'At least one valid recipient email is required when schedule is enabled' });
-    }
     const normalizedEmails = recipients.join(', ');
 
     const entries = [
       ['dbBackupCronEnabled', String(Boolean(enabled))],
       ['dbBackupCronExpression', String(cronExpression).trim()],
-      ['dbBackupEmail', normalizedEmails || String(email).trim()]
+      ['dbBackupEmail', normalizedEmails || String(email || '').trim()]
     ];
     for (const [key, value] of entries) {
       const existing = await req.prisma.iSPSettings.findFirst({
@@ -451,15 +480,78 @@ async function saveBackupSchedule(req, res, next) {
 async function sendBackupNow(req, res, next) {
   try {
     if (!isSystemAdmin(req)) {
-      return res.status(403).json({ error: 'Only system administrators can send database backups.' });
+      return res.status(403).json({ error: 'Only system administrators can create or send database backups.' });
     }
-    const { email } = req.body || {};
-    const recipients = parseBackupEmails(email);
-    if (recipients.length === 0) {
-      return res.status(400).json({ error: 'At least one valid recipient email is required' });
+    const { email = '' } = req.body || {};
+    const result = await runBackupAndOptionalEmail(req.prisma, req.ispId, email);
+    const msg = result.emailedTo.length > 0
+      ? `Local backup saved (${result.filename}) and emailed to ${result.emailedTo.join(', ')}`
+      : `Local backup saved (${result.filename})`;
+    return res.json({ success: true, message: msg, backup: result });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function listLocalBackups(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only system administrators can view local database backups.' });
     }
-    await sendBackupEmail(req.prisma, req.ispId, recipients.join(', '));
-    return res.json({ success: true, message: `Backup sent to ${recipients.join(', ')}` });
+    const dir = getLocalBackupDir(req.ispId);
+    const files = fs.readdirSync(dir)
+      .filter(f => f.endsWith('.sql.zip'))
+      .map(f => {
+        const st = fs.statSync(path.join(dir, f));
+        return {
+          filename: f,
+          sizeBytes: st.size,
+          createdAt: st.mtime.toISOString()
+        };
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return res.json({ backups: files });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function downloadLocalBackup(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only system administrators can download local database backups.' });
+    }
+    const safeName = path.basename(String(req.params.filename || ''));
+    if (!safeName || !safeName.endsWith('.sql.zip')) {
+      return res.status(400).json({ error: 'Invalid backup filename' });
+    }
+    const filepath = path.join(getLocalBackupDir(req.ispId), safeName);
+    if (!fs.existsSync(filepath)) {
+      return res.status(404).json({ error: 'Backup file not found' });
+    }
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    return res.sendFile(filepath);
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function deleteLocalBackup(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only system administrators can delete local database backups.' });
+    }
+    const safeName = path.basename(String(req.params.filename || ''));
+    if (!safeName || !safeName.endsWith('.sql.zip')) {
+      return res.status(400).json({ error: 'Invalid backup filename' });
+    }
+    const filepath = path.join(getLocalBackupDir(req.ispId), safeName);
+    if (!fs.existsSync(filepath)) {
+      return res.status(404).json({ error: 'Backup file not found' });
+    }
+    fs.unlinkSync(filepath);
+    return res.json({ success: true, message: `Deleted ${safeName}` });
   } catch (err) {
     return next(err);
   }
@@ -470,5 +562,8 @@ module.exports = {
   downloadBackup,
   getBackupSchedule,
   saveBackupSchedule,
-  sendBackupNow
+  sendBackupNow,
+  listLocalBackups,
+  downloadLocalBackup,
+  deleteLocalBackup
 };

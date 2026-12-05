@@ -5,7 +5,10 @@ const {
   downloadBackup,
   getBackupSchedule,
   saveBackupSchedule,
-  sendBackupNow
+  sendBackupNow,
+  listLocalBackups,
+  downloadLocalBackup,
+  deleteLocalBackup
 } = require('../controllers/secureSettings.controller');
 
 module.exports = (prisma) => {
@@ -22,6 +25,9 @@ module.exports = (prisma) => {
   router.get('/backup/schedule', auth, getBackupSchedule);
   router.put('/backup/schedule', auth, saveBackupSchedule);
   router.post('/backup/send-now', auth, sendBackupNow);
+  router.get('/backup/local', auth, listLocalBackups);
+  router.get('/backup/local/:filename', auth, downloadLocalBackup);
+  router.delete('/backup/local/:filename', auth, deleteLocalBackup);
 
   return router;
 };
