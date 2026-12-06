@@ -231,9 +231,11 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
       if (stbDev?.accountingItemName) finalName = stbDev.accountingItemName;
     }
     
-    // Tax rules from database OneTimeCharge record
-    let finalIsTaxable = charge.isTaxable !== false;
-    let finalIsTscApplicable = charge.isTscApplicable === true;
+    // Tax rules from database OneTimeCharge record (guarantee Internet=TSC+VAT and Support=VAT even if imported duplicate has 0)
+    const isInternetLine = /internet/i.test(finalName) || String(charge.referenceId || '').toUpperCase() === 'INT-INT';
+    const isSupportLine = /support/i.test(finalName) || String(charge.referenceId || '').toUpperCase() === 'INT-SM';
+    let finalIsTaxable = (isInternetLine || isSupportLine) ? true : (charge.isTaxable !== false);
+    let finalIsTscApplicable = isInternetLine ? true : (charge.isTscApplicable === true);
     const finalAllowDiscount = charge.allowDiscount === true;
 
     console.log(`[ACCOUNTING ITEM] "${finalName}" DB: isTaxable=${charge.isTaxable}, isTscApplicable=${charge.isTscApplicable} => resolved: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
