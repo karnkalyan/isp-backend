@@ -635,6 +635,31 @@ class WebSocketManager {
             }
         });
 
+        // Dedicated Task & Ticket real-time events (avoid polling on unrelated system notifications)
+        this.eventEmitter.on('task.assigned', (data) => {
+            if (data.userId) {
+                this.sendToUser(data.userId, 'task.assigned', data);
+            }
+        });
+
+        this.eventEmitter.on('task.updated', (data) => {
+            if (data.ispId) {
+                this.broadcastToRoom(`isp_${data.ispId}`, 'task.updated', data);
+            }
+        });
+
+        this.eventEmitter.on('ticket.assigned', (data) => {
+            if (data.userId) {
+                this.sendToUser(data.userId, 'ticket.assigned', data);
+            }
+        });
+
+        this.eventEmitter.on('ticket.updated', (data) => {
+            if (data.ispId) {
+                this.broadcastToRoom(`isp_${data.ispId}`, 'ticket.updated', data);
+            }
+        });
+
         // Command response events
         this.eventEmitter.on('command.response', (data) => {
             if (data.clientId) {

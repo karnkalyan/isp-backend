@@ -272,9 +272,20 @@ async function createTask(req, res, next) {
 
         await logAudit(req.prisma, createdById, 'TASK_CREATE', { id: task.id, title: task.title }, req);
 
+        const wsManager = req.app.get('webSocketManager');
+        if (wsManager) {
+            wsManager.emitEvent('task.updated', { ispId, task });
+            if (assignedToId) {
+                wsManager.emitEvent('task.assigned', {
+                    userId: Number(assignedToId),
+                    ispId,
+                    task
+                });
+            }
+        }
+
         if (assignedToId) {
             try {
-                const wsManager = req.app.get('webSocketManager');
                 await createSystemNotification(req.prisma, {
                     userId: Number(assignedToId),
                     ispId,
@@ -479,9 +490,20 @@ async function updateTask(req, res, next) {
             });
         }
 
+        const wsManager = req.app.get('webSocketManager');
+        if (wsManager) {
+            wsManager.emitEvent('task.updated', { ispId, task: updatedTask });
+            if (assignedToId !== undefined && Number(assignedToId) !== task.assignedToId && assignedToId) {
+                wsManager.emitEvent('task.assigned', {
+                    userId: Number(assignedToId),
+                    ispId,
+                    task: updatedTask
+                });
+            }
+        }
+
         if (assignedToId !== undefined && Number(assignedToId) !== task.assignedToId && assignedToId) {
             try {
-                const wsManager = req.app.get('webSocketManager');
                 await createSystemNotification(req.prisma, {
                     userId: Number(assignedToId),
                     ispId,

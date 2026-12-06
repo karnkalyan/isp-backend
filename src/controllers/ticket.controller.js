@@ -356,6 +356,14 @@ async function createTicket(req, res, next) {
         // Emit WebSocket notification
         const wsManager = req.app.get('webSocketManager');
         if (wsManager) {
+            wsManager.emitEvent('ticket.updated', { ispId, ticket });
+            if (assignedToId) {
+                wsManager.emitEvent('ticket.assigned', {
+                    userId: parseInt(assignedToId),
+                    ispId,
+                    ticket
+                });
+            }
             wsManager.emitEvent('system.notification', {
                 ispId,
                 type: 'info',
@@ -773,6 +781,14 @@ async function updateTicket(req, res, next) {
         // Emit WebSocket notification
         const wsManager = req.app.get('webSocketManager');
         if (wsManager) {
+            wsManager.emitEvent('ticket.updated', { ispId: ticket.ispId, ticket });
+            if (assignedToId !== undefined && Number(assignedToId) !== existing.assignedToId && assignedToId) {
+                wsManager.emitEvent('ticket.assigned', {
+                    userId: Number(assignedToId),
+                    ispId: ticket.ispId,
+                    ticket
+                });
+            }
             wsManager.emitEvent('system.notification', {
                 ispId: ticket.ispId,
                 type: 'info',
