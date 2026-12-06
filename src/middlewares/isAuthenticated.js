@@ -114,7 +114,7 @@ const isAuthenticatedMiddleware = (prisma) => {
     const ipCheck = await checkIspIpWhitelist(prisma, user.ispId, req);
     if (!ipCheck.allowed) {
       return res.status(403).json({
-        error: `Access denied: Your IP (${ipCheck.clientIp || 'unknown'}) is not in the allowed login IP/Network whitelist.`
+        error: 'Your IP address is not authorized.'
       });
     }
 

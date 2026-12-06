@@ -61,7 +61,7 @@ async function enforceLoginSecurityPolicies(req, res, user, identifier) {
     if (!isIpAllowedByWhitelist(clientIp, settingsMap.loginIpWhitelist)) {
       console.warn(`[AUTH SECURITY] Blocked login from non-whitelisted IP ${clientIp} for ${user?.email}`);
       res.status(403).json({
-        error: `Access denied: Your IP (${clientIp || 'unknown'}) is not in the allowed login IP/Network whitelist.`
+        error: 'Your IP address is not authorized.'
       });
       return false;
     }
@@ -367,7 +367,7 @@ async function refresh(req, res) {
   const ipCheck = await checkIspIpWhitelist(prisma, user.ispId, req);
   if (!ipCheck.allowed) {
     console.warn(`[AUTH SECURITY] Blocked token refresh from non-whitelisted IP ${ipCheck.clientIp} for ${user.email}`);
-    return res.status(403).json({ error: `Access denied: Your IP (${ipCheck.clientIp || 'unknown'}) is not in the allowed login IP/Network whitelist.` });
+    return res.status(403).json({ error: 'Your IP address is not authorized.' });
   }
 
   const newAccessToken = signAccessToken(user.id, user.ispId);
