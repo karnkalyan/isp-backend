@@ -1,5 +1,6 @@
 const JSZip = require('jszip');
 const PDFDocument = require('pdfkit');
+const { formatPaymentModeLabel } = require('../services/accountingInvoice.service');
 
 // Helper to convert JSON data to CSV string
 function convertToCSV(data, headers) {
@@ -1197,7 +1198,7 @@ async function getCollectionsReport(req, res, next) {
         // Load branches for hierarchy & user scoping
         const allBranches = await prisma.branch.findMany({
             where: { ispId, isDeleted: false },
-            select: { id: true, name: true, code: true, parentId: true },
+            select: { id: true, name: true, code: true, parentId: true, isReseller: true },
             orderBy: { name: 'asc' }
         });
         const branchById = new Map(allBranches.map(b => [b.id, b]));
@@ -1386,14 +1387,25 @@ async function getCollectionsReport(req, res, next) {
             );
             const totalAmount = round2(o.totalAmount || 0);
             const isPaid = Boolean(o.isPaid);
+            const isCancelledOrder = !o.isActive || String(o.paymentId || '').toUpperCase() === 'CANCELLED';
+            const isCreditOrder = !isCancelledOrder && !isPaid && String(o.paymentId || '').toUpperCase().includes('CREDIT');
             const cashAmount = isPaid ? totalAmount : 0;
-            const creditAmount = isPaid ? 0 : totalAmount;
-            const remainingAmount = isPaid ? 0 : totalAmount;
+            const creditAmount = isCreditOrder ? totalAmount : 0;
+            const remainingAmount = isPaid || isCancelledOrder ? 0 : totalAmount;
 
+            const isReseller = Boolean(orgObj?.isReseller || subObj?.isReseller || primaryBranch?.isReseller || (orgObj?.parentId && branchById.get(orgObj.parentId)?.isReseller));
             const isNew = firstOrderByCustomer.get(o.customerId) === o.id;
             const rechargeType = isNew ? 'NEW' : 'RENEW';
-            const resolvedPayMode = String(o.paymentId || (isPaid ? 'CASH' : 'CREDIT')).trim().toUpperCase();
-            const isNonBillable = Boolean(cust?.isFree) || totalAmount === 0 || resolvedPayMode === 'DISCOUNT_100' || resolvedPayMode === 'FREE';
+            const paymentMethodMap = new Map(paymentMethodRows.map(m => [String(m.code || '').toUpperCase(), m.name]));
+            const matchedMethodName = paymentMethodMap.get(String(o.paymentId || '').toUpperCase()) || null;
+            const resolvedPayMode = isCancelledOrder
+                ? 'CANCELLED'
+                : isPaid
+                    ? formatPaymentModeLabel({ value: o.paymentId, methodName: matchedMethodName, isReseller })
+                    : isCreditOrder
+                        ? formatPaymentModeLabel({ value: 'CREDIT', isCredit: true, isReseller })
+                        : 'UNPAID';
+            const isNonBillable = Boolean(cust?.isFree) || totalAmount === 0 || String(o.paymentId || '').toUpperCase() === 'DISCOUNT_100' || String(o.paymentId || '').toUpperCase() === 'FREE';
             const planName = o.packagePrice?.packagePlanDetails?.planName || (o.package ? `Plan #${o.packagePrice?.planId || ''}` : 'Custom / Non-Package');
             const packageName = o.packagePrice?.packageName || (items[0]?.itemName || 'Custom Invoice');
             const duration = o.packagePrice?.packageDuration || '';
@@ -1417,8 +1429,10 @@ async function getCollectionsReport(req, res, next) {
                 subBranchName: subObj?.name || null,
                 effectiveBranchId,
                 orgBranchLabel,
+                isReseller,
                 isCompanyDirect: !orgObj && !subObj,
                 invoiceId: o.invoiceId || '',
+                invoiceNumber: o.invoiceId || `INV-${String(o.id).padStart(4, '0')}`,
                 receiptNo: o.invoiceId || `#${o.id}`,
                 planId: o.packagePrice?.planId || null,
                 planName,
@@ -1433,7 +1447,9 @@ async function getCollectionsReport(req, res, next) {
                 discountAmount,
                 paymentMode: resolvedPayMode,
                 isPaid,
-                paymentStatus: isPaid ? 'PAID' : 'CREDIT',
+                isCredit: isCreditOrder,
+                isCancelled: isCancelledOrder,
+                paymentStatus: isCancelledOrder ? 'CANCELLED' : (isPaid ? 'PAID' : (isCreditOrder ? 'CREDIT' : 'PENDING')),
                 rechargeType,
                 isNonBillable,
                 accountSynced,
@@ -1499,7 +1515,7 @@ async function getCollectionsReport(req, res, next) {
             if (payStatusFilter === 'CREDIT' && row.isPaid) return false;
 
             // Payment mode
-            if (payModeFilter !== 'ALL' && row.paymentMode !== payModeFilter) return false;
+            if (payModeFilter !== 'ALL' && !String(row.paymentMode || '').toUpperCase().includes(payModeFilter)) return false;
 
             // Account sync status
             if (accSyncFilter === 'SENT' && !row.accountSynced) return false;
@@ -1723,6 +1739,535 @@ async function getCollectionsReport(req, res, next) {
     }
 }
 
+/**
+ * Billing Invoices Report
+ * Generate full billing invoice details list with Invoice Number, Order ID, Organization, Branch,
+ * Reseller tag, Date, Plan/Package, Amount, Discount, Status (Paid/Credit/Pending/Overdue/Cancelled),
+ * Payment Mode, and Accounting Reference.
+ */
+async function getInvoicesReport(req, res, next) {
+    try {
+        const prisma = req.prisma;
+        const ispId = Number(req.ispId);
+        const {
+            format = 'json',
+            startDate,
+            endDate,
+            dateField = 'orderDate', // orderDate | createdAt | packageEnd
+            organizationId = 'ALL',
+            branchId = 'ALL',
+            status = 'ALL', // ALL | PAID | CREDIT | PENDING | OVERDUE | CANCELLED
+            paymentMode = 'ALL',
+            planId = 'ALL',
+            packageId = 'ALL',
+            resellerFilter = 'ALL', // ALL | RESELLER | STANDARD
+            accountSync = 'ALL', // ALL | SENT | NOT_SENT
+            search = '',
+            withItems = 'false',
+            page = '1',
+            limit = '25'
+        } = req.query || {};
+
+        const exportFormat = String(format || 'json').trim().toLowerCase();
+        if (exportFormat !== 'json') {
+            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
+            const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
+            const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+            const canExport = isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'));
+            if (!canExport) {
+                return res.status(403).json({ error: 'You do not have permission to export reports.' });
+            }
+        }
+
+        const allBranches = await prisma.branch.findMany({
+            where: { ispId, isDeleted: false },
+            select: { id: true, name: true, code: true, parentId: true, isReseller: true },
+            orderBy: { name: 'asc' }
+        });
+        const branchById = new Map(allBranches.map(b => [b.id, b]));
+        const childBranchIdsByOrg = new Map();
+        for (const b of allBranches) {
+            if (b.parentId) {
+                if (!childBranchIdsByOrg.has(b.parentId)) childBranchIdsByOrg.set(b.parentId, new Set());
+                childBranchIdsByOrg.get(b.parentId).add(b.id);
+            }
+        }
+
+        let allowedBranchIds = null;
+        if (req.branchId) {
+            const seed = new Set([Number(req.branchId)]);
+            if (req.selectedBranchId) seed.add(Number(req.selectedBranchId));
+            if (Array.isArray(req.user?.userBranches)) {
+                req.user.userBranches.forEach(ub => {
+                    if (ub?.branchId) seed.add(Number(ub.branchId));
+                });
+            }
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const b of allBranches) {
+                    if (b.parentId && seed.has(b.parentId) && !seed.has(b.id)) {
+                        seed.add(b.id);
+                        changed = true;
+                    }
+                }
+            }
+            allowedBranchIds = seed;
+        }
+
+        const validDateFields = new Set(['orderDate', 'createdAt', 'packageEnd']);
+        const dateCol = validDateFields.has(dateField) ? dateField : 'orderDate';
+        const dateFilter = {};
+        if (startDate && startDate !== 'ALL') {
+            const d = new Date(startDate);
+            if (!isNaN(d.getTime())) {
+                d.setHours(0, 0, 0, 0);
+                dateFilter.gte = d;
+            }
+        }
+        if (endDate && endDate !== 'ALL') {
+            const d = new Date(endDate);
+            if (!isNaN(d.getTime())) {
+                d.setHours(23, 59, 59, 999);
+                dateFilter.lte = d;
+            }
+        }
+
+        const [orders, allPlans, allPackages, paymentMethodRows] = await Promise.all([
+            prisma.customerOrderManagement.findMany({
+                where: {
+                    isDeleted: false,
+                    customer: { ispId },
+                    ...(Object.keys(dateFilter).length > 0 ? { [dateCol]: dateFilter } : {})
+                },
+                include: {
+                    items: true,
+                    packagePrice: {
+                        include: {
+                            packagePlanDetails: { select: { id: true, planName: true } }
+                        }
+                    },
+                    customer: {
+                        select: {
+                            id: true,
+                            customerUniqueId: true,
+                            branchId: true,
+                            subBranchId: true,
+                            isFree: true,
+                            lead: {
+                                select: {
+                                    firstName: true,
+                                    middleName: true,
+                                    lastName: true,
+                                    phoneNumber: true,
+                                    email: true
+                                }
+                            },
+                            connectionUsers: {
+                                where: { isDeleted: false },
+                                select: { username: true },
+                                take: 1
+                            }
+                        }
+                    }
+                },
+                orderBy: [{ [dateCol]: 'desc' }, { id: 'desc' }],
+                take: 15000
+            }),
+            prisma.packagePlan.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, planName: true },
+                orderBy: { planName: 'asc' }
+            }).catch(() => []),
+            prisma.packagePrice.findMany({
+                where: { ispId, isDeleted: false },
+                select: { id: true, planId: true, packageName: true, packageDuration: true, price: true },
+                orderBy: { packageName: 'asc' }
+            }).catch(() => []),
+            prisma.billingPaymentMethod.findMany({
+                where: { ispId },
+                select: { id: true, code: true, name: true },
+                orderBy: { name: 'asc' }
+            }).catch(() => [])
+        ]);
+
+        const paymentMethodById = new Map(paymentMethodRows.map(m => [m.id, m]));
+        const paymentMethodByCode = new Map(paymentMethodRows.map(m => [String(m.code || '').toUpperCase(), m]));
+        const now = new Date();
+        const round2 = (v) => Math.round(Number(v || 0) * 100) / 100;
+
+        const enriched = orders.map(o => {
+            const cust = o.customer;
+            const rawBranchId = cust?.branchId ? Number(cust.branchId) : null;
+            const rawSubId = cust?.subBranchId ? Number(cust.subBranchId) : null;
+
+            const primaryBranch = rawBranchId ? branchById.get(rawBranchId) : null;
+            const subBranch = rawSubId ? branchById.get(rawSubId) : null;
+
+            let orgObj = null;
+            let branchObj = null;
+            if (subBranch) {
+                branchObj = subBranch;
+                orgObj = subBranch.parentId ? branchById.get(subBranch.parentId) : primaryBranch;
+            } else if (primaryBranch) {
+                if (primaryBranch.parentId) {
+                    branchObj = primaryBranch;
+                    orgObj = branchById.get(primaryBranch.parentId) || null;
+                } else {
+                    orgObj = primaryBranch;
+                }
+            }
+
+            const isReseller = Boolean(
+                orgObj?.isReseller ||
+                branchObj?.isReseller ||
+                primaryBranch?.isReseller ||
+                (orgObj?.parentId && branchById.get(orgObj.parentId)?.isReseller)
+            );
+
+            const orgBranchLabel = orgObj && branchObj
+                ? `${orgObj.name} / ${branchObj.name}`
+                : orgObj
+                    ? orgObj.name
+                    : branchObj
+                        ? branchObj.name
+                        : 'Company Direct';
+
+            const lead = cust?.lead;
+            const customerName = lead
+                ? [lead.firstName, lead.middleName, lead.lastName].filter(Boolean).join(' ').trim()
+                : (cust?.customerUniqueId || `Customer #${o.customerId}`);
+            const username = cust?.connectionUsers?.[0]?.username || cust?.customerUniqueId || '';
+            const phone = lead?.phoneNumber || '';
+
+            const items = Array.isArray(o.items) ? o.items : [];
+            const discountAmount = round2(
+                items
+                    .filter(it => Number(it.itemPrice) < 0 || String(it.referenceId || '').toUpperCase() === 'DISCOUNT')
+                    .reduce((sum, it) => sum + Math.abs(Number(it.itemPrice || 0)), 0)
+            );
+            const totalAmount = round2(o.totalAmount || 0);
+            const isCancelled = !o.isActive || String(o.paymentId || '').toUpperCase() === 'CANCELLED';
+            const isPaid = !isCancelled && Boolean(o.isPaid);
+            const isCredit = !isCancelled && !isPaid && String(o.paymentId || '').toUpperCase().includes('CREDIT');
+            const isOverdue = !isCancelled && !isPaid && !isCredit && Boolean(o.packageEnd && new Date(o.packageEnd) < now);
+            const invoiceStatus = isCancelled ? 'CANCELLED' : (isPaid ? 'PAID' : (isCredit ? 'CREDIT' : (isOverdue ? 'OVERDUE' : 'PENDING')));
+
+            const pmRecord = (o.paymentMethodId ? paymentMethodById.get(o.paymentMethodId) : null)
+                || paymentMethodByCode.get(String(o.paymentId || '').toUpperCase())
+                || null;
+
+            const resolvedPaymentMode = isCancelled
+                ? 'Cancelled'
+                : isPaid
+                    ? formatPaymentModeLabel({ value: o.paymentId, methodName: pmRecord?.name, isReseller })
+                    : isCredit
+                        ? formatPaymentModeLabel({ value: 'CREDIT', isCredit: true, isReseller })
+                        : 'Unpaid';
+
+            const planName = o.packagePrice?.packagePlanDetails?.planName || (o.package ? `Plan #${o.packagePrice?.planId || ''}` : 'Custom Invoice');
+            const packageName = o.packagePrice?.packageName || (items[0]?.itemName || 'Custom Invoice');
+            const duration = o.packagePrice?.packageDuration || '';
+            const dateVal = o[dateCol] || o.orderDate || o.createdAt;
+            const dateKey = dateVal ? new Date(dateVal).toISOString().slice(0, 10) : '';
+            const billingInvoiceNo = o.invoiceId || `INV-${String(o.id).padStart(4, '0')}`;
+
+            return {
+                id: o.id,
+                orderId: `#${o.id}`,
+                invoiceNumber: billingInvoiceNo,
+                rawInvoiceId: o.invoiceId || null,
+                hasOfficialInvoiceNo: Boolean(o.invoiceId),
+                orderDate: o.orderDate,
+                createdAt: o.createdAt,
+                dueDate: o.packageEnd,
+                dateKey,
+                customerId: o.customerId,
+                customerUniqueId: cust?.customerUniqueId || `CUST-${o.customerId}`,
+                customerName,
+                username,
+                phone,
+                organizationId: orgObj?.id || null,
+                organizationName: orgObj?.name || 'Company Direct',
+                branchId: branchObj?.id || null,
+                branchName: branchObj?.name || '—',
+                effectiveBranchId: branchObj?.id || orgObj?.id || null,
+                orgBranchLabel,
+                isReseller,
+                planId: o.packagePrice?.planId || null,
+                planName,
+                packageId: o.package || null,
+                packageName,
+                duration,
+                packageLabel: duration ? `${planName} - ${packageName} (${duration})` : `${planName}${packageName && packageName !== planName ? ` - ${packageName}` : ''}`,
+                totalAmount,
+                discountAmount,
+                status: invoiceStatus,
+                paymentMode: resolvedPaymentMode,
+                isPaid,
+                isCredit,
+                isCancelled,
+                accountSynced: Boolean(o.accountingInvoiceId),
+                accountingProvider: o.accountingProvider || null,
+                accountingInvoiceId: o.accountingInvoiceId || null,
+                accountingInvoiceUrl: o.accountingInvoiceUrl || null,
+                remarks: items.filter(i => Number(i.itemPrice) < 0).map(i => i.itemName).join('; ') || '',
+                items: items.map(i => ({
+                    id: i.id,
+                    itemName: i.itemName,
+                    referenceId: i.referenceId || null,
+                    itemPrice: round2(i.itemPrice)
+                }))
+            };
+        });
+
+        const orgFilterId = organizationId && organizationId !== 'ALL' ? Number(organizationId) : null;
+        const branchFilterId = branchId && branchId !== 'ALL' ? Number(branchId) : null;
+        const planFilterId = planId && planId !== 'ALL' ? Number(planId) : null;
+        const pkgFilterId = packageId && packageId !== 'ALL' ? Number(packageId) : null;
+        const statusFilter = String(status || 'ALL').trim().toUpperCase();
+        const payModeFilter = String(paymentMode || 'ALL').trim().toUpperCase();
+        const resellerMode = String(resellerFilter || 'ALL').trim().toUpperCase();
+        const accSyncFilter = String(accountSync || 'ALL').trim().toUpperCase();
+        const searchTerm = String(search || '').trim().toLowerCase();
+
+        const filtered = enriched.filter(row => {
+            if (allowedBranchIds) {
+                const matchScope =
+                    (row.branchId && allowedBranchIds.has(row.branchId)) ||
+                    (row.organizationId && allowedBranchIds.has(row.organizationId));
+                if (!matchScope) return false;
+            }
+            if (orgFilterId && !isNaN(orgFilterId)) {
+                const orgAndSubs = new Set([orgFilterId, ...(childBranchIdsByOrg.get(orgFilterId) || [])]);
+                const matchesOrg =
+                    (row.organizationId && orgAndSubs.has(row.organizationId)) ||
+                    (row.branchId && orgAndSubs.has(row.branchId));
+                if (!matchesOrg) return false;
+            }
+            if (branchFilterId && !isNaN(branchFilterId)) {
+                if (row.branchId !== branchFilterId && row.effectiveBranchId !== branchFilterId) {
+                    return false;
+                }
+            }
+            if (statusFilter !== 'ALL' && row.status !== statusFilter) return false;
+            if (payModeFilter !== 'ALL' && !String(row.paymentMode || '').toUpperCase().includes(payModeFilter)) return false;
+            if (planFilterId && !isNaN(planFilterId) && Number(row.planId) !== planFilterId) return false;
+            if (pkgFilterId && !isNaN(pkgFilterId) && Number(row.packageId) !== pkgFilterId) return false;
+            if (resellerMode === 'RESELLER' && !row.isReseller) return false;
+            if (resellerMode === 'STANDARD' && row.isReseller) return false;
+            if (accSyncFilter === 'SENT' && !row.accountSynced) return false;
+            if (accSyncFilter === 'NOT_SENT' && row.accountSynced) return false;
+            if (searchTerm) {
+                const hay = `${row.id} ${row.invoiceNumber} ${row.rawInvoiceId || ''} ${row.customerName} ${row.username} ${row.phone} ${row.customerUniqueId} ${row.orgBranchLabel} ${row.planName} ${row.packageName} ${row.paymentMode} ${row.accountingInvoiceId || ''}`.toLowerCase();
+                if (!hay.includes(searchTerm)) return false;
+            }
+            return true;
+        });
+
+        if (exportFormat !== 'json') {
+            const includeItems = String(withItems).toLowerCase() === 'true';
+            const totalBilled = filtered.reduce((s, r) => s + r.totalAmount, 0);
+            const totalDisc = filtered.reduce((s, r) => s + r.discountAmount, 0);
+
+            const exportData = filtered.map(r => ({
+                invoiceNumber: r.invoiceNumber,
+                orderId: r.orderId,
+                billingDate: r.orderDate ? new Date(r.orderDate).toLocaleDateString() : '',
+                dueDate: r.dueDate ? new Date(r.dueDate).toLocaleDateString() : '',
+                organization: r.organizationName,
+                branch: r.branchName,
+                reseller: r.isReseller ? 'Yes' : 'No',
+                customerName: r.customerName,
+                customerCode: r.customerUniqueId,
+                username: r.username,
+                phone: r.phone,
+                packageName: r.packageLabel,
+                discount: r.discountAmount.toFixed(2),
+                amount: r.totalAmount.toFixed(2),
+                status: r.status,
+                paymentMode: r.paymentMode,
+                accountingRef: r.accountingInvoiceId ? `${r.accountingProvider || 'ACC'} #${r.accountingInvoiceId}` : 'Not Synced',
+                ...(includeItems ? { items: r.items.map(it => `${it.itemName}: NPR ${it.itemPrice}`).join(' | ') } : {}),
+                remarks: r.remarks
+            }));
+
+            exportData.push({
+                invoiceNumber: `TOTAL (${filtered.length} Invoices)`,
+                orderId: '',
+                billingDate: '',
+                dueDate: '',
+                organization: '',
+                branch: '',
+                reseller: '',
+                customerName: '',
+                customerCode: '',
+                username: '',
+                phone: '',
+                packageName: '',
+                discount: round2(totalDisc).toFixed(2),
+                amount: round2(totalBilled).toFixed(2),
+                status: '',
+                paymentMode: '',
+                accountingRef: '',
+                ...(includeItems ? { items: '' } : {}),
+                remarks: ''
+            });
+
+            const headers = {
+                invoiceNumber: 'Billing Invoice No',
+                orderId: 'Order ID',
+                billingDate: 'Billing Date',
+                dueDate: 'Due Date',
+                organization: 'Organization',
+                branch: 'Branch',
+                reseller: 'Reseller',
+                customerName: 'Customer Name',
+                customerCode: 'Customer ID',
+                username: 'Username',
+                phone: 'Phone',
+                packageName: 'Plan / Package',
+                discount: 'Discount (NPR)',
+                amount: 'Amount (NPR)',
+                status: 'Status',
+                paymentMode: 'Payment Mode',
+                accountingRef: 'Accounting Invoice',
+                ...(includeItems ? { items: 'Line Items' } : {}),
+                remarks: 'Remarks'
+            };
+
+            const title = `Billing Invoices Report${startDate && startDate !== 'ALL' ? ` (${startDate} to ${endDate && endDate !== 'ALL' ? endDate : 'Today'})` : ''}`;
+            return exportRows(req, res, title, 'billing_invoices_report', exportData, headers);
+        }
+
+        const summary = {
+            totalCount: filtered.length,
+            totalAmount: 0,
+            paidCount: 0,
+            paidAmount: 0,
+            creditCount: 0,
+            creditAmount: 0,
+            pendingCount: 0,
+            pendingAmount: 0,
+            overdueCount: 0,
+            overdueAmount: 0,
+            cancelledCount: 0,
+            cancelledAmount: 0,
+            totalDiscount: 0
+        };
+
+        const byOrgBranchMap = new Map();
+        const byPayModeMap = new Map();
+        const byDateMap = new Map();
+
+        for (const r of filtered) {
+            summary.totalAmount = round2(summary.totalAmount + r.totalAmount);
+            summary.totalDiscount = round2(summary.totalDiscount + r.discountAmount);
+            if (r.status === 'PAID') {
+                summary.paidCount += 1;
+                summary.paidAmount = round2(summary.paidAmount + r.totalAmount);
+            } else if (r.status === 'CREDIT') {
+                summary.creditCount += 1;
+                summary.creditAmount = round2(summary.creditAmount + r.totalAmount);
+            } else if (r.status === 'OVERDUE') {
+                summary.overdueCount += 1;
+                summary.overdueAmount = round2(summary.overdueAmount + r.totalAmount);
+            } else if (r.status === 'CANCELLED') {
+                summary.cancelledCount += 1;
+                summary.cancelledAmount = round2(summary.cancelledAmount + r.totalAmount);
+            } else {
+                summary.pendingCount += 1;
+                summary.pendingAmount = round2(summary.pendingAmount + r.totalAmount);
+            }
+
+            const obKey = `${r.organizationId || 0}:${r.branchId || 0}`;
+            if (!byOrgBranchMap.has(obKey)) {
+                byOrgBranchMap.set(obKey, {
+                    organizationName: r.organizationName,
+                    branchName: r.branchName,
+                    label: r.orgBranchLabel,
+                    isReseller: r.isReseller,
+                    count: 0,
+                    totalAmount: 0,
+                    paidAmount: 0,
+                    creditAmount: 0,
+                    pendingAmount: 0,
+                    discount: 0
+                });
+            }
+            const ob = byOrgBranchMap.get(obKey);
+            ob.count += 1;
+            ob.totalAmount = round2(ob.totalAmount + r.totalAmount);
+            ob.discount = round2(ob.discount + r.discountAmount);
+            if (r.status === 'PAID') ob.paidAmount = round2(ob.paidAmount + r.totalAmount);
+            else if (r.status === 'CREDIT') ob.creditAmount = round2(ob.creditAmount + r.totalAmount);
+            else if (r.status !== 'CANCELLED') ob.pendingAmount = round2(ob.pendingAmount + r.totalAmount);
+
+            const pmKey = r.paymentMode || 'Unpaid';
+            if (!byPayModeMap.has(pmKey)) {
+                byPayModeMap.set(pmKey, { paymentMode: pmKey, count: 0, amount: 0, discount: 0 });
+            }
+            const pm = byPayModeMap.get(pmKey);
+            pm.count += 1;
+            pm.amount = round2(pm.amount + r.totalAmount);
+            pm.discount = round2(pm.discount + r.discountAmount);
+
+            const dk = r.dateKey || 'Unknown';
+            if (!byDateMap.has(dk)) {
+                byDateMap.set(dk, { date: dk, count: 0, totalAmount: 0, paidAmount: 0, creditAmount: 0, pendingAmount: 0, discount: 0 });
+            }
+            const db = byDateMap.get(dk);
+            db.count += 1;
+            db.totalAmount = round2(db.totalAmount + r.totalAmount);
+            db.discount = round2(db.discount + r.discountAmount);
+            if (r.status === 'PAID') db.paidAmount = round2(db.paidAmount + r.totalAmount);
+            else if (r.status === 'CREDIT') db.creditAmount = round2(db.creditAmount + r.totalAmount);
+            else if (r.status !== 'CANCELLED') db.pendingAmount = round2(db.pendingAmount + r.totalAmount);
+        }
+
+        const pageNum = Math.max(1, parseInt(page, 10) || 1);
+        const pageSize = Math.min(200, Math.max(10, parseInt(limit, 10) || 25));
+        const total = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        const safePage = Math.min(pageNum, totalPages);
+        const paginatedRows = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+
+        const visibleBranches = allowedBranchIds
+            ? allBranches.filter(b => allowedBranchIds.has(b.id))
+            : allBranches;
+        const organizations = visibleBranches.filter(b => !b.parentId);
+        const subBranches = visibleBranches.filter(b => Boolean(b.parentId));
+
+        const modeSet = new Set(['Cash', 'Credit', 'eSewa', 'Khalti', 'Bank Transfer', 'Reseller - Cash', 'Reseller - Credit', 'Reseller - eSewa']);
+        paymentMethodRows.forEach(m => { if (m.name) modeSet.add(m.name); });
+        enriched.forEach(r => { if (r.paymentMode) modeSet.add(r.paymentMode); });
+
+        return res.json({
+            success: true,
+            data: {
+                isGlobal: !req.branchId,
+                summary,
+                rows: paginatedRows,
+                pagination: { page: safePage, limit: pageSize, total, totalPages },
+                breakdowns: {
+                    byOrganizationBranch: Array.from(byOrgBranchMap.values()).sort((a, b) => b.totalAmount - a.totalAmount),
+                    byPaymentMode: Array.from(byPayModeMap.values()).sort((a, b) => b.amount - a.amount),
+                    byDate: Array.from(byDateMap.values()).sort((a, b) => b.date.localeCompare(a.date))
+                },
+                filterOptions: {
+                    organizations,
+                    subBranches,
+                    plans: allPlans,
+                    packages: allPackages,
+                    paymentModes: Array.from(modeSet).sort()
+                }
+            }
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     getTasksReport,
     getTicketsReport,
@@ -1737,5 +2282,6 @@ module.exports = {
     getAsteriskLogsReport,
     getSmsLogsReport,
     getExternalPaymentsReport,
-    getCollectionsReport
+    getCollectionsReport,
+    getInvoicesReport
 };
