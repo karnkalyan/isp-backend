@@ -1852,9 +1852,12 @@ async function assertCanConvertTrialToActive(prisma, { req, customer, subscripti
     const isTrialCustomer = !customer?.isRechargeable || Boolean(subscription?.isTrial);
     if (!isTrialCustomer) return { ok: true };
 
-    const roleName = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-    const isAdmin = ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleName);
-    if (isAdmin && !req.branchId) {
+    const roleName = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    const isGlobalOrAdmin =
+        ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin', 'global support', 'global_support', 'global manager', 'global technical', 'global marketing'].includes(roleName) ||
+        roleName.startsWith('global ') ||
+        roleName.startsWith('global_');
+    if (isGlobalOrAdmin) {
         return { ok: true };
     }
 
@@ -1866,7 +1869,7 @@ async function assertCanConvertTrialToActive(prisma, { req, customer, subscripti
         return {
             ok: false,
             status: 403,
-            error: 'Converting trial subscribers to active by branches is disabled in System Settings. Only an administrator can recharge trial customers.'
+            error: 'Converting trial subscribers to active by branches is disabled in Master System Settings. Only an administrator or global support can recharge trial customers.'
         };
     }
 
