@@ -12,7 +12,7 @@ const { GenieACSClient } = require('../../services/genieacs.service');
 const { AakashSmsClient } = require('../../services/akashsms.service');
 const { SparrowSmsClient } = require('../../services/sparrowsms.service');
 const { ExternalPaymentClient } = require('../../services/externalPayment.service');
-const { SERVICE_CODES } = require('../serviceConstants');
+const { SERVICE_CODES, SERVICE_CATEGORIES } = require('../serviceConstants');
 const prisma = require('../../../prisma/client');
 
 class ServiceFactory {
@@ -357,18 +357,36 @@ class ServiceFactory {
     }
 
     /**
-     * Get active or default billing service clients
-     * @returns {Promise<Array<{code: string, client: Object}>>} array of active clients
+     * Resolve the single active/default service + client for a service category
+     * (e.g., BILLING/ACCOUNTING or VOIP), repairing isDefault flags when needed.
+     * @returns {Promise<{code: string, name: string, category: string, ispService: Object, client: Object} | null>}
      */
-    static async getActiveBillingClients(ispId, prismaClient = prisma) {
+    static async getActiveServiceByCategory(ispId, categories = [], prismaClient = prisma, options = {}) {
         if (!ispId) {
-            throw new Error('ISP ID is required to fetch active billing clients.');
+            throw new Error('ISP ID is required to fetch active category service.');
         }
 
-        const billingServices = await prismaClient.iSPService.findMany({
+        const {
+            fallbackCodes = [],
+            requireBaseUrl = false,
+            requireCredentials = true,
+            includeClient = true
+        } = options;
+
+        const categoryList = Array.isArray(categories) ? categories : [categories];
+        const serviceWhere = {
+            isActive: true,
+            isDeleted: false,
+            OR: [
+                ...(categoryList.length > 0 ? [{ category: { in: categoryList } }] : []),
+                ...(fallbackCodes.length > 0 ? [{ code: { in: fallbackCodes } }] : [])
+            ]
+        };
+
+        const matchingServices = await prismaClient.iSPService.findMany({
             where: {
                 ispId: Number(ispId),
-                service: { code: { in: [SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX] }, isActive: true, isDeleted: false },
+                service: serviceWhere,
                 isActive: true,
                 isEnabled: true,
                 isDeleted: false
@@ -378,46 +396,95 @@ class ServiceFactory {
                 credentials: {
                     where: { isActive: true, isDeleted: false }
                 }
-            }
+            },
+            orderBy: { id: 'asc' }
         });
 
-        const activeServices = billingServices.filter(
-            s => s.isActive && s.isEnabled && s.baseUrl && Array.isArray(s.credentials) && s.credentials.length > 0
-        );
-        const clients = [];
+        const activeServices = matchingServices.filter((s) => {
+            if (!s.isActive || !s.isEnabled) return false;
+            if (requireBaseUrl && !s.baseUrl) return false;
+            if (requireCredentials && (!Array.isArray(s.credentials) || s.credentials.length === 0)) return false;
+            return true;
+        });
 
-        if (activeServices.length > 0) {
-            // Accounting providers are mutually exclusive. Select exactly one
-            // enabled default and repair legacy configurations that have no
-            // default (or more than one default) while loading the provider.
-            const defaultServices = activeServices.filter(s => {
-                const config = s.config && typeof s.config === 'object' ? s.config : {};
-                return config.isDefault === true;
-            });
-            const selectedService = defaultServices[0] || activeServices[0];
+        if (activeServices.length === 0) {
+            return null;
+        }
 
-            if (defaultServices.length !== 1) {
-                await Promise.all(activeServices.map(service => {
-                    const currentConfig = service.config && typeof service.config === 'object' ? service.config : {};
-                    const shouldBeDefault = service.id === selectedService.id;
-                    if (currentConfig.isDefault === shouldBeDefault) return Promise.resolve();
-                    return prismaClient.iSPService.update({
-                        where: { id: service.id },
-                        data: { config: { ...currentConfig, isDefault: shouldBeDefault } }
-                    });
-                }));
-            }
-            for (const service of [selectedService]) {
-                try {
-                    const client = await this.getClient(service.service.code, Number(ispId), prismaClient);
-                    clients.push({ code: service.service.code, client });
-                } catch (err) {
-                    console.error(`[ServiceFactory] Failed to initialize active client for ${service.service.code}:`, err.message);
-                }
+        const defaultServices = activeServices.filter((s) => {
+            const config = s.config && typeof s.config === 'object' ? s.config : {};
+            return config.isDefault === true;
+        });
+        const selectedService = defaultServices[0] || activeServices[0];
+
+        if (defaultServices.length !== 1) {
+            await Promise.all(activeServices.map((service) => {
+                const currentConfig = service.config && typeof service.config === 'object' ? service.config : {};
+                const shouldBeDefault = service.id === selectedService.id;
+                if (currentConfig.isDefault === shouldBeDefault) return Promise.resolve();
+                return prismaClient.iSPService.update({
+                    where: { id: service.id },
+                    data: { config: { ...currentConfig, isDefault: shouldBeDefault } }
+                });
+            }));
+        }
+
+        const code = selectedService.service?.code;
+        let client = null;
+        if (includeClient && code) {
+            try {
+                client = await this.getClient(code, Number(ispId), prismaClient);
+            } catch (err) {
+                console.error(`[ServiceFactory] Failed to initialize active client for ${code}:`, err.message);
             }
         }
 
-        return clients;
+        return {
+            code,
+            name: selectedService.service?.name || code,
+            category: selectedService.service?.category || categoryList[0] || 'OTHER',
+            ispService: selectedService,
+            client
+        };
+    }
+
+    /**
+     * Get the single active/default accounting service & client for an ISP
+     */
+    static async getActiveAccountingService(ispId, prismaClient = prisma, options = {}) {
+        const accountingCategories = [SERVICE_CATEGORIES.BILLING, 'ACCOUNTING'].filter(Boolean);
+        return this.getActiveServiceByCategory(ispId, accountingCategories, prismaClient, {
+            fallbackCodes: [SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX],
+            requireBaseUrl: true,
+            requireCredentials: true,
+            includeClient: true,
+            ...options
+        });
+    }
+
+    /**
+     * Get the single active/default VoIP service & client for an ISP
+     */
+    static async getActiveVoipService(ispId, prismaClient = prisma, options = {}) {
+        return this.getActiveServiceByCategory(ispId, [SERVICE_CATEGORIES.VOIP || 'VOIP'], prismaClient, {
+            fallbackCodes: [SERVICE_CODES.ASTERISK, SERVICE_CODES.YEASTAR],
+            requireBaseUrl: false,
+            requireCredentials: false,
+            includeClient: false,
+            ...options
+        });
+    }
+
+    /**
+     * Get active or default billing/accounting service clients
+     * @returns {Promise<Array<{code: string, client: Object}>>} array of active clients
+     */
+    static async getActiveBillingClients(ispId, prismaClient = prisma) {
+        const active = await this.getActiveAccountingService(ispId, prismaClient);
+        if (!active || !active.client) {
+            return [];
+        }
+        return [{ code: active.code, client: active.client }];
     }
 
     /**

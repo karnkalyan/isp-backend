@@ -426,46 +426,39 @@ class ServiceController {
         }
       }
 
-      // If service is a VOIP service and is marked as default, unmark other VOIP services
-      if ((serviceCode === SERVICE_CODES.YEASTAR || serviceCode === SERVICE_CODES.ASTERISK) && config && config.isDefault === true) {
-        const otherCode = serviceCode === SERVICE_CODES.YEASTAR ? SERVICE_CODES.ASTERISK : SERVICE_CODES.YEASTAR;
-        const otherService = await this.prisma.service.findUnique({
-          where: { code: otherCode }
-        });
-        if (otherService) {
-          const otherIspService = await this.prisma.iSPService.findUnique({
-            where: { ispId_serviceId: { ispId, serviceId: otherService.id } }
-          });
-          if (otherIspService) {
-            const otherConfig = otherIspService.config && typeof otherIspService.config === 'object' ? otherIspService.config : {};
-            otherConfig.isDefault = false;
-            await this.prisma.iSPService.update({
-              where: { id: otherIspService.id },
-              data: { config: otherConfig }
-            });
+      // Mutually exclusive categories (VOIP, BILLING/ACCOUNTING): when a service is marked as default,
+      // unmark any other service in the same category group for this ISP.
+      const existingServiceRecord = await this.prisma.service.findUnique({
+        where: { code: serviceCode }
+      });
+      const exclusiveCategoryGroups = [
+        ['VOIP'],
+        ['BILLING', 'ACCOUNTING']
+      ];
+      const matchedGroup = exclusiveCategoryGroups.find(
+        (group) => existingServiceRecord && group.includes(existingServiceRecord.category)
+      );
+      if (matchedGroup && config && config.isDefault === true) {
+        const siblingServices = await this.prisma.iSPService.findMany({
+          where: {
+            ispId,
+            service: {
+              category: { in: matchedGroup },
+              code: { not: serviceCode },
+              isDeleted: false
+            }
           }
-        }
-      }
-
-      // If service is a Billing service and is marked as default, unmark other Billing services
-      if ((serviceCode === SERVICE_CODES.TSHUL || serviceCode === SERVICE_CODES.NEPURIX) && config && config.isDefault === true) {
-        const otherCode = serviceCode === SERVICE_CODES.TSHUL ? SERVICE_CODES.NEPURIX : SERVICE_CODES.TSHUL;
-        const otherService = await this.prisma.service.findUnique({
-          where: { code: otherCode }
         });
-        if (otherService) {
-          const otherIspService = await this.prisma.iSPService.findUnique({
-            where: { ispId_serviceId: { ispId, serviceId: otherService.id } }
-          });
-          if (otherIspService) {
+        await Promise.all(
+          siblingServices.map((otherIspService) => {
             const otherConfig = otherIspService.config && typeof otherIspService.config === 'object' ? otherIspService.config : {};
-            otherConfig.isDefault = false;
-            await this.prisma.iSPService.update({
+            if (otherConfig.isDefault === false) return Promise.resolve();
+            return this.prisma.iSPService.update({
               where: { id: otherIspService.id },
-              data: { config: otherConfig }
+              data: { config: { ...otherConfig, isDefault: false } }
             });
-          }
-        }
+          })
+        );
       }
 
       let result;
@@ -1644,14 +1637,51 @@ class ServiceController {
     }
   }
 
-  #getAccountingClient(provider, ispId) {
-    const code = String(provider || '').toUpperCase();
-    if (![SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX].includes(code)) {
-      const error = new Error('Accounting provider must be TSHUL or NEPURIX');
+  async #resolveAccountingClient(provider, ispId, prismaClient = this.prisma) {
+    const rawCode = String(provider || '').trim().toUpperCase();
+    if (!rawCode || rawCode === 'ACTIVE' || rawCode === 'AUTO' || rawCode === 'DEFAULT') {
+      const active = await ServiceFactory.getActiveAccountingService(ispId, prismaClient);
+      if (!active || !active.client) {
+        const error = new Error('No active accounting service is enabled and configured for this ISP');
+        error.statusCode = 404;
+        throw error;
+      }
+      return {
+        code: active.code,
+        name: active.name || active.code,
+        category: active.category,
+        client: active.client
+      };
+    }
+
+    const serviceRecord = await prismaClient.service.findFirst({
+      where: {
+        code: rawCode,
+        isDeleted: false,
+        OR: [
+          { category: { in: ['BILLING', 'ACCOUNTING'] } },
+          { code: { in: [SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX] } }
+        ]
+      }
+    });
+
+    if (!serviceRecord && ![SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX].includes(rawCode)) {
+      const error = new Error(`Unsupported accounting provider: ${rawCode}`);
       error.statusCode = 400;
       throw error;
     }
-    return ServiceFactory.getClient(code, ispId);
+
+    const client = await ServiceFactory.getClient(rawCode, ispId, prismaClient);
+    return {
+      code: rawCode,
+      name: serviceRecord?.name || rawCode,
+      category: serviceRecord?.category || 'BILLING',
+      client
+    };
+  }
+
+  #getAccountingClient(provider, ispId) {
+    return this.#resolveAccountingClient(provider, ispId, this.prisma).then((res) => res.client);
   }
 
   #accountingResource(client, resource) {
@@ -1659,7 +1689,12 @@ class ServiceController {
     if (normalized === 'customers') return client.customer;
     if (normalized === 'items') return client.item;
     if (normalized === 'sales-invoices') return client.sales;
-    const error = new Error('Resource must be customers, items, or sales-invoices');
+    if (normalized === 'fintag') return client.fintag;
+    if (normalized === 'fintag-category' || normalized === 'fintag-categories') return client.fintagCategory;
+    if (normalized === 'payment-modes') return client.paymentMode || client.paymentModes;
+    if (normalized === 'packages') return client.package || client.packages;
+    if (client && typeof client[normalized] === 'object') return client[normalized];
+    const error = new Error('Resource must be customers, items, sales-invoices, fintag, fintag-category, payment-modes, or packages');
     error.statusCode = 400;
     throw error;
   }
@@ -1673,9 +1708,40 @@ class ServiceController {
     return [];
   }
 
+  async getActiveAccounting(req, res) {
+    try {
+      const active = await ServiceFactory.getActiveAccountingService(req.ispId, req.prisma || this.prisma);
+      if (!active) {
+        return res.json({
+          success: true,
+          data: null
+        });
+      }
+      const client = active.client;
+      return res.json({
+        success: true,
+        data: {
+          code: active.code,
+          name: active.name,
+          category: active.category,
+          isEnabled: active.ispService.isEnabled,
+          isActive: active.ispService.isActive,
+          baseUrl: active.ispService.baseUrl,
+          supportsCustomers: Boolean(client?.customer && typeof client.customer.list === 'function'),
+          supportsItems: Boolean(client?.item && typeof client.item.list === 'function'),
+          supportsSales: Boolean(client?.sales && typeof client.sales.list === 'function')
+        }
+      });
+    } catch (error) {
+      console.error('Get active accounting service error:', error);
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
   async getAccountingDashboard(req, res) {
     try {
-      const client = await this.#getAccountingClient(req.params.provider, req.ispId);
+      const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
+      const client = resolved.client;
       const callList = async (resource, label) => !resource || typeof resource.list !== 'function' ? { unsupported: true, label, data: [] } : resource.list();
       const [customersResult, itemsResult, invoicesResult] = await Promise.allSettled([
         callList(client.customer, 'customers'), callList(client.item, 'items'), callList(client.sales, 'sales-invoices')
@@ -1686,7 +1752,11 @@ class ServiceController {
       const invoiceTotal = salesInvoices.reduce((sum, invoice) => sum + Number(invoice.NetAmount ?? invoice.netAmount ?? invoice.TotalAmount ?? invoice.totalAmount ?? 0), 0);
       return res.json({
         success: true,
+        provider: resolved.code,
+        providerName: resolved.name,
         data: {
+          provider: resolved.code,
+          providerName: resolved.name,
           totals: { customers: customers.length, items: items.length, salesInvoices: salesInvoices.length, invoiceAmount: invoiceTotal },
           customers,
           items,
@@ -1706,11 +1776,13 @@ class ServiceController {
 
   async listAccountingResources(req, res) {
     try {
-      const client = await this.#getAccountingClient(req.params.provider, req.ispId);
-      const resource = this.#accountingResource(client, req.params.resource);
-      if (!resource || typeof resource.list !== 'function') return res.json({ success: true, data: [], unsupported: true });
+      const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
+      const resource = this.#accountingResource(resolved.client, req.params.resource);
+      if (!resource || typeof resource.list !== 'function') {
+        return res.json({ success: true, provider: resolved.code, data: [], unsupported: true });
+      }
       const result = await resource.list();
-      return res.json({ success: true, data: this.#accountingArray(result), raw: result });
+      return res.json({ success: true, provider: resolved.code, data: this.#accountingArray(result), raw: result });
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
@@ -1718,9 +1790,9 @@ class ServiceController {
 
   async getAccountingResource(req, res) {
     try {
-      const client = await this.#getAccountingClient(req.params.provider, req.ispId);
-      const result = await this.#accountingResource(client, req.params.resource).get(req.params.id);
-      return res.json({ success: true, data: result?.Data ?? result?.data ?? result });
+      const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
+      const result = await this.#accountingResource(resolved.client, req.params.resource).get(req.params.id);
+      return res.json({ success: true, provider: resolved.code, data: result?.Data ?? result?.data ?? result });
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
@@ -1728,9 +1800,9 @@ class ServiceController {
 
   async createAccountingResource(req, res) {
     try {
-      const client = await this.#getAccountingClient(req.params.provider, req.ispId);
-      const result = await this.#accountingResource(client, req.params.resource).create(req.body);
-      return res.status(201).json({ success: true, data: result?.Data ?? result?.data ?? result });
+      const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
+      const result = await this.#accountingResource(resolved.client, req.params.resource).create(req.body);
+      return res.status(201).json({ success: true, provider: resolved.code, data: result?.Data ?? result?.data ?? result });
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
@@ -1738,9 +1810,9 @@ class ServiceController {
 
   async updateAccountingResource(req, res) {
     try {
-      const client = await this.#getAccountingClient(req.params.provider, req.ispId);
-      const result = await this.#accountingResource(client, req.params.resource).update(req.params.id, req.body);
-      return res.json({ success: true, data: result?.Data ?? result?.data ?? result });
+      const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
+      const result = await this.#accountingResource(resolved.client, req.params.resource).update(req.params.id, req.body);
+      return res.json({ success: true, provider: resolved.code, data: result?.Data ?? result?.data ?? result });
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }
@@ -1748,13 +1820,13 @@ class ServiceController {
 
   async deleteAccountingResource(req, res) {
     try {
-      const client = await this.#getAccountingClient(req.params.provider, req.ispId);
-      const resource = this.#accountingResource(client, req.params.resource);
+      const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
+      const resource = this.#accountingResource(resolved.client, req.params.resource);
       if (typeof resource.delete !== 'function') {
         return res.status(405).json({ success: false, error: 'Delete not supported for this resource' });
       }
       const result = await resource.delete(req.params.id);
-      return res.json({ success: true, data: result?.Data ?? result?.data ?? result });
+      return res.json({ success: true, provider: resolved.code, data: result?.Data ?? result?.data ?? result });
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }

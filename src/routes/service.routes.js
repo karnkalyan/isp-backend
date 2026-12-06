@@ -98,10 +98,20 @@ module.exports = (prisma) => {
     router.put('/nepurix/customers/:refrenceId', checkPermission('services_manage'), serviceController.updateNepurixCustomer.bind(serviceController));
     router.delete('/nepurix/customers/:refrenceId', checkPermission('services_manage'), serviceController.deleteNepurixCustomer.bind(serviceController));
 
-    // Unified accounting dashboards (TSHUL / NEPURIX)
-    router.get('/accounting/:provider/dashboard', checkPermission('services_read'), serviceController.getAccountingDashboard.bind(serviceController));
-    router.get('/accounting/:provider/:resource', checkPermission('services_read'), serviceController.listAccountingResources.bind(serviceController));
-    router.get('/accounting/:provider/:resource/:id', checkPermission('services_read'), serviceController.getAccountingResource.bind(serviceController));
+    // Unified accounting routes (resolve active enabled BILLING/ACCOUNTING service automatically, or explicit :provider)
+    const accountingResourcePattern = 'customers|items|sales-invoices|fintag|fintag-category|payment-modes|packages';
+    const accountingRead = checkAnyPermission(['services_read', 'nav_services_accounting', 'nav_services_tshul', 'nav_services_nepurix']);
+    router.get('/accounting/active', accountingRead, serviceController.getActiveAccounting.bind(serviceController));
+    router.get('/accounting/dashboard', accountingRead, serviceController.getAccountingDashboard.bind(serviceController));
+    router.get(`/accounting/:resource(${accountingResourcePattern})`, accountingRead, serviceController.listAccountingResources.bind(serviceController));
+    router.get(`/accounting/:resource(${accountingResourcePattern})/:id`, accountingRead, serviceController.getAccountingResource.bind(serviceController));
+    router.post(`/accounting/:resource(${accountingResourcePattern})`, checkPermission('services_manage'), serviceController.createAccountingResource.bind(serviceController));
+    router.put(`/accounting/:resource(${accountingResourcePattern})/:id`, checkPermission('services_manage'), serviceController.updateAccountingResource.bind(serviceController));
+    router.delete(`/accounting/:resource(${accountingResourcePattern})/:id`, checkPermission('services_manage'), serviceController.deleteAccountingResource.bind(serviceController));
+
+    router.get('/accounting/:provider/dashboard', accountingRead, serviceController.getAccountingDashboard.bind(serviceController));
+    router.get('/accounting/:provider/:resource', accountingRead, serviceController.listAccountingResources.bind(serviceController));
+    router.get('/accounting/:provider/:resource/:id', accountingRead, serviceController.getAccountingResource.bind(serviceController));
     router.post('/accounting/:provider/:resource', checkPermission('services_manage'), serviceController.createAccountingResource.bind(serviceController));
     router.put('/accounting/:provider/:resource/:id', checkPermission('services_manage'), serviceController.updateAccountingResource.bind(serviceController));
     router.delete('/accounting/:provider/:resource/:id', checkPermission('services_manage'), serviceController.deleteAccountingResource.bind(serviceController));
