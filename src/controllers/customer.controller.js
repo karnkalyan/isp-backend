@@ -2106,135 +2106,169 @@ async function getCachedActiveRadiusSessions(ispId, radiusClient = null) {
   }
 }
 
+const REALTIME_NETWORK_STATUS_CACHE = new Map();
+const REALTIME_NETWORK_STATUS_TTL_MS = 15 * 1000;
+
 async function getRealtimeNetworkStatus(prisma, customer) {
+  const cacheKey = customer?.id ? `${customer.ispId || 'default'}:${customer.id}` : null;
+  if (cacheKey) {
+    const cached = REALTIME_NETWORK_STATUS_CACHE.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value;
+    }
+  }
+
   let primaryDevice = null;
-  let ontRealtimeStatus = 'offline';
-  let radiusRealtimeStatus = 'offline';
-  let radiusAccounting = null;
 
-  try {
-    const { serials, tr069Devices } = await getCustomerOwnedDeviceSerials(prisma, customer);
-    const assignedSerials = new Set((customer?.devices || [])
-      .flatMap(device => [device.serialNumber, device.ponSerial])
-      .filter(Boolean)
-      .map(serial => String(serial).trim().toUpperCase()));
-    primaryDevice = tr069Devices.find(device => assignedSerials.has(String(device.serialNumber || '').trim().toUpperCase()))
-      || (assignedSerials.size === 0 ? tr069Devices.find(device => device.serialNumber) : null)
-      || null;
-    
-    if (primaryDevice && primaryDevice.serialNumber) {
-      const genieClient = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.GENIEACS, customer.ispId).catch(() => null), 1500, null);
-      if (genieClient) {
-        const acsDevice = await withTimeout(
-          genieClient.getDeviceBySerial(primaryDevice.serialNumber, {
-            projection: '_id,_deviceId,_lastInform'
-          }).catch(() => null),
-          2500,
-          null
-        );
-        if (acsDevice) {
-          const lastInform = acsDevice._lastInform;
-          const isOnline = lastInform && (Date.now() - new Date(lastInform).getTime() < 5 * 60 * 1000);
-          ontRealtimeStatus = isOnline ? 'online' : 'offline';
+  const checkOntStatus = async () => {
+    let ontStatus = 'offline';
+    try {
+      const { tr069Devices } = await getCustomerOwnedDeviceSerials(prisma, customer);
+      const assignedSerials = new Set((customer?.devices || [])
+        .flatMap(device => [device.serialNumber, device.ponSerial])
+        .filter(Boolean)
+        .map(serial => String(serial).trim().toUpperCase()));
+      primaryDevice = tr069Devices.find(device => assignedSerials.has(String(device.serialNumber || '').trim().toUpperCase()))
+        || (assignedSerials.size === 0 ? tr069Devices.find(device => device.serialNumber) : null)
+        || null;
 
-          // Auto-sync back to the database
-          await prisma.tr069Device.updateMany({
-            where: {
-              serialNumber: primaryDevice.serialNumber,
-              ispId: customer.ispId,
-              isDeleted: false
-            },
-            data: {
-              status: ontRealtimeStatus,
-              lastContact: lastInform ? new Date(lastInform) : null,
-              updatedAt: new Date()
-            }
-          }).catch((err) => console.error("Error auto-syncing TR-069 device status:", err.message));
+      if (primaryDevice && primaryDevice.serialNumber) {
+        const genieClient = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.GENIEACS, customer.ispId).catch(() => null), 1000, null);
+        if (genieClient) {
+          const acsDevice = await withTimeout(
+            genieClient.getDeviceBySerial(primaryDevice.serialNumber, {
+              projection: '_id,_deviceId,_lastInform'
+            }).catch(() => null),
+            1200,
+            null
+          );
+          if (acsDevice) {
+            const lastInform = acsDevice._lastInform;
+            const isOnline = lastInform && (Date.now() - new Date(lastInform).getTime() < 5 * 60 * 1000);
+            ontStatus = isOnline ? 'online' : 'offline';
+
+            // Fire-and-forget DB status sync so profile response is never delayed
+            prisma.tr069Device.updateMany({
+              where: {
+                serialNumber: primaryDevice.serialNumber,
+                ispId: customer.ispId,
+                isDeleted: false
+              },
+              data: {
+                status: ontStatus,
+                lastContact: lastInform ? new Date(lastInform) : null,
+                updatedAt: new Date()
+              }
+            }).catch((err) => console.error("Error auto-syncing TR-069 device status:", err.message));
+          } else {
+            ontStatus = primaryDevice.status || 'offline';
+          }
+        } else {
+          ontStatus = primaryDevice.status || 'offline';
         }
       } else {
-        ontRealtimeStatus = primaryDevice.status || 'offline';
+        ontStatus = 'N/A';
       }
-    } else {
-      ontRealtimeStatus = 'N/A';
+    } catch (err) {
+      console.error('Error fetching realtime ONT status from ACS:', err.message);
+      ontStatus = primaryDevice?.status || 'N/A';
     }
-  } catch (err) {
-    console.error('Error fetching realtime ONT status from ACS:', err.message);
-    ontRealtimeStatus = 'N/A';
-  }
+    return ontStatus;
+  };
 
-  try {
-    const usernames = (customer.connectionUsers || [])
-      .map(cu => String(cu?.username || '').trim())
-      .filter(Boolean);
-    const username = usernames[0];
-    if (username) {
-      const usernameSet = new Set(usernames.map(u => u.toLowerCase()));
-      const radiusClient = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.RADIUS, customer.ispId).catch(() => null), 1500, null);
-      if (radiusClient) {
-        const [activeSessionsList, sessions, postAuthLogs] = await Promise.all([
-          getCachedActiveRadiusSessions(customer.ispId, radiusClient),
-          withTimeout(radiusClient.getRadacctByUsername(username).catch(() => []), 2500, []),
-          withTimeout(radiusClient.getRadpostauthByUsername(username).catch(() => []), 2500, [])
-        ]);
-        const matchedLiveSession = Array.isArray(activeSessionsList)
-          ? activeSessionsList.find(s => {
-              const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
-              const stopTime = s?.acctstoptime ?? s?.acctStopTime;
-              return usernameSet.has(sUser) && (!stopTime || stopTime === '0000-00-00 00:00:00');
-            })
-          : null;
-        const hasAccessAccept = Array.isArray(postAuthLogs) && postAuthLogs.some(
-          log => String(log.reply || '').trim().toLowerCase() === 'access-accept'
-        );
-        const activeRadacctSession = Array.isArray(sessions) ? sessions.find(session => {
-          const stopTime = session.acctstoptime ?? session.acctStopTime;
-          return (!stopTime || stopTime === '0000-00-00 00:00:00') && !isStaleDisconnectedSession(session);
-        }) : null;
-        const activeSession = matchedLiveSession || activeRadacctSession;
-        const isRadiusOnline = Boolean(activeSession) || (Array.isArray(sessions) && sessions.length === 0 && hasAccessAccept);
-        radiusRealtimeStatus = isRadiusOnline ? 'online' : 'offline';
+  const checkRadiusStatus = async () => {
+    let radiusStatus = 'offline';
+    let radiusAccountingData = null;
+    try {
+      const usernames = (customer.connectionUsers || [])
+        .map(cu => String(cu?.username || '').trim())
+        .filter(Boolean);
+      const username = usernames[0];
+      if (username) {
+        const usernameSet = new Set(usernames.map(u => u.toLowerCase()));
+        const radiusClient = await withTimeout(ServiceFactory.getClient(SERVICE_CODES.RADIUS, customer.ispId).catch(() => null), 1000, null);
+        if (radiusClient) {
+          const cachedActiveEntry = ACTIVE_RADIUS_SESSIONS_CACHE.get(String(customer.ispId || 'default'));
+          const [activeSessionsList, sessions, postAuthLogs] = await Promise.all([
+            withTimeout(getCachedActiveRadiusSessions(customer.ispId, radiusClient).catch(() => cachedActiveEntry?.sessions || []), 1000, cachedActiveEntry?.sessions || []),
+            withTimeout(radiusClient.getRadacctByUsername(username).catch(() => []), 1200, []),
+            withTimeout(radiusClient.getRadpostauthByUsername(username).catch(() => []), 1200, [])
+          ]);
+          const matchedLiveSession = Array.isArray(activeSessionsList)
+            ? activeSessionsList.find(s => {
+                const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
+                const stopTime = s?.acctstoptime ?? s?.acctStopTime;
+                return usernameSet.has(sUser) && (!stopTime || stopTime === '0000-00-00 00:00:00');
+              })
+            : null;
+          const hasAccessAccept = Array.isArray(postAuthLogs) && postAuthLogs.some(
+            log => String(log.reply || '').trim().toLowerCase() === 'access-accept'
+          );
+          const activeRadacctSession = Array.isArray(sessions) ? sessions.find(session => {
+            const stopTime = session.acctstoptime ?? session.acctStopTime;
+            return (!stopTime || stopTime === '0000-00-00 00:00:00') && !isStaleDisconnectedSession(session);
+          }) : null;
+          const activeSession = matchedLiveSession || activeRadacctSession;
+          const isRadiusOnline = Boolean(activeSession) || (Array.isArray(sessions) && sessions.length === 0 && hasAccessAccept);
+          radiusStatus = isRadiusOnline ? 'online' : 'offline';
 
-        const sortedSessions = Array.isArray(sessions)
-          ? [...sessions].sort((a, b) => {
-              const timeA = a.acctstarttime ? new Date(a.acctstarttime).getTime() : 0;
-              const timeB = b.acctstarttime ? new Date(b.acctstarttime).getTime() : 0;
-              return timeB - timeA;
-            })
-          : [];
-        const latestSession = sortedSessions[0] || null;
-        const targetSession = activeSession || latestSession;
+          const sortedSessions = Array.isArray(sessions)
+            ? [...sessions].sort((a, b) => {
+                const timeA = a.acctstarttime ? new Date(a.acctstarttime).getTime() : 0;
+                const timeB = b.acctstarttime ? new Date(b.acctstarttime).getTime() : 0;
+                return timeB - timeA;
+              })
+            : [];
+          const latestSession = sortedSessions[0] || null;
+          const targetSession = activeSession || latestSession;
 
-        const rawDuration = targetSession ? Number(targetSession.acctsessiontime ?? targetSession.sessionTime ?? 0) : 0;
-        const computedDuration =
-          rawDuration > 0
-            ? rawDuration
-            : targetSession?.acctstarttime
-              ? Math.max(0, Math.floor((Date.now() - new Date(targetSession.acctstarttime).getTime()) / 1000))
-              : 0;
+          const rawDuration = targetSession ? Number(targetSession.acctsessiontime ?? targetSession.sessionTime ?? 0) : 0;
+          const computedDuration =
+            rawDuration > 0
+              ? rawDuration
+              : targetSession?.acctstarttime
+                ? Math.max(0, Math.floor((Date.now() - new Date(targetSession.acctstarttime).getTime()) / 1000))
+                : 0;
 
-        radiusAccounting = {
-          status: isRadiusOnline ? 'online' : 'offline',
-          sessionDownload: targetSession ? (Number(targetSession.acctoutputoctets || targetSession.outputOctets || 0) + Number(targetSession.acctoutputoctets64 || 0)) : 0,
-          sessionUpload: targetSession ? (Number(targetSession.acctinputoctets || targetSession.inputOctets || 0) + Number(targetSession.acctinputoctets64 || 0)) : 0,
-          nasIp: targetSession ? (targetSession.nasipaddress || targetSession.nasIpAddress || 'N/A') : 'N/A',
-          framedIp: targetSession ? (targetSession.framedipaddress || targetSession.framedIpAddress || 'N/A') : 'N/A',
-          onlineDuration: computedDuration
-        };
+          radiusAccountingData = {
+            status: isRadiusOnline ? 'online' : 'offline',
+            sessionDownload: targetSession ? (Number(targetSession.acctoutputoctets || targetSession.outputOctets || 0) + Number(targetSession.acctoutputoctets64 || 0)) : 0,
+            sessionUpload: targetSession ? (Number(targetSession.acctinputoctets || targetSession.inputOctets || 0) + Number(targetSession.acctinputoctets64 || 0)) : 0,
+            nasIp: targetSession ? (targetSession.nasipaddress || targetSession.nasIpAddress || 'N/A') : 'N/A',
+            framedIp: targetSession ? (targetSession.framedipaddress || targetSession.framedIpAddress || 'N/A') : 'N/A',
+            onlineDuration: computedDuration
+          };
+        }
+      } else {
+        radiusStatus = 'N/A';
       }
-    } else {
-      radiusRealtimeStatus = 'N/A';
+    } catch (err) {
+      console.error('Error fetching realtime Radius status:', err.message);
+      radiusStatus = 'N/A';
     }
-  } catch (err) {
-    console.error('Error fetching realtime Radius status:', err.message);
-    radiusRealtimeStatus = 'N/A';
-  }
+    return { radiusRealtimeStatus: radiusStatus, radiusAccounting: radiusAccountingData };
+  };
 
-  return {
+  const [ontRealtimeStatus, radiusResult] = await Promise.all([
+    checkOntStatus(),
+    checkRadiusStatus()
+  ]);
+
+  const result = {
     ontRealtimeStatus,
-    radiusRealtimeStatus,
-    radiusAccounting,
+    radiusRealtimeStatus: radiusResult.radiusRealtimeStatus,
+    radiusAccounting: radiusResult.radiusAccounting,
     acsSerial: primaryDevice?.serialNumber || null
   };
+
+  if (cacheKey) {
+    REALTIME_NETWORK_STATUS_CACHE.set(cacheKey, {
+      value: result,
+      expiresAt: Date.now() + REALTIME_NETWORK_STATUS_TTL_MS
+    });
+  }
+
+  return result;
 }
 
 async function attachPaymentMethodNames(prisma, ispId, orders = []) {
@@ -3390,7 +3424,7 @@ async function listCustomers(req, res, next) {
  */
 async function getCustomerById(req, res, next) {
   try {
-    await deactivateExpiredCustomers(req.prisma, req.ispId);
+    deactivateExpiredCustomers(req.prisma, req.ispId).catch(() => {});
     const id = Number(req.params.id);
     if (isNaN(id)) return res.status(400).json({ error: "Invalid ID" });
 
