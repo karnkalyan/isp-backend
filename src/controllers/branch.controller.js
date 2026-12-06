@@ -972,27 +972,32 @@ async function getMyAccess(req, res, next) {
         const userId = req.user.id;
         const ispId = req.ispId;
 
-        // Check if user is a global/admin role — they see ALL data, no branch filtering
-        const roleName = (req.user.role || '').toLowerCase();
-        const isGlobalRole = roleName === 'administrator' || 
-                             roleName === 'global manager' || 
-                             roleName.startsWith('global ');
+        // Check if user is a global/admin role — they see ALL branches, no branch filtering
+        const rawRole = typeof req.user.role === 'string' ? req.user.role : (req.user.role?.name || '');
+        const roleName = String(rawRole).trim().toLowerCase();
+        const isGlobalRole = [
+            'administrator',
+            'admin',
+            'super admin',
+            'superadmin',
+            'super_admin',
+            'isp_admin',
+            'isp admin',
+            'system admin',
+            'system administrator',
+            'global manager',
+            'global admin',
+            'global_admin'
+        ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
 
         const allBranches = await req.prisma.branch.findMany({
-            where: { ispId, isDeleted: false }
+            where: { ispId, isDeleted: false },
+            orderBy: { name: 'asc' }
         });
 
-        // Admin / Global roles → return ALL branches (they see all data)
+        // Admin / Global roles → return ALL branches sorted by name ascending
         if (isGlobalRole) {
             return res.json(allBranches);
-        }
-
-        // HQ / Head Office users (branch with no parent) → also see all data
-        if (req.user.branchId) {
-            const userBranch = allBranches.find(b => b.id === req.user.branchId);
-            if (userBranch && userBranch.parentId === null) {
-                return res.json(allBranches);
-            }
         }
 
         const user = await req.prisma.user.findUnique({
@@ -1006,7 +1011,7 @@ async function getMyAccess(req, res, next) {
             return res.status(404).json({ error: 'User not found' });
         }
 
-        // Branch-level users → return only their assigned branches
+        // Branch-level users → return only their assigned branches (+ child branches), sorted by name ascending
         const assignedIds = new Set();
         if (user.branchId) assignedIds.add(user.branchId);
         if (user.userBranches) {
@@ -1035,7 +1040,10 @@ async function getMyAccess(req, res, next) {
             }
         } while (addedNew);
 
-        const accessibleBranches = Array.from(accessibleIds).map(id => branchMap.get(id)).filter(Boolean);
+        const accessibleBranches = Array.from(accessibleIds)
+            .map(id => branchMap.get(id))
+            .filter(Boolean)
+            .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
 
         return res.json(accessibleBranches);
     } catch (err) {
