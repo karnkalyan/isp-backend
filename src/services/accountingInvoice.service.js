@@ -383,12 +383,14 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     String(order.paymentMethod?.code || '').trim().toUpperCase().includes('CREDIT') ||
     String(order.paymentId || '').trim().toUpperCase().includes('CREDIT');
   const resolvedInvoiceType = isCreditInvoice ? 'Credit' : 'Cash';
-  const resolvedPaymentMode = formatPaymentModeLabel({
-    value: order.paymentId,
-    methodName: order.paymentMethod?.name,
-    isCredit: isCreditInvoice,
-    isReseller
-  });
+  const resolvedPaymentMode = isReseller && !isCreditInvoice
+    ? 'Reseller'
+    : formatPaymentModeLabel({
+        value: order.paymentId,
+        methodName: order.paymentMethod?.name,
+        isCredit: isCreditInvoice,
+        isReseller: false
+      });
   const finalNetAmount = netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : calculatedNet);
 
   const payload = {
@@ -423,12 +425,14 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAll
     String(order.paymentMethod?.code || '').trim().toUpperCase().includes('CREDIT') ||
     String(order.paymentId || '').trim().toUpperCase().includes('CREDIT');
   const resolvedInvoiceType = isCreditInvoice ? 'Credit' : 'Cash';
-  const resolvedPaymentMode = formatPaymentModeLabel({
-    value: order.paymentId,
-    methodName: order.paymentMethod?.name,
-    isCredit: isCreditInvoice,
-    isReseller
-  });
+  const resolvedPaymentMode = isReseller && !isCreditInvoice
+    ? 'Reseller'
+    : formatPaymentModeLabel({
+        value: order.paymentId,
+        methodName: order.paymentMethod?.name,
+        isCredit: isCreditInvoice,
+        isReseller: false
+      });
 
   const itemsToUse = (rawItemsToUse || []).filter(item => {
     const ref = String(item?.referenceId || '').trim().toUpperCase();

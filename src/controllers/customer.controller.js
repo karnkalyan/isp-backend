@@ -803,70 +803,122 @@ function isValidPhoneNumber(phone) {
 /**
  * Save documents to database
  */
-async function saveCustomerDocuments(prisma, customerId, files, ispId) {
+async function saveCustomerDocuments(prisma, customerId, files, ispId, options = {}) {
+  const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+  await ensureFinanceSchemaOnce(prisma);
+
   const documents = [];
+  const rawTag = String(options.documentTag || '').trim();
+  const replaceDocumentId = options.replaceDocumentId ? Number(options.replaceDocumentId) : null;
+
+  const upsertStandardDoc = async (docType, file, defaultTag) => {
+    const docTag = rawTag || defaultTag;
+    return prisma.customerDocument.upsert({
+      where: {
+        customerId_documentType: {
+          customerId,
+          documentType: docType
+        }
+      },
+      update: {
+        documentTag: docTag,
+        fileName: file.originalname,
+        filePath: file.path,
+        mimeType: file.mimetype,
+        size: file.size,
+        uploadedAt: new Date(),
+        isDeleted: false,
+        verificationStatus: 'PENDING',
+        verifiedById: null,
+        verifiedAt: null,
+        rejectionReason: null,
+        ispId
+      },
+      create: {
+        customerId,
+        documentType: docType,
+        documentTag: docTag,
+        verificationStatus: 'PENDING',
+        fileName: file.originalname,
+        filePath: file.path,
+        mimeType: file.mimetype,
+        size: file.size,
+        ispId
+      }
+    });
+  };
 
   if (files) {
-    // Process ID Proof
+    // Re-upload replacing an existing (e.g. rejected) document directly
+    const anyFile =
+      files.idProof?.[0] ||
+      files.addressProof?.[0] ||
+      files.photo?.[0] ||
+      files.otherDocuments?.[0];
+
+    if (replaceDocumentId && !isNaN(replaceDocumentId) && anyFile) {
+      const existing = await prisma.customerDocument.findFirst({
+        where: { id: replaceDocumentId, customerId, ispId }
+      });
+      if (existing) {
+        const updated = await prisma.customerDocument.update({
+          where: { id: existing.id },
+          data: {
+            ...(rawTag ? { documentTag: rawTag } : {}),
+            fileName: anyFile.originalname,
+            filePath: anyFile.path,
+            mimeType: anyFile.mimetype,
+            size: anyFile.size,
+            uploadedAt: new Date(),
+            isDeleted: false,
+            verificationStatus: 'PENDING',
+            verifiedById: null,
+            verifiedAt: null,
+            rejectionReason: null
+          }
+        });
+        documents.push(updated);
+        return documents;
+      }
+    }
+
     if (files.idProof && files.idProof[0]) {
-      const doc = await prisma.customerDocument.create({
-        data: {
-          customerId: customerId,
-          documentType: 'idProof',
-          fileName: files.idProof[0].originalname,
-          filePath: files.idProof[0].path,
-          mimeType: files.idProof[0].mimetype,
-          size: files.idProof[0].size,
-          ispId: ispId
-        }
-      });
-      documents.push(doc);
+      documents.push(await upsertStandardDoc('idProof', files.idProof[0], 'ID Proof'));
     }
 
-    // Process Address Proof
     if (files.addressProof && files.addressProof[0]) {
-      const doc = await prisma.customerDocument.create({
-        data: {
-          customerId: customerId,
-          documentType: 'addressProof',
-          fileName: files.addressProof[0].originalname,
-          filePath: files.addressProof[0].path,
-          mimeType: files.addressProof[0].mimetype,
-          size: files.addressProof[0].size,
-          ispId: ispId
-        }
-      });
-      documents.push(doc);
+      documents.push(await upsertStandardDoc('addressProof', files.addressProof[0], 'Address Proof'));
     }
 
-    // Process Photo
     if (files.photo && files.photo[0]) {
-      const doc = await prisma.customerDocument.create({
-        data: {
-          customerId: customerId,
-          documentType: 'photo',
-          fileName: files.photo[0].originalname,
-          filePath: files.photo[0].path,
-          mimeType: files.photo[0].mimetype,
-          size: files.photo[0].size,
-          ispId: ispId
-        }
-      });
-      documents.push(doc);
+      documents.push(await upsertStandardDoc('photo', files.photo[0], 'Customer Photo'));
     }
 
-    // Process Other Documents
     if (files.otherDocuments) {
       for (const file of files.otherDocuments) {
+        const baseSlug = (rawTag || options.documentType || 'other')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'other';
+        let candidateType = rawTag ? `tag_${baseSlug}` : 'other';
+        const collision = await prisma.customerDocument.findFirst({
+          where: { customerId, documentType: candidateType },
+          select: { id: true }
+        });
+        if (collision) {
+          candidateType = `${candidateType}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        }
         const doc = await prisma.customerDocument.create({
           data: {
-            customerId: customerId,
-            documentType: 'other',
+            customerId,
+            documentType: candidateType,
+            documentTag: rawTag || 'Other Document',
+            verificationStatus: 'PENDING',
             fileName: file.originalname,
             filePath: file.path,
             mimeType: file.mimetype,
             size: file.size,
-            ispId: ispId
+            ispId
           }
         });
         documents.push(doc);
@@ -3424,6 +3476,8 @@ async function listCustomers(req, res, next) {
  */
 async function getCustomerById(req, res, next) {
   try {
+    const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+    await ensureFinanceSchemaOnce(req.prisma);
     deactivateExpiredCustomers(req.prisma, req.ispId).catch(() => {});
     const id = Number(req.params.id);
     if (isNaN(id)) return res.status(400).json({ error: "Invalid ID" });
@@ -5560,10 +5614,85 @@ async function uploadCustomerDocuments(req, res, next) {
     });
     if (!customer) return res.status(404).json({ error: "Customer not found" });
 
-    const documents = await saveCustomerDocuments(req.prisma, customerId, req.files, req.ispId);
-    return res.json({ success: true, message: "Documents uploaded successfully", documents });
+    const documents = await saveCustomerDocuments(req.prisma, customerId, req.files, req.ispId, {
+      documentTag: req.body?.documentTag || req.body?.tag,
+      documentType: req.body?.documentType,
+      replaceDocumentId: req.body?.replaceDocumentId
+    });
+    return res.json({ success: true, message: "Documents uploaded successfully", documents: enrichCustomerDocuments(documents) });
   } catch (err) {
     console.error("uploadCustomerDocuments error:", err);
+    return next(err);
+  }
+}
+
+async function verifyCustomerDocument(req, res, next) {
+  try {
+    const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+    await ensureFinanceSchemaOnce(req.prisma);
+
+    const customerId = Number(req.params.id);
+    const documentId = Number(req.params.documentId);
+    if (isNaN(customerId) || isNaN(documentId)) {
+      return res.status(400).json({ error: 'Invalid customer or document ID' });
+    }
+
+    const rawRole = typeof req.user?.role === 'string' ? req.user.role : (req.user?.role?.name || '');
+    const roleClean = String(rawRole).trim().toLowerCase();
+    const isAdminOrGlobal = [
+      'administrator',
+      'admin',
+      'super admin',
+      'superadmin',
+      'super_admin',
+      'isp_admin',
+      'isp admin',
+      'system admin',
+      'system administrator',
+      'global admin',
+      'global_admin',
+      'global support',
+      'global_support',
+      'global manager'
+    ].includes(roleClean) || roleClean.startsWith('global ') || roleClean.startsWith('global_');
+
+    if (!isAdminOrGlobal) {
+      return res.status(403).json({ error: 'Only Admin or Global users can approve or reject customer documents' });
+    }
+
+    const nextStatus = String(req.body?.status || '').trim().toUpperCase();
+    if (!['APPROVED', 'REJECTED'].includes(nextStatus)) {
+      return res.status(400).json({ error: 'status must be APPROVED or REJECTED' });
+    }
+
+    const existing = await req.prisma.customerDocument.findFirst({
+      where: { id: documentId, customerId, ispId: req.ispId, isDeleted: false }
+    });
+    if (!existing) {
+      return res.status(404).json({ error: 'Document not found' });
+    }
+
+    const reason = nextStatus === 'REJECTED'
+      ? String(req.body?.rejectionReason || req.body?.reason || 'Document rejected by reviewer. Please re-upload.').trim()
+      : null;
+
+    const updated = await req.prisma.customerDocument.update({
+      where: { id: existing.id },
+      data: {
+        verificationStatus: nextStatus,
+        verifiedById: req.user?.id ? Number(req.user.id) : null,
+        verifiedAt: new Date(),
+        rejectionReason: reason
+      }
+    });
+
+    return res.json({
+      success: true,
+      message: `Document ${nextStatus.toLowerCase()} successfully`,
+      document: enrichCustomerDocument(updated)
+    });
+  } catch (err) {
+    console.error('verifyCustomerDocument error:', err);
     return next(err);
   }
 }
@@ -7827,6 +7956,7 @@ module.exports = {
   getCustomerDocuments,
   downloadDocument,
   deleteDocument,
+  verifyCustomerDocument,
   uploadCustomerDocuments,
   uploadCustomerProfilePhoto,
   changeOwnPortalPassword,

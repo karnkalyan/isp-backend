@@ -15,6 +15,7 @@ const {
   getCustomerDocuments,
   downloadDocument,
   deleteDocument,
+  verifyCustomerDocument,
   uploadCustomerDocuments,
   getCustomerByPhoneNumber,
   getCustomerStatusSummary,
@@ -173,6 +174,10 @@ module.exports = (prisma) => {
   router.get('/:id/documents/:documentId/download',
     checkPermission('customer_read'),
     downloadDocument
+  );
+  router.patch('/:id/documents/:documentId/verify',
+    checkAnyPermission(['customer_update', 'customer_edit_profile', 'customer_read']),
+    verifyCustomerDocument
   );
   router.delete('/:id/documents/:documentId',
     checkPermission('customer_delete'),

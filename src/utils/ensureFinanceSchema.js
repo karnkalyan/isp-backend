@@ -246,6 +246,36 @@ async function runEnsureFinanceSchema(prisma) {
     'orderId',
     'ALTER TABLE `wallet_transactions` ADD COLUMN `orderId` INT NULL'
   );
+  await ensureColumnExists(
+    prisma,
+    'CustomerDocument',
+    'documentTag',
+    'ALTER TABLE `CustomerDocument` ADD COLUMN `documentTag` VARCHAR(120) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'CustomerDocument',
+    'verificationStatus',
+    "ALTER TABLE `CustomerDocument` ADD COLUMN `verificationStatus` VARCHAR(32) NOT NULL DEFAULT 'PENDING'"
+  );
+  await ensureColumnExists(
+    prisma,
+    'CustomerDocument',
+    'verifiedById',
+    'ALTER TABLE `CustomerDocument` ADD COLUMN `verifiedById` INT NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'CustomerDocument',
+    'verifiedAt',
+    'ALTER TABLE `CustomerDocument` ADD COLUMN `verifiedAt` DATETIME(3) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'CustomerDocument',
+    'rejectionReason',
+    'ALTER TABLE `CustomerDocument` ADD COLUMN `rejectionReason` VARCHAR(500) NULL'
+  );
 
   try {
     await prisma.$executeRawUnsafe(`

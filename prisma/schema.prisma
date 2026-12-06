@@ -670,20 +670,25 @@ model CustomerSubscribedService {
 }
 
 model CustomerDocument {
-  id           Int      @id @default(autoincrement())
-  customerId   Int
-  customer     Customer @relation(fields: [customerId], references: [id], map: "customer_document_customer_fkey")
-  documentType String
-  fileName     String
-  filePath     String
-  mimeType     String?
-  size         Int?
-  uploadedAt   DateTime @default(now())
-  isDeleted    Boolean  @default(false)
-  branchId     Int?
-  branch       Branch?  @relation(fields: [branchId], references: [id], map: "customer_document_branch_fkey")
-  ispId        Int?
-  isp          ISP?     @relation(fields: [ispId], references: [id], map: "customer_document_isp_fkey")
+  id                 Int       @id @default(autoincrement())
+  customerId         Int
+  customer           Customer  @relation(fields: [customerId], references: [id], map: "customer_document_customer_fkey")
+  documentType       String
+  documentTag        String?
+  verificationStatus String    @default("PENDING")
+  verifiedById       Int?
+  verifiedAt         DateTime?
+  rejectionReason    String?
+  fileName           String
+  filePath           String
+  mimeType           String?
+  size               Int?
+  uploadedAt         DateTime  @default(now())
+  isDeleted          Boolean   @default(false)
+  branchId           Int?
+  branch             Branch?   @relation(fields: [branchId], references: [id], map: "customer_document_branch_fkey")
+  ispId              Int?
+  isp                ISP?      @relation(fields: [ispId], references: [id], map: "customer_document_isp_fkey")
 
   @@unique([customerId, documentType])
   @@index([customerId])
