@@ -1171,7 +1171,16 @@ async function createCustomer(req, res, next) {
         status: 'draft',
         onboardStatus: 'pending',
         isFree: parsedIsFree,
-        dropWireMeters: req.body.dropWireMeters ? parseFloat(req.body.dropWireMeters) : null,
+        dropWireMeters: (() => {
+          if (req.body.dropWireMeters !== undefined && req.body.dropWireMeters !== '' && req.body.dropWireMeters !== null) {
+            const parsed = parseFloat(req.body.dropWireMeters);
+            return !isNaN(parsed) && parsed > 0 ? parsed : null;
+          }
+          const dwSum = parsedDevices
+            .filter(d => String(d.deviceType || d.type || '').toUpperCase() === 'DROPWIRE')
+            .reduce((sum, d) => sum + (Number(d.quantity) > 0 ? Number(d.quantity) : 0), 0);
+          return dwSum > 0 ? dwSum : null;
+        })(),
         isDeleted: false,
         updatedAt: new Date()
       };
@@ -1326,60 +1335,75 @@ async function createCustomer(req, res, next) {
       if (parsedDevices.length > 0) {
         for (const device of parsedDevices) {
           try {
-            // Check if serial or MAC already exists
-            const existing = await tx.customerDevice.findFirst({
-              where: {
-                OR: [
-                  { serialNumber: device.serialNumber },
-                  { macAddress: device.macAddress },
-                ].filter(cond => cond.serialNumber || cond.macAddress)
-              },
-              include: { customer: true }
-            });
+            const deviceTypeNormalized = String(device.deviceType || device.type || 'ONT').trim() || 'ONT';
+            const isDropWire = deviceTypeNormalized.toUpperCase() === 'DROPWIRE';
+            const rawSerial = String(device.serialNumber || '').trim();
+            const normalizedSerial = (!isDropWire && rawSerial) ? rawSerial : null;
+            const normalizedMac = String(device.macAddress || '').trim().toUpperCase() || null;
+            const normalizedPonSerial = (!isDropWire && (String(device.ponSerial || '').trim() || normalizedSerial)) || null;
+            const normalizedBrand = String(device.brand || '').trim() || null;
+            const normalizedModel = String(device.model || '').trim() || null;
+            const normalizedAccountingName = String(device.accountingItemName || '').trim() || null;
+            const deviceQty = device.quantity !== undefined && device.quantity !== null && Number(device.quantity) > 0
+              ? Number(device.quantity)
+              : 1;
 
+            // Check if serial or MAC already exists (only when non-null)
+            const uniqueChecks = [];
+            if (normalizedSerial) uniqueChecks.push({ serialNumber: normalizedSerial });
+            if (normalizedMac) uniqueChecks.push({ macAddress: normalizedMac });
+
+            const existing = uniqueChecks.length > 0
+              ? await tx.customerDevice.findFirst({
+                  where: { OR: uniqueChecks },
+                  include: { customer: true }
+                })
+              : null;
+
+            let savedCustomerDevice = null;
             if (existing) {
               if (existing.customerId === createdCustomer.id || existing.customer?.isDeleted) {
                 // Update / reassign this device record to the customer
-                await tx.customerDevice.update({
+                savedCustomerDevice = await tx.customerDevice.update({
                   where: { id: existing.id },
                   data: {
                     customerId: createdCustomer.id,
-                    deviceType: device.deviceType || existing.deviceType || 'ONT',
-                    brand: device.brand || existing.brand,
-                    model: device.model || existing.model,
-                    serialNumber: device.serialNumber || existing.serialNumber,
-                    macAddress: device.macAddress || existing.macAddress,
-                    ponSerial: device.ponSerial || device.serialNumber || existing.ponSerial,
+                    deviceType: deviceTypeNormalized || existing.deviceType || 'ONT',
+                    brand: normalizedBrand || existing.brand,
+                    model: normalizedModel || existing.model,
+                    serialNumber: normalizedSerial ?? existing.serialNumber,
+                    macAddress: normalizedMac ?? existing.macAddress,
+                    ponSerial: normalizedPonSerial ?? existing.ponSerial,
                     ponVendorIdIncluded: device.ponVendorIdIncluded !== false,
                     inventoryItemId: device.inventoryItemId ? Number(device.inventoryItemId) : existing.inventoryItemId,
-                    accountingItemName: device.accountingItemName || existing.accountingItemName || null,
-                    quantity: device.quantity !== undefined && device.quantity !== null ? Number(device.quantity) : (existing.quantity ?? 1),
+                    accountingItemName: normalizedAccountingName || existing.accountingItemName || null,
+                    quantity: deviceQty ?? (existing.quantity ?? 1),
                     provisioningStatus: 'pending',
                     updatedAt: new Date()
                   }
                 });
               } else {
                 skippedDevices.push({
-                  serial: device.serialNumber,
-                  mac: device.macAddress,
+                  serial: normalizedSerial,
+                  mac: normalizedMac,
                   reason: 'Duplicate serial or MAC already assigned to another active customer'
                 });
                 continue; // skip this device
               }
             } else {
-              await tx.customerDevice.create({
+              savedCustomerDevice = await tx.customerDevice.create({
                 data: {
                   customerId: createdCustomer.id,
-                  deviceType: device.deviceType || 'ONT',
-                  brand: device.brand,
-                  model: device.model,
-                  serialNumber: device.serialNumber,
-                  macAddress: device.macAddress,
-                  ponSerial: device.ponSerial || device.serialNumber || null,
+                  deviceType: deviceTypeNormalized,
+                  brand: normalizedBrand,
+                  model: normalizedModel,
+                  serialNumber: normalizedSerial,
+                  macAddress: normalizedMac,
+                  ponSerial: normalizedPonSerial,
                   ponVendorIdIncluded: device.ponVendorIdIncluded !== false,
                   inventoryItemId: device.inventoryItemId ? Number(device.inventoryItemId) : null,
-                  accountingItemName: device.accountingItemName || null,
-                  quantity: device.quantity !== undefined && device.quantity !== null ? Number(device.quantity) : 1,
+                  accountingItemName: normalizedAccountingName,
+                  quantity: deviceQty,
                   provisioningStatus: 'pending',
                 },
               });
@@ -1410,25 +1434,74 @@ async function createCustomer(req, res, next) {
             }
 
             if (inventoryItem) {
-              await tx.InventoryItem.update({
-                where: { id: inventoryItem.id },
-                data: {
-                  status: 'ASSIGNED_TO_CUSTOMER',
-                  customerId: createdCustomer.id,
-                  userId: null,
-                  updatedAt: new Date(),
-                },
-              });
+              const reqQty = Math.max(1, Math.round(deviceQty));
+              const currentAvail = Number(inventoryItem.availableQty ?? inventoryItem.qty ?? 1);
+              let assignedInvId = inventoryItem.id;
+
+              if ((isDropWire || inventoryItem.type === 'DROPWIRE' || currentAvail > 1) && currentAvail > reqQty) {
+                await tx.InventoryItem.update({
+                  where: { id: inventoryItem.id },
+                  data: {
+                    availableQty: currentAvail - reqQty,
+                    updatedAt: new Date(),
+                  },
+                });
+                const childItem = await tx.InventoryItem.create({
+                  data: {
+                    type: inventoryItem.type,
+                    name: inventoryItem.name,
+                    model: inventoryItem.model,
+                    status: 'ASSIGNED_TO_CUSTOMER',
+                    condition: inventoryItem.condition || 'Good',
+                    ispId: inventoryItem.ispId,
+                    branchId: inventoryItem.branchId,
+                    userId: null,
+                    customerId: createdCustomer.id,
+                    qty: reqQty,
+                    availableQty: reqQty,
+                    vendorId: inventoryItem.vendorId,
+                    accountingItemId: inventoryItem.accountingItemId,
+                    accountingItemKey: inventoryItem.accountingItemKey,
+                    accountingProvider: inventoryItem.accountingProvider,
+                    itemGroup: inventoryItem.itemGroup,
+                    itemCode: inventoryItem.itemCode,
+                    unit: inventoryItem.unit,
+                    unitSymbol: inventoryItem.unitSymbol,
+                    isTaxable: inventoryItem.isTaxable,
+                    isTscApplied: inventoryItem.isTscApplied,
+                    salesRate: inventoryItem.salesRate,
+                    purchaseRate: inventoryItem.purchaseRate,
+                    updatedAt: new Date(),
+                  },
+                });
+                assignedInvId = childItem.id;
+                if (savedCustomerDevice?.id) {
+                  await tx.customerDevice.update({
+                    where: { id: savedCustomerDevice.id },
+                    data: { inventoryItemId: childItem.id }
+                  });
+                }
+              } else {
+                await tx.InventoryItem.update({
+                  where: { id: inventoryItem.id },
+                  data: {
+                    status: 'ASSIGNED_TO_CUSTOMER',
+                    customerId: createdCustomer.id,
+                    userId: null,
+                    updatedAt: new Date(),
+                  },
+                });
+              }
 
               await tx.InventoryLog.create({
                 data: {
-                  inventoryItemId: inventoryItem.id,
+                  inventoryItemId: assignedInvId,
                   fromStatus: inventoryItem.status,
                   toStatus: 'ASSIGNED_TO_CUSTOMER',
                   entityType: 'CUSTOMER',
                   toEntityId: createdCustomer.id,
                   actionByUserId: req.user.id,
-                  note: `Assigned to customer ${createdCustomer.customerUniqueId}`,
+                  note: `Assigned ${reqQty > 1 ? `(${reqQty} ${inventoryItem.unit || 'units'}) ` : ''}to customer ${createdCustomer.customerUniqueId}`,
                 },
               });
             }
