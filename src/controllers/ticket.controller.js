@@ -548,9 +548,18 @@ async function getTickets(req, res, next) {
         };
 
         const roleName = String(req.user?.role || '').toLowerCase();
-        const isAdmin = roleName === 'administrator' || roleName === 'admin' || roleName === 'isp admin';
+        const isAdminOrSupport =
+            roleName === 'administrator' ||
+            roleName === 'admin' ||
+            roleName === 'super admin' ||
+            roleName === 'isp admin' ||
+            roleName === 'global admin' ||
+            roleName === 'global administrator' ||
+            roleName === 'branch admin' ||
+            roleName === 'sub branch admin' ||
+            roleName.includes('support');
 
-        if (!isAdmin) {
+        if (!isAdminOrSupport) {
             const userId = req.user?.id;
             let categories = [];
 
@@ -558,8 +567,6 @@ async function getTickets(req, res, next) {
                 where.AND.push({ assignedToId: userId });
             } else if (roleName.includes('tech')) {
                 categories = ['technical', 'connectivity'];
-            } else if (roleName.includes('support')) {
-                categories = null; // Sees all unassigned
             } else if (roleName.includes('marketing') || roleName.includes('sales')) {
                 categories = ['billing', 'account'];
             }
@@ -699,10 +706,15 @@ async function getTicketById(req, res, next) {
 async function updateTicket(req, res, next) {
     try {
         const { id } = req.params;
-        const { title, description, status, priority, category, assignedToId, resolution, ticketTypeId, departmentId } = req.body;
+        const { title, description, status, priority, category, assignedToId, resolution, ticketTypeId, departmentId, branchId, targetBranchId } = req.body;
 
         const existing = await req.prisma.ticket.findFirst({ where: { id: parseInt(id), ispId: req.ispId, isDeleted: false } });
         if (!existing || (req.branchId && existing.branchId !== req.branchId)) return res.status(404).json({ error: 'Ticket not found in your branch' });
+
+        const incomingBranchId = targetBranchId !== undefined ? targetBranchId : branchId;
+        const nextBranchId = (incomingBranchId !== undefined && !req.branchId)
+            ? (incomingBranchId ? Number(incomingBranchId) : null)
+            : existing.branchId;
 
         const userRoleName = String(req.user?.role || '').toLowerCase();
         const isFieldStaff = userRoleName.includes('field staff') || userRoleName.includes('field_staff');
@@ -715,10 +727,10 @@ async function updateTicket(req, res, next) {
                     id: Number(assignedToId),
                     ispId: req.ispId,
                     isDeleted: false,
-                    ...(existing.branchId ? {
+                    ...(nextBranchId ? {
                         OR: [
-                            { branchId: existing.branchId },
-                            { userBranches: { some: { branchId: existing.branchId } } },
+                            { branchId: nextBranchId },
+                            { userBranches: { some: { branchId: nextBranchId } } },
                             { role: { name: { in: ['Administrator', 'Global Technical', 'Global Support', 'Global Manager', 'Global Field Staff'] } } }
                         ]
                     } : {})
@@ -737,6 +749,7 @@ async function updateTicket(req, res, next) {
         if (resolution !== undefined) updateData.resolution = resolution;
         if (ticketTypeId !== undefined) updateData.ticketTypeId = ticketTypeId ? Number(ticketTypeId) : null;
         if (departmentId !== undefined) updateData.departmentId = departmentId ? Number(departmentId) : null;
+        if (incomingBranchId !== undefined && !req.branchId) updateData.branchId = nextBranchId;
         if ((status === 'IN_PROGRESS' || resolution) && !existing.firstRespondedAt) updateData.firstRespondedAt = new Date();
 
         if (status === 'RESOLVED' || status === 'CLOSED') {
