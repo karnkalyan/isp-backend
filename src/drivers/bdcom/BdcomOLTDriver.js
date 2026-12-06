@@ -1212,18 +1212,46 @@ class BdcomOLTDriver {
         const safeName = String(profile.name || `Profile_${profileId}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
         const type = String(profile.type || 'line').toLowerCase();
 
+        const buildBdcomDbaCommands = async (send, id) => {
+            const maxKbps = this._parseBandwidthKbps(profile.upstreamBandwidth || profile.downstreamBandwidth || '1024000');
+            const dbaType = String(profile.dbaType || profile.tcontType || 'type4').toLowerCase();
+            const fixKbps = profile.fixedBandwidth ? this._parseBandwidthKbps(profile.fixedBandwidth) : maxKbps;
+            const assureKbps = profile.assuredBandwidth ? this._parseBandwidthKbps(profile.assuredBandwidth) : Math.max(1024, Math.round(maxKbps / 2));
+
+            const out = [];
+            out.push(await send(`gpon profile dba ${id}`).catch(() => ''));
+            if (dbaType === 'type1') {
+                out.push(await send(`bandwidth fixed ${fixKbps}`).catch(() => ''));
+            } else if (dbaType === 'type2') {
+                out.push(await send(`bandwidth assured ${assureKbps}`).catch(() => ''));
+            } else if (dbaType === 'type3') {
+                out.push(await send(`bandwidth assured ${assureKbps} maximum ${maxKbps}`).catch(() => ''));
+            } else if (dbaType === 'type5') {
+                out.push(await send(`bandwidth fixed ${fixKbps} assured ${assureKbps} maximum ${maxKbps}`).catch(() => ''));
+            } else {
+                out.push(await send(`bandwidth maximum ${maxKbps}`).catch(() => ''));
+            }
+            out.push(await send('exit').catch(() => ''));
+            return out;
+        };
+
         return this.runSession(async (send) => {
             const outputs = [];
             if (boardType === 'gpon') {
-                if (type === 'line') {
-                    const maxKbps = this._parseBandwidthKbps(profile.upstreamBandwidth || profile.downstreamBandwidth);
-                    outputs.push(await send(`gpon profile dba ${profileId}`).catch(() => ''));
-                    outputs.push(await send(`bandwidth maximum ${maxKbps}`).catch(() => ''));
-                    outputs.push(await send('exit').catch(() => ''));
+                if (type === 'dba') {
+                    outputs.push(...(await buildBdcomDbaCommands(send, profileId)));
+                } else if (type === 'line') {
+                    const dbaProfileId = String(profile.dbaProfileId || profileId).trim();
+                    const tcontId = Number(profile.tcontId || 1);
+                    const gemId = Number(profile.gemId || 1);
+
+                    if (!profile.dbaProfileId || profile.createDbaIfMissing) {
+                        outputs.push(...(await buildBdcomDbaCommands(send, dbaProfileId)));
+                    }
 
                     outputs.push(await send(`gpon profile line ${profileId}`));
-                    outputs.push(await send(`tcont 1 dba-profile ${profileId}`).catch(() => ''));
-                    outputs.push(await send(`gemport 1 tcont 1`).catch(() => ''));
+                    outputs.push(await send(`tcont ${tcontId} dba-profile ${dbaProfileId}`).catch(() => ''));
+                    outputs.push(await send(`gemport ${gemId} tcont ${tcontId}`).catch(() => ''));
                     outputs.push(await send('exit').catch(() => ''));
 
                     const vlans = Array.isArray(profile.vlans) ? profile.vlans : [];
@@ -1234,19 +1262,33 @@ class BdcomOLTDriver {
                         outputs.push(await send('exit').catch(() => ''));
                     }
                 } else {
+                    const ethPorts = profile.ethPorts === 'adaptive' ? 4 : Number(profile.ethPorts || 4);
                     outputs.push(await send(`gpon profile srv ${profileId}`));
-                    outputs.push(await send('rx-capability 1 tx-capability 1').catch(() => ''));
+                    outputs.push(await send(`rx-capability ${ethPorts} tx-capability 1`).catch(() => ''));
+                    const vlans = Array.isArray(profile.vlans) ? profile.vlans : [];
+                    const transVlan = Number(profile.portVlanTranslation || vlans[0] || 0);
+                    if (transVlan >= 1 && transVlan <= 4094) {
+                        const ethIdx = Number(profile.portVlanEth || 1);
+                        outputs.push(await send(`uni eth ${ethIdx} vlan mode tag`).catch(() => ''));
+                        outputs.push(await send(`uni eth ${ethIdx} vlan pvid ${transVlan}`).catch(() => ''));
+                    }
                     outputs.push(await send('exit').catch(() => ''));
                 }
             } else {
                 // EPON
-                if (type === 'line') {
+                if (type === 'dba') {
+                    outputs.push(await send(`epon sla-profile ${safeName}`).catch(() => ''));
+                    outputs.push(await send('exit').catch(() => ''));
+                } else if (type === 'line') {
                     outputs.push(await send(`epon onu-config-template ${safeName}`).catch(() => ''));
                     outputs.push(await send('exit').catch(() => ''));
                 } else {
                     outputs.push(await send(`epon sla-profile ${safeName}`).catch(() => ''));
                     outputs.push(await send('exit').catch(() => ''));
                 }
+            }
+            if (profile.autoSave) {
+                outputs.push(await send('write').catch(() => ''));
             }
             return { success: true, output: outputs.filter(Boolean).join('\n') };
         });
@@ -1255,11 +1297,14 @@ class BdcomOLTDriver {
     async deleteProfile({ profileId, name, type }) {
         const boardType = await this.serviceBoardType();
         const safeName = String(name || profileId).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const normalizedType = String(type || 'line').toLowerCase();
         return this.runSession(async (send) => {
             if (boardType === 'gpon') {
-                const cmd = String(type || 'line').toLowerCase() === 'service'
-                    ? `no gpon profile srv ${profileId}`
-                    : `no gpon profile line ${profileId}`;
+                const cmd = normalizedType === 'dba'
+                    ? `no gpon profile dba ${profileId}`
+                    : normalizedType === 'service'
+                        ? `no gpon profile srv ${profileId}`
+                        : `no gpon profile line ${profileId}`;
                 const out = await send(cmd);
                 return { success: true, output: out };
             }

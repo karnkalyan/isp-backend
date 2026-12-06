@@ -4016,9 +4016,9 @@ async function createOltProfile(req, res, next) {
       });
     }
 
-    if (!['line', 'service'].includes(type)) {
+    if (!['dba', 'line', 'service'].includes(type)) {
       return res.status(400).json({
-        error: "Type must be either 'line' or 'service'"
+        error: "Type must be 'dba', 'line', or 'service'"
       });
     }
 
@@ -4075,10 +4075,13 @@ async function createOltProfile(req, res, next) {
     };
 
     // Add type-specific fields
-    if (type === 'line') {
+    if (type === 'dba' || type === 'line') {
       if (upstreamBandwidth) profileData.upstreamBandwidth = upstreamBandwidth;
       if (downstreamBandwidth) profileData.downstreamBandwidth = downstreamBandwidth;
-      if (tcontType) profileData.tcontType = tcontType;
+      if (tcontType || req.body?.dbaType) profileData.tcontType = req.body?.dbaType || tcontType;
+      if (Array.isArray(vlans)) {
+        profileData.vlans = JSON.stringify(vlans);
+      }
     } else if (type === 'service') {
       if (Array.isArray(services)) {
         profileData.services = JSON.stringify(services);
@@ -4109,6 +4112,21 @@ async function createOltProfile(req, res, next) {
             upstreamBandwidth: profile.upstreamBandwidth,
             downstreamBandwidth: profile.downstreamBandwidth,
             tcontType: profile.tcontType,
+            dbaType: req.body?.dbaType || profile.tcontType,
+            fixedBandwidth: req.body?.fixedBandwidth,
+            assuredBandwidth: req.body?.assuredBandwidth,
+            dbaProfileId: req.body?.dbaProfileId,
+            createDbaIfMissing: req.body?.createDbaIfMissing,
+            tcontId: req.body?.tcontId,
+            gemId: req.body?.gemId,
+            ethPorts: req.body?.ethPorts,
+            potsPorts: req.body?.potsPorts,
+            wifiPorts: req.body?.wifiPorts,
+            catvPorts: req.body?.catvPorts,
+            portVlanEth: req.body?.portVlanEth,
+            portVlanTranslation: req.body?.portVlanTranslation,
+            portVlanUser: req.body?.portVlanUser,
+            autoSave: req.body?.autoSave,
             vlans: Array.isArray(vlans) ? vlans : []
           });
           oltSynced = true;
@@ -4751,7 +4769,7 @@ async function syncProfilesFromOlt(req, res, next) {
     for (const p of (liveProfiles || [])) {
       const pid = String(p.profileId || p.name).trim();
       const pname = String(p.name || pid).trim();
-      const ptype = p.type === 'service' ? 'service' : 'line';
+      const ptype = p.type === 'service' ? 'service' : (p.type === 'dba' ? 'dba' : 'line');
       const existing = await req.prisma.oLTProfile.findFirst({
         where: { oltId, type: ptype, OR: [{ profileId: pid }, { name: pname }] }
       });
@@ -4772,7 +4790,8 @@ async function syncProfilesFromOlt(req, res, next) {
             profileId: pid,
             name: pname,
             type: ptype,
-            description: p.description || ''
+            description: p.description || '',
+            ...(p.upstreamBandwidth ? { upstreamBandwidth: String(p.upstreamBandwidth) } : {})
           }
         });
         createdCount++;

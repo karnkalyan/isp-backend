@@ -986,31 +986,83 @@ class HuaweiOLTDriver {
         const type = String(profile.type || 'line').toLowerCase();
         if (!profileId || isNaN(profileId)) throw new Error('Numeric Profile ID is required for Huawei OLT');
 
+        const buildDbaCmd = (id, dbaName) => {
+            const dbaType = String(profile.dbaType || profile.tcontType || 'type4').toLowerCase();
+            const maxKbps = this._parseBandwidthKbps(profile.upstreamBandwidth || profile.downstreamBandwidth || '1024000');
+            const fixKbps = profile.fixedBandwidth ? this._parseBandwidthKbps(profile.fixedBandwidth) : maxKbps;
+            const assureKbps = profile.assuredBandwidth ? this._parseBandwidthKbps(profile.assuredBandwidth) : Math.max(1024, Math.round(maxKbps / 2));
+
+            if (dbaType === 'type1') {
+                return `dba-profile add profile-id ${id} profile-name "${dbaName}" type1 fix ${fixKbps}`;
+            }
+            if (dbaType === 'type2') {
+                return `dba-profile add profile-id ${id} profile-name "${dbaName}" type2 assure ${assureKbps}`;
+            }
+            if (dbaType === 'type3') {
+                return `dba-profile add profile-id ${id} profile-name "${dbaName}" type3 assure ${assureKbps} max ${maxKbps}`;
+            }
+            if (dbaType === 'type5') {
+                return `dba-profile add profile-id ${id} profile-name "${dbaName}" type5 fix ${fixKbps} assure ${assureKbps} max ${maxKbps}`;
+            }
+            return `dba-profile add profile-id ${id} profile-name "${dbaName}" type4 max ${maxKbps}`;
+        };
+
         return this.runSession(async (send) => {
             const outputs = [];
-            if (type === 'line') {
-                const maxKbps = this._parseBandwidthKbps(profile.upstreamBandwidth || profile.downstreamBandwidth);
-                const dbaRes = await send(`dba-profile add profile-id ${profileId} profile-name "DBA-${name}" type4 max ${maxKbps}`).catch((e) => e.message);
-                outputs.push(dbaRes);
+            if (type === 'dba') {
+                outputs.push(await send(buildDbaCmd(profileId, name)));
+            } else if (type === 'line') {
+                const dbaProfileId = Number(profile.dbaProfileId || profileId);
+                const tcontId = Number(profile.tcontId || 1);
+                const gemId = Number(profile.gemId || 1);
+
+                if (!profile.dbaProfileId || profile.createDbaIfMissing) {
+                    const dbaRes = await send(buildDbaCmd(dbaProfileId, `DBA-${name}`)).catch((e) => e.message);
+                    outputs.push(dbaRes);
+                }
+
                 outputs.push(await send(`ont-lineprofile gpon profile-id ${profileId} profile-name "${name}"`));
-                outputs.push(await send(`tcont 1 dba-profile-id ${profileId}`).catch(() => ''));
-                outputs.push(await send(`gem add 1 eth tcont 1`).catch(() => ''));
+                outputs.push(await send(`tcont ${tcontId} dba-profile-id ${dbaProfileId}`).catch(() => ''));
+                outputs.push(await send(`gem add ${gemId} eth tcont ${tcontId}`).catch(() => ''));
                 const vlans = Array.isArray(profile.vlans) ? profile.vlans : [];
                 let mapIdx = 0;
                 for (const v of vlans) {
                     const vid = Number(v);
                     if (vid >= 1 && vid <= 4094) {
-                        outputs.push(await send(`gem mapping 1 ${mapIdx} vlan ${vid}`).catch(() => ''));
+                        outputs.push(await send(`gem mapping ${gemId} ${mapIdx} vlan ${vid}`).catch(() => ''));
                         mapIdx++;
                     }
                 }
                 outputs.push(await send('commit'));
                 outputs.push(await send('quit'));
             } else {
+                const ethPorts = String(profile.ethPorts || 'adaptive').trim();
+                const potsPorts = String(profile.potsPorts || 'adaptive').trim();
+                const wifiPorts = String(profile.wifiPorts || 'adaptive').trim();
+                const catvPorts = String(profile.catvPorts || 'adaptive').trim();
+
                 outputs.push(await send(`ont-srvprofile gpon profile-id ${profileId} profile-name "${name}"`));
-                outputs.push(await send('ont-port eth adaptive 4 pots adaptive 2').catch(() => ''));
+                const fullPortRes = await send(`ont-port eth ${ethPorts} pots ${potsPorts} wifi ${wifiPorts} catv ${catvPorts}`).catch(() => '');
+                if (/unknown|error|too many/i.test(String(fullPortRes))) {
+                    outputs.push(await send(`ont-port eth ${ethPorts} pots ${potsPorts}`).catch(() => ''));
+                } else {
+                    outputs.push(fullPortRes);
+                }
+
+                const vlans = Array.isArray(profile.vlans) ? profile.vlans : [];
+                const transVlan = Number(profile.portVlanTranslation || vlans[0] || 0);
+                const userVlan = Number(profile.portVlanUser || vlans[0] || 0);
+                if (transVlan >= 1 && transVlan <= 4094 && userVlan >= 1 && userVlan <= 4094) {
+                    const ethIdx = Number(profile.portVlanEth || 1);
+                    outputs.push(await send(`port vlan eth ${ethIdx} translation ${transVlan} user-vlan ${userVlan}`).catch(() => ''));
+                }
+
                 outputs.push(await send('commit'));
                 outputs.push(await send('quit'));
+            }
+
+            if (profile.autoSave) {
+                outputs.push(await send('save').catch(() => ''));
             }
             return { success: true, output: outputs.filter(Boolean).join('\n') };
         });
@@ -1019,9 +1071,12 @@ class HuaweiOLTDriver {
     async deleteProfile({ profileId, type }) {
         const id = Number(profileId);
         if (!id || isNaN(id)) throw new Error('Numeric Profile ID is required for Huawei OLT');
-        const cmd = String(type || 'line').toLowerCase() === 'service'
-            ? `undo ont-srvprofile gpon profile-id ${id}`
-            : `undo ont-lineprofile gpon profile-id ${id}`;
+        const normalizedType = String(type || 'line').toLowerCase();
+        const cmd = normalizedType === 'dba'
+            ? `undo dba-profile profile-id ${id}`
+            : normalizedType === 'service'
+                ? `undo ont-srvprofile gpon profile-id ${id}`
+                : `undo ont-lineprofile gpon profile-id ${id}`;
         return this.runSession(async (send) => {
             const out = await send(cmd);
             return { success: true, output: out };
@@ -1047,6 +1102,9 @@ class HuaweiOLTDriver {
                     });
                 }
             };
+
+            const dbaRaw = await send('display dba-profile all').catch(() => '');
+            parseProfileTable(dbaRaw, 'dba');
 
             const lineRaw = await send('display ont-lineprofile gpon all').catch(() => '');
             parseProfileTable(lineRaw, 'line');
