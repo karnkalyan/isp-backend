@@ -3339,7 +3339,7 @@ async function listCustomers(req, res, next) {
     }
 
     let matchedCustomerOnline = 0;
-    if (activeUsernameSet.size > 0 && !isLightQuery) {
+    if (activeUsernameSet.size > 0 && !isLightQuery && branchFilter) {
       const connRows = await req.prisma.connectionUser.findMany({
         where: {
           isDeleted: false,
@@ -3415,8 +3415,8 @@ async function getCustomerById(req, res, next) {
           include: { service: true }
         },
         customerType: true,
-        branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
-        subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true } } } } } },
+        branch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true } } } } } },
+        subBranch: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true, parent: { select: { id: true, name: true, code: true, parentId: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true, parent: { select: { id: true, name: true, code: true, invoiceNumberRequired: true, receiptRequired: true, isReseller: true } } } } } },
         orders: {
           where: { isDeleted: false },
           include: { items: true, packagePrice: { include: { packagePlanDetails: true } } },
@@ -3485,6 +3485,14 @@ async function getCustomerById(req, res, next) {
       charges.push(charge);
       chargesByPackage.set(link.A, charges);
     }
+    const { resolveCustomerReseller, formatPaymentModeLabel } = require('../services/accountingInvoice.service');
+    const isResellerCustomer = resolveCustomerReseller(customer);
+    const customerPaymentMethodIds = [...new Set((customer.orders || []).map(o => o.paymentMethodId).filter(Boolean))];
+    const customerPaymentMethods = customerPaymentMethodIds.length
+      ? await req.prisma.billingPaymentMethod.findMany({ where: { id: { in: customerPaymentMethodIds }, ispId: customer.ispId }, select: { id: true, name: true } }).catch(() => [])
+      : [];
+    const paymentMethodNameById = new Map(customerPaymentMethods.map(m => [m.id, m.name]));
+
     let firstNonTrialOrderId = null;
     let earliestAnyNonZeroOrderId = null;
     for (const order of customer.orders || []) {
@@ -3686,9 +3694,25 @@ async function getCustomerById(req, res, next) {
         }
       }
 
+      const isCreditOrder = !isCancelledOrder && !hydratedOrder.isPaid && String(hydratedOrder.paymentId || '').toUpperCase().includes('CREDIT');
+      const paymentMethodLabel = isCancelledOrder
+        ? 'Cancelled'
+        : hydratedOrder.isPaid
+          ? formatPaymentModeLabel({
+              value: hydratedOrder.paymentId,
+              methodName: paymentMethodNameById.get(hydratedOrder.paymentMethodId) || hydratedOrder.paymentMethodName,
+              isReseller: isResellerCustomer
+            })
+          : isCreditOrder
+            ? formatPaymentModeLabel({ value: 'CREDIT', isCredit: true, isReseller: isResellerCustomer })
+            : null;
+
       mappedOrders.push({
         ...hydratedOrder,
         isCancelled: isCancelledOrder,
+        isCredit: isCreditOrder,
+        isReseller: isResellerCustomer,
+        paymentMethodName: paymentMethodLabel,
         cancelNote: cancelDetailItem?.itemName || null,
         isTrialOrder,
         isRenewalOrder,

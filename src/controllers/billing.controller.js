@@ -12,7 +12,7 @@ const formatADDate = (date) => {
 const { formatRadiusExpiration } = require('../utils/radiusExpiration');
 const { RadiusClient } = require('../services/radiusClient');
 const { getBranchFilter } = require('../utils/branchHelper');
-const { syncOrderToAccounting, fetchAccountingInvoices } = require('../services/accountingInvoice.service');
+const { syncOrderToAccounting, fetchAccountingInvoices, resolveCustomerReseller, formatPaymentModeLabel } = require('../services/accountingInvoice.service');
 const { applyDynamicDropWireCharges, isDropWireCharge } = require('../utils/dropWireHelper');
 const { logAudit } = require('../utils/auditLogger');
 
@@ -2726,13 +2726,6 @@ async function renewSubscription(req, res, next) {
             console.error('Recharge notification dispatch error:', notifErr.message);
         }
 
-        const paidOrder = await prisma.customerOrderManagement.findFirst({
-            where: { subscriptionId: newSub.id, isPaid: true },
-            orderBy: { id: 'desc' },
-            select: { id: true }
-        });
-        if (paidOrder) await syncPaidOrderAccounting(prisma, req.ispId, paidOrder.id);
-
         res.json({ success: true, subscription: newSub, walletDeduction });
     } catch (err) {
         if (err && err.statusCode) {
@@ -2822,18 +2815,16 @@ async function getBillingStats(req, res, next) {
         const branchFilter = await getBranchFilter(req);
         const customerWhere = {
             ispId: req.ispId,
-            ...(branchFilter?.branchId ? { branchId: branchFilter.branchId } : {})
+            ...(branchFilter || {})
         };
-        const customerIds = await prisma.customer.findMany({
-            where: customerWhere,
-            select: { id: true }
-        }).then(customers => customers.map(customer => customer.id));
 
         const orders = await prisma.customerOrderManagement.findMany({
             where: {
                 isPaid: true,
+                isDeleted: false,
+                isActive: true,
                 orderDate: { gte: sixMonthsAgo },
-                customerId: { in: customerIds }
+                customer: customerWhere
             },
             select: {
                 totalAmount: true,
@@ -2895,14 +2886,20 @@ async function listInvoices(req, res, next) {
         if (status === 'paid') {
             where.isPaid = true;
             where.isActive = true;
+        } else if (status === 'credit') {
+            where.isPaid = false;
+            where.isActive = true;
+            where.paymentId = 'CREDIT';
         } else if (status === 'pending') {
             where.isPaid = false;
             where.isActive = true;
             where.packageEnd = { gte: new Date() };
+            andConditions.push({ OR: [{ paymentId: null }, { paymentId: { not: 'CREDIT' } }] });
         } else if (status === 'overdue') {
             where.isPaid = false;
             where.isActive = true;
             where.packageEnd = { lt: new Date() };
+            andConditions.push({ OR: [{ paymentId: null }, { paymentId: { not: 'CREDIT' } }] });
         } else if (status === 'cancelled') {
             andConditions.push({ OR: [{ isActive: false }, { paymentId: 'CANCELLED' }] });
         }
@@ -2966,6 +2963,22 @@ async function listInvoices(req, res, next) {
                                     email: true,
                                     phoneNumber: true
                                 }
+                            },
+                            branch: {
+                                select: {
+                                    id: true,
+                                    name: true,
+                                    isReseller: true,
+                                    parent: { select: { id: true, name: true, isReseller: true } }
+                                }
+                            },
+                            subBranch: {
+                                select: {
+                                    id: true,
+                                    name: true,
+                                    isReseller: true,
+                                    parent: { select: { id: true, name: true, isReseller: true } }
+                                }
                             }
                         }
                     },
@@ -2987,19 +3000,45 @@ async function listInvoices(req, res, next) {
             prisma.customerOrderManagement.count({ where })
         ]);
         const paymentMethodIds = [...new Set(orders.map(order => order.paymentMethodId).filter(Boolean))];
-        const paymentMethods = paymentMethodIds.length
-            ? await prisma.billingPaymentMethod.findMany({ where: { id: { in: paymentMethodIds }, ispId: req.ispId }, select: { id: true, name: true, code: true } })
-            : [];
-        const paymentMethodById = new Map(paymentMethods.map(method => [method.id, method]));
-
-        // Package creation currently persists add-on links through the explicit
-        // join model (A = package id, B = add-on id). Prisma's implicit relation
-        // does not resolve those legacy rows, so load the same relation used by
-        // the package-creation list and merge it into the invoice response.
         const packageIds = [...new Set(orders.map(order => order.package).filter(Boolean))];
-        const legacyPackageLinks = packageIds.length
-            ? await prisma.packageonetimecharges.findMany({ where: { A: { in: packageIds } } })
-            : [];
+        const orderCustomerIds = [...new Set(orders.map(order => order.customerId).filter(Boolean))];
+        const orderIdsStr = orders.map(order => String(order.id));
+
+        const [paymentMethods, legacyPackageLinks, firstCustomerOrders, esewaPayments] = await Promise.all([
+            paymentMethodIds.length
+                ? prisma.billingPaymentMethod.findMany({ where: { id: { in: paymentMethodIds }, ispId: req.ispId }, select: { id: true, name: true, code: true } })
+                : Promise.resolve([]),
+            packageIds.length
+                ? prisma.packageonetimecharges.findMany({ where: { A: { in: packageIds } } })
+                : Promise.resolve([]),
+            orderCustomerIds.length
+                ? prisma.customerOrderManagement.groupBy({
+                    by: ['customerId'],
+                    where: {
+                        isDeleted: false,
+                        isActive: true,
+                        totalAmount: { gt: 0 },
+                        customerId: { in: orderCustomerIds }
+                    },
+                    _min: { id: true }
+                })
+                : Promise.resolve([]),
+            orderIdsStr.length
+                ? prisma.eSewaTokenPayment.findMany({
+                    where: {
+                        orderId: { in: orderIdsStr },
+                        status: 'COMPLETED'
+                    },
+                    select: {
+                        orderId: true,
+                        eSewaTransactionCode: true,
+                        referenceCode: true
+                    }
+                })
+                : Promise.resolve([])
+        ]);
+
+        const paymentMethodById = new Map(paymentMethods.map(method => [method.id, method]));
         const legacyChargeIds = [...new Set(legacyPackageLinks.map(link => link.B))];
         const legacyCharges = legacyChargeIds.length
             ? await prisma.OneTimeCharge.findMany({
@@ -3017,42 +3056,14 @@ async function listInvoices(req, res, next) {
             legacyChargesByPackage.set(link.A, current);
         }
 
-        // An add-on applies to the first package invoice regardless of isRenewal;
-        // subsequent invoices only include add-ons explicitly marked for renewal.
-        // Resolve this from order history instead of the customer's current
-        // isRechargeable flag, which no longer describes historical invoices.
-        const orderCustomerIds = [...new Set(orders.map(order => order.customerId).filter(Boolean))];
-        const firstCustomerOrders = orderCustomerIds.length
-            ? await prisma.customerOrderManagement.groupBy({
-                by: ['customerId'],
-                where: {
-                    isDeleted: false,
-                    isActive: true,
-                    totalAmount: { gt: 0 },
-                    customerId: { in: orderCustomerIds }
-                },
-                _min: { id: true }
-            })
-            : [];
         const firstOrderIdByCustomer = new Map(
             firstCustomerOrders.map(row => [row.customerId, row._min.id])
         );
-
-        const orderIdsStr = orders.map(order => String(order.id));
-        const esewaPayments = await prisma.eSewaTokenPayment.findMany({
-            where: {
-                orderId: { in: orderIdsStr },
-                status: 'COMPLETED'
-            },
-            select: {
-                orderId: true,
-                eSewaTransactionCode: true,
-                referenceCode: true
-            }
-        });
         const esewaPaymentByOrderId = new Map(esewaPayments.map(p => [p.orderId, p]));
 
-        const accountingInvoices = await fetchAccountingInvoices(prisma, req.ispId, orders);
+        const accountingInvoices = await fetchAccountingInvoices(prisma, req.ispId, orders, {
+            liveRefresh: String(req.query.refreshAccounting || '').toLowerCase() === 'true'
+        });
         const formattedInvoices = orders.map(order => {
             const esewaPayment = esewaPaymentByOrderId.get(String(order.id)) || null;
             const accountingInvoice = accountingInvoices.get(order.id) || null;
@@ -3103,6 +3114,19 @@ async function listInvoices(req, res, next) {
                 });
 
             const isCancelled = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
+            const isCreditOrder = !isCancelled && !order.isPaid && String(order.paymentId || '').toUpperCase().includes('CREDIT');
+            const isReseller = resolveCustomerReseller(order.customer);
+            const resolvedPaymentMethodLabel = isCancelled
+                ? 'Cancelled'
+                : order.isPaid
+                    ? formatPaymentModeLabel({
+                        value: order.paymentId,
+                        methodName: paymentMethodById.get(order.paymentMethodId)?.name,
+                        isReseller
+                    })
+                    : isCreditOrder
+                        ? formatPaymentModeLabel({ value: 'CREDIT', isCredit: true, isReseller })
+                        : null;
             const cancelDetail = (order.items || []).find(it => isCancelAuditLineItem(it));
 
             return {
@@ -3120,7 +3144,9 @@ async function listInvoices(req, res, next) {
                 packageStart: formatADDate(order.packageStart),
                 packageEnd: formatADDate(order.packageEnd),
                 amount: order.totalAmount,
-                status: isCancelled ? 'cancelled' : (order.isPaid ? 'paid' : (new Date(order.packageEnd) < new Date() ? 'overdue' : 'pending')),
+                status: isCancelled ? 'cancelled' : (order.isPaid ? 'paid' : (isCreditOrder ? 'credit' : (new Date(order.packageEnd) < new Date() ? 'overdue' : 'pending'))),
+                isCredit: isCreditOrder,
+                isReseller,
                 isCancelled,
                 cancelNote: cancelDetail?.itemName || null,
                 packageName: order.packagePrice?.packageName || 'Package Renewal',
@@ -3129,7 +3155,7 @@ async function listInvoices(req, res, next) {
                 upSpeed: order.packagePrice?.packagePlanDetails?.upSpeed || null,
                 packageDuration: order.packagePrice?.packageDuration || '',
                 isTscApplicable: order.packagePrice?.isTscApplicable || false,
-                paymentMethod: isCancelled ? 'Cancelled' : (order.isPaid ? (paymentMethodById.get(order.paymentMethodId)?.name || order.paymentId || 'Payment') : null),
+                paymentMethod: resolvedPaymentMethodLabel,
                 paymentMethodId: order.paymentMethodId || null,
                 paymentTransactionCode: esewaPayment ? (esewaPayment.eSewaTransactionCode || esewaPayment.referenceCode) : null,
                 paymentReferenceCode: esewaPayment ? esewaPayment.referenceCode : null,
@@ -3169,12 +3195,13 @@ async function syncInvoiceToAccounting(req, res, next) {
             where: {
                 id: Number(req.params.id),
                 isDeleted: false,
-                isPaid: true,
+                isActive: true,
+                OR: [{ isPaid: true }, { paymentId: 'CREDIT' }],
                 totalAmount: { gt: 0 },
-                customer: { ispId: req.ispId, ...(req.branchId ? { branchId: req.branchId } : {}) }
+                customer: { ispId: req.ispId, ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {}) }
             }
         });
-        if (!order) return res.status(404).json({ error: 'Paid non-trial invoice not found' });
+        if (!order) return res.status(404).json({ error: 'Paid or credit non-trial invoice not found' });
 
         if (order.accountingInvoiceId) {
             return res.status(400).json({ error: 'Sales invoice has already been generated/synchronized for this order.' });
@@ -3188,6 +3215,107 @@ async function syncInvoiceToAccounting(req, res, next) {
     }
 }
 
+async function markOrderAsCredit(req, res, next) {
+    const prisma = req.prisma;
+    try {
+        const orderId = Number(req.params.id || req.params.orderId || req.body?.orderId);
+        if (!orderId || isNaN(orderId)) return res.status(400).json({ error: 'Valid invoice/order ID is required' });
+
+        const order = await prisma.customerOrderManagement.findFirst({
+            where: {
+                id: orderId,
+                isDeleted: false,
+                customer: {
+                    ispId: req.ispId,
+                    isDeleted: false,
+                    ...(req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {})
+                }
+            },
+            include: {
+                customer: {
+                    include: {
+                        lead: { select: { firstName: true, lastName: true, branchId: true, subBranchId: true } },
+                        branch: true,
+                        subBranch: true
+                    }
+                }
+            }
+        });
+
+        if (!order) return res.status(404).json({ error: 'Invoice not found' });
+        if (!order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED') {
+            return res.status(400).json({ error: 'Cannot mark a cancelled invoice as credit' });
+        }
+        if (order.isPaid) return res.status(400).json({ error: 'Invoice is already marked as paid' });
+
+        const customer = order.customer;
+        const orderSub = order.subscriptionId
+            ? await prisma.customerSubscription.findUnique({ where: { id: order.subscriptionId }, select: { isTrial: true } })
+            : await prisma.customerSubscription.findFirst({ where: { customerId: customer.id }, orderBy: [{ isActive: 'desc' }, { id: 'desc' }], select: { isTrial: true } });
+        const trialCheck = await assertCanConvertTrialToActive(prisma, { req, customer, subscription: orderSub });
+        if (!trialCheck.ok) {
+            return res.status(trialCheck.status || 403).json({ error: trialCheck.error });
+        }
+
+        const {
+            ensureWalletSchemaBeforeTx,
+            validateAndDeductWalletForRecharge,
+            hasCreditOrderWalletDeduction,
+            getBranchCreditPolicy
+        } = require('../utils/walletHelper');
+        await ensureWalletSchemaBeforeTx(prisma);
+
+        const branchPolicy = await getBranchCreditPolicy(prisma, { ispId: req.ispId, customer });
+        if (!branchPolicy.allowCredit && Number(order.totalAmount || 0) > 0 && !customer.isFree) {
+            return res.status(403).json({
+                error: `Credit / unpaid invoice is disabled for ${branchPolicy.branchName || 'this branch'}. Please mark as paid instead.`
+            });
+        }
+
+        const customerFullName = customer.lead
+            ? `${customer.lead.firstName || ''} ${customer.lead.lastName || ''}`.trim()
+            : (customer.customerUniqueId || `Customer #${customer.id}`);
+        const performerName = req.user?.name || req.user?.email || `User #${req.user?.id || 0}`;
+
+        const updatedOrder = await prisma.$transaction(async (tx) => {
+            const alreadyDeducted = await hasCreditOrderWalletDeduction(tx, { ispId: req.ispId, orderId: order.id });
+            if (!alreadyDeducted && !customer.isFree && Number(order.totalAmount || 0) > 0 && branchPolicy.deductBalanceOnCredit) {
+                await validateAndDeductWalletForRecharge(tx, {
+                    ispId: req.ispId,
+                    customer,
+                    orderId: order.id,
+                    amount: Number(order.totalAmount || 0),
+                    paymentMethod: 'CREDIT',
+                    referenceNumber: order.invoiceId || `CREDIT-ORD-${order.id}`,
+                    notes: `Credit invoice #${order.id} for ${customerFullName}${customer.customerUniqueId ? ` (${customer.customerUniqueId})` : ''}`,
+                    performedById: req.user?.id || null,
+                    performedByName: performerName
+                });
+            }
+
+            return tx.customerOrderManagement.update({
+                where: { id: order.id },
+                data: {
+                    isPaid: false,
+                    paymentId: 'CREDIT',
+                    paymentMethodId: null,
+                    approvedForOnlinePayment: true,
+                    updatedAt: new Date()
+                }
+            });
+        });
+
+        await syncPaidOrderAccounting(prisma, req.ispId, updatedOrder.id);
+        const finalOrder = await prisma.customerOrderManagement.findUnique({ where: { id: updatedOrder.id } });
+        return res.json({ success: true, order: finalOrder });
+    } catch (err) {
+        if (err && err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        return next(err);
+    }
+}
+
 /**
  * Get Invoice Summary statistics
  */
@@ -3195,57 +3323,68 @@ async function getInvoiceSummary(req, res, next) {
     const prisma = req.prisma;
     try {
         const branchFilter = await getBranchFilter(req);
-
-        const where = {
+        const baseWhere = {
             isDeleted: false,
+            isActive: true,
             customer: {
                 ispId: req.ispId,
                 ...branchFilter
             }
         };
-
-        const orders = await prisma.customerOrderManagement.findMany({
-            where,
-            select: {
-                isPaid: true,
-                totalAmount: true,
-                packageEnd: true
-            }
-        });
-
-        let totalRevenue = 0;
-        let pendingAmount = 0;
-        let overdueAmount = 0;
-        let paidAmount = 0;
-
-        let pendingCount = 0;
-        let overdueCount = 0;
-        let paidCount = 0;
-
         const now = new Date();
 
-        orders.forEach(order => {
-            if (order.isPaid) {
-                totalRevenue += order.totalAmount;
-                paidAmount += order.totalAmount;
-                paidCount++;
-            } else {
-                if (new Date(order.packageEnd) < now) {
-                    overdueAmount += order.totalAmount;
-                    overdueCount++;
-                } else {
-                    pendingAmount += order.totalAmount;
-                    pendingCount++;
-                }
-            }
-        });
+        const [paidAgg, creditAgg, pendingAgg, overdueAgg] = await Promise.all([
+            prisma.customerOrderManagement.aggregate({
+                where: { ...baseWhere, isPaid: true },
+                _sum: { totalAmount: true },
+                _count: { _all: true }
+            }),
+            prisma.customerOrderManagement.aggregate({
+                where: { ...baseWhere, isPaid: false, paymentId: 'CREDIT' },
+                _sum: { totalAmount: true },
+                _count: { _all: true }
+            }),
+            prisma.customerOrderManagement.aggregate({
+                where: {
+                    ...baseWhere,
+                    isPaid: false,
+                    packageEnd: { gte: now },
+                    OR: [{ paymentId: null }, { paymentId: { not: 'CREDIT' } }]
+                },
+                _sum: { totalAmount: true },
+                _count: { _all: true }
+            }),
+            prisma.customerOrderManagement.aggregate({
+                where: {
+                    ...baseWhere,
+                    isPaid: false,
+                    packageEnd: { lt: now },
+                    OR: [{ paymentId: null }, { paymentId: { not: 'CREDIT' } }]
+                },
+                _sum: { totalAmount: true },
+                _count: { _all: true }
+            })
+        ]);
+
+        const paidAmount = Number(paidAgg?._sum?.totalAmount || 0);
+        const paidCount = Number(paidAgg?._count?._all || 0);
+        const creditAmount = Number(creditAgg?._sum?.totalAmount || 0);
+        const creditCount = Number(creditAgg?._count?._all || 0);
+        const pendingAmount = Number(pendingAgg?._sum?.totalAmount || 0);
+        const pendingCount = Number(pendingAgg?._count?._all || 0);
+        const overdueAmount = Number(overdueAgg?._sum?.totalAmount || 0);
+        const overdueCount = Number(overdueAgg?._count?._all || 0);
 
         res.json({
             success: true,
             summary: {
                 totalRevenue: {
-                    value: totalRevenue,
+                    value: paidAmount,
                     count: paidCount
+                },
+                credit: {
+                    value: creditAmount,
+                    count: creditCount
                 },
                 pending: {
                     value: pendingAmount,
@@ -3801,9 +3940,7 @@ async function createCustomInvoice(req, res, next) {
             }
         }
 
-        if (!isCredit) {
-            await syncPaidOrderAccounting(prisma, req.ispId, order.id);
-        }
+        await syncPaidOrderAccounting(prisma, req.ispId, order.id);
 
         return res.status(201).json({ success: true, order, subscription: createdSub, walletDeduction });
     } catch (err) {
@@ -3845,4 +3982,5 @@ module.exports = {
     ,listPaymentMethods
     ,savePaymentMethod
     ,syncInvoiceToAccounting
+    ,markOrderAsCredit
 };

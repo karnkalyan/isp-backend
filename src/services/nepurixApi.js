@@ -514,8 +514,11 @@ class NepurixClient {
   };
 
   fintag = {
-    list: async (category) => {
-      const res = await this.#apiRequest(`/api/v1/fintag?category=${category}`, 'GET');
+    list: async (category = '') => {
+      const path = category
+        ? `/api/v1/fintag?category=${encodeURIComponent(String(category))}`
+        : '/api/v1/fintag';
+      const res = await this.#apiRequest(path, 'GET');
       return this.#normalizeResult(res, []);
     },
   };

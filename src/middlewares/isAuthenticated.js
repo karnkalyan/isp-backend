@@ -76,10 +76,14 @@ const isAuthenticatedMiddleware = (prisma) => {
         email: true,
         ispId: true,
         branchId: true,
+        departmentId: true,
         status: true,
         isDeleted: true,
         yeastarExt: true,
         customerId: true,
+        department: {
+          select: { id: true, name: true }
+        },
         branch: {
           select: { id: true, parentId: true }
         },
@@ -202,6 +206,8 @@ const isAuthenticatedMiddleware = (prisma) => {
       deniedPermissions: resolvedPermissions.deniedPermissionNames,
       ispId: user.ispId,
       branchId: user.branchId, // User's primary branch
+      departmentId: user.departmentId || null,
+      department: user.department || null,
       userBranches: user.userBranches || [],
       selectedBranchId: selectedBranchId, // Current context branch
       extId: user.yeastarExt,

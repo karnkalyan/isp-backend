@@ -67,6 +67,39 @@ async function runEnsureFinanceSchema(prisma) {
 
   await ensureColumnExists(
     prisma,
+    'branches',
+    'isReseller',
+    'ALTER TABLE `branches` ADD COLUMN `isReseller` BOOLEAN NOT NULL DEFAULT FALSE'
+  );
+
+  await ensureColumnExists(
+    prisma,
+    'branches',
+    'accountingFinTag',
+    'ALTER TABLE `branches` ADD COLUMN `accountingFinTag` VARCHAR(191) NULL'
+  );
+
+  await ensureColumnExists(
+    prisma,
+    'branches',
+    'accountingFinTagCategory',
+    'ALTER TABLE `branches` ADD COLUMN `accountingFinTagCategory` VARCHAR(120) NULL'
+  );
+
+  try {
+    const reqCols = await prisma.$queryRawUnsafe(
+      `SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'branch_requests' AND COLUMN_NAME = 'customerId'`
+    );
+    if (String(reqCols?.[0]?.IS_NULLABLE || '').toUpperCase() === 'NO') {
+      await prisma.$executeRawUnsafe('ALTER TABLE `branch_requests` MODIFY COLUMN `customerId` INT NULL');
+      console.log('[FinanceSchema] Updated branch_requests.customerId to NULLABLE');
+    }
+  } catch (err) {
+    console.warn('[FinanceSchema] branch_requests.customerId check warning:', err.message);
+  }
+
+  await ensureColumnExists(
+    prisma,
     'ISP',
     'walletBalance',
     'ALTER TABLE `ISP` ADD COLUMN `walletBalance` DOUBLE NOT NULL DEFAULT 0'

@@ -716,10 +716,20 @@ async function updateTicket(req, res, next) {
             ? (incomingBranchId ? Number(incomingBranchId) : null)
             : existing.branchId;
 
-        const userRoleName = String(req.user?.role || '').toLowerCase();
+        const userRoleName = String(req.user?.role || '').trim().toLowerCase();
+        const userDeptName = String(req.user?.department?.name || '').trim().toLowerCase();
         const isFieldStaff = userRoleName.includes('field staff') || userRoleName.includes('field_staff');
-        if (isFieldStaff && status !== undefined && status === 'CLOSED') {
-            return res.status(403).json({ error: 'Field staff are not authorized to close tickets.' });
+        const isTechnicalUser = userDeptName.includes('tech') || (!userDeptName && userRoleName.includes('tech'));
+        const isSupportUser = userDeptName.includes('support') || (!userDeptName && userRoleName.includes('support'));
+        const isTopAdmin = ['administrator', 'admin', 'super admin', 'superadmin', 'isp admin', 'isp_admin', 'global admin', 'global_admin'].includes(userRoleName) && !isTechnicalUser;
+        if (status !== undefined && status === 'CLOSED') {
+            if (isFieldStaff || isTechnicalUser || (!isSupportUser && !isTopAdmin)) {
+                return res.status(403).json({
+                    error: isTechnicalUser
+                        ? 'Technical department users can only resolve tickets, not close them. Only Support department can close tickets.'
+                        : 'Only Support department users or administrators are authorized to close tickets.'
+                });
+            }
         }
         if (assignedToId) {
             const assignee = await req.prisma.user.findFirst({

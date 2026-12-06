@@ -6,13 +6,40 @@ const { allocateTaxAwareDiscount } = require('../utils/discountHelper');
 const number = value => Number(value || 0);
 const round = value => Math.round((number(value) + Number.EPSILON) * 100) / 100;
 const dateOnly = value => new Date(value || Date.now()).toISOString().slice(0, 10);
-const paymentMode = value => {
-  const normalized = String(value || '').toUpperCase();
+
+function resolveCustomerReseller(customer) {
+  const nodes = [
+    customer?.subBranch,
+    customer?.subBranch?.parent,
+    customer?.subBranch?.parent?.parent,
+    customer?.branch,
+    customer?.branch?.parent,
+    customer?.branch?.parent?.parent
+  ].filter(Boolean);
+  return nodes.some(node => node.isReseller === true);
+}
+
+function formatBasePaymentMode(value, methodName = null) {
+  const raw = String(methodName || value || '').trim();
+  const normalized = raw.toUpperCase();
+  if (!raw) return 'Cash';
+  if (normalized === 'CREDIT') return 'Credit';
   if (normalized.includes('ESEWA')) return 'eSewa';
   if (normalized.includes('EPAY')) return 'ePay';
   if (normalized.includes('KHALTI')) return 'Khalti';
-  return normalized === 'CREDIT' ? 'Credit' : 'Cash';
-};
+  if (normalized === 'CASH') return 'Cash';
+  if (methodName) return String(methodName).trim();
+  return raw.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function formatPaymentModeLabel({ value, methodName = null, isCredit = false, isReseller = false } = {}) {
+  const base = isCredit ? 'Credit' : formatBasePaymentMode(value, methodName);
+  if (!isReseller) return base;
+  if (base.toLowerCase().startsWith('reseller')) return base;
+  return `Reseller - ${base}`;
+}
+
+const paymentMode = value => formatBasePaymentMode(value);
 
 const safeUrl = url => {
   if (!url || typeof url !== 'string') return url;
@@ -40,8 +67,8 @@ async function loadOrder(prisma, ispId, orderId) {
           lead: true,
           connectionUsers: { where: { isDeleted: false } },
           devices: true,
-          branch: true,
-          subBranch: true
+          branch: { include: { parent: true } },
+          subBranch: { include: { parent: true } }
         }
       },
       packagePrice: {
@@ -52,7 +79,14 @@ async function loadOrder(prisma, ispId, orderId) {
       }
     }
   });
-  if (!order?.package) return order;
+  if (!order) return order;
+  if (order.paymentMethodId) {
+    order.paymentMethod = await prisma.billingPaymentMethod.findUnique({
+      where: { id: Number(order.paymentMethodId) },
+      select: { id: true, name: true, code: true }
+    }).catch(() => null);
+  }
+  if (!order.package) return order;
 
   // Package item links are stored in the explicit legacy join table. Load
   // those definitions so each historical order line keeps its VAT/TSC rule.
@@ -316,28 +350,50 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   const radiusUsername = order.customer?.connectionUsers?.[0]?.username || null;
 
   const finTagDetail = [];
-  if (order.customer?.branch?.name) {
+  let orgNode = null;
+  let branchNode = null;
+  if (order.customer?.subBranch) {
+    orgNode = order.customer.subBranch.parent || order.customer.branch || null;
+    branchNode = order.customer.subBranch;
+  } else if (order.customer?.branch?.parent) {
+    orgNode = order.customer.branch.parent;
+    branchNode = order.customer.branch;
+  } else if (order.customer?.branch) {
+    if (order.customer.branch.parentId) {
+      branchNode = order.customer.branch;
+    } else {
+      orgNode = order.customer.branch;
+    }
+  }
+  if (orgNode && (orgNode.accountingFinTag || orgNode.name)) {
     finTagDetail.push({
-      category: "Organization",
-      finTag: order.customer.branch.name
+      category: orgNode.accountingFinTagCategory || 'Organization',
+      finTag: orgNode.accountingFinTag || orgNode.name
     });
   }
-  if (order.customer?.subBranch?.name) {
+  if (branchNode && (branchNode.accountingFinTag || branchNode.name) && branchNode.id !== orgNode?.id) {
     finTagDetail.push({
-      category: "Branch",
-      finTag: order.customer.subBranch.name
+      category: branchNode.accountingFinTagCategory || 'Branch',
+      finTag: branchNode.accountingFinTag || branchNode.name
     });
   }
 
+  const isReseller = resolveCustomerReseller(order.customer);
   const isCreditInvoice =
-    String(order.paymentMethod?.code || '').trim().toUpperCase() === 'CREDIT' ||
-    String(order.paymentId || '').trim().toUpperCase() === 'CREDIT';
+    String(order.paymentMethod?.code || '').trim().toUpperCase().includes('CREDIT') ||
+    String(order.paymentId || '').trim().toUpperCase().includes('CREDIT');
   const resolvedInvoiceType = isCreditInvoice ? 'Credit' : 'Cash';
+  const resolvedPaymentMode = formatPaymentModeLabel({
+    value: order.paymentId,
+    methodName: order.paymentMethod?.name,
+    isCredit: isCreditInvoice,
+    isReseller
+  });
   const finalNetAmount = netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : calculatedNet);
 
   const payload = {
     invoiceType: resolvedInvoiceType,
-    paymentMode: isCreditInvoice ? 'Credit' : paymentMode(order.paymentId),
+    paymentMode: resolvedPaymentMode,
     customer: customerName,
     UserName: order.customer?.customerUniqueId || radiusUsername,
     date: order.orderDate,
@@ -349,7 +405,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     package: packageLabel || packageName,
     packageAmount: finalNetAmount,
     activationDate: convertToNepaliDate(order.packageStart),
-    deActivationDate: convertToNepaliDate(order.packageEnd),
+    deactivationDate: convertToNepaliDate(order.packageEnd),
     detail,
     ...(finTagDetail.length > 0 ? { finTagDetail } : {})
   };
@@ -362,10 +418,17 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
 function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAllocationMode = 'PROPORTIONAL_AMOUNT') {
   const lead = order.customer?.lead || {};
   const customerReferenceId = order.customer?.customerUniqueId || `CUST-${order.customerId}`;
+  const isReseller = resolveCustomerReseller(order.customer);
   const isCreditInvoice =
-    String(order.paymentMethod?.code || '').trim().toUpperCase() === 'CREDIT' ||
-    String(order.paymentId || '').trim().toUpperCase() === 'CREDIT';
+    String(order.paymentMethod?.code || '').trim().toUpperCase().includes('CREDIT') ||
+    String(order.paymentId || '').trim().toUpperCase().includes('CREDIT');
   const resolvedInvoiceType = isCreditInvoice ? 'Credit' : 'Cash';
+  const resolvedPaymentMode = formatPaymentModeLabel({
+    value: order.paymentId,
+    methodName: order.paymentMethod?.name,
+    isCredit: isCreditInvoice,
+    isReseller
+  });
 
   const itemsToUse = (rawItemsToUse || []).filter(item => {
     const ref = String(item?.referenceId || '').trim().toUpperCase();
@@ -378,7 +441,7 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAll
 
   return {
     InvoiceType: resolvedInvoiceType,
-    PaymentMode: isCreditInvoice ? 'Credit' : paymentMode(order.paymentId),
+    PaymentMode: resolvedPaymentMode,
     Date: dateOnly(order.orderDate),
     SubTotal: allocation.subTotal,
     Discount: allocation.totalPreTaxDiscount,
@@ -401,7 +464,8 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAll
 
 async function syncOrderToAccounting(prisma, ispId, orderId) {
   const order = await loadOrder(prisma, ispId, orderId);
-  if (!order || !order.isPaid || !order.items.length) return null;
+  const isCreditOrder = String(order?.paymentId || '').trim().toUpperCase().includes('CREDIT');
+  if (!order || (!order.isPaid && !isCreditOrder) || !order.items.length) return null;
   if (order.accountingInvoiceId) return { provider: order.accountingProvider, id: order.accountingInvoiceId, url: order.accountingInvoiceUrl };
 
   // Respect System Setting: syncFirstInvoiceToAccounting (default true)
@@ -433,31 +497,6 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
   }
 
   console.log(`[ACCOUNTING SYNC REQUEST] Syncing order ${orderId} to provider ${service.code}...`);
-
-  if (service.code === SERVICE_CODES.NEPURIX) {
-    try {
-      console.log(`[ACCOUNTING SYNC] Listing existing Nepurix invoices...`);
-      const invoices = await service.client.sales.list();
-      const remarkToMatch = `ISP invoice ${order.invoiceId || order.id}`.toLowerCase().trim();
-      const existing = Array.isArray(invoices)
-        ? invoices.find(inv => (inv.Remarks || inv.remarks || '').toLowerCase().trim() === remarkToMatch)
-        : null;
-      if (existing) {
-        const id = existing.Id ?? existing.id ?? existing.ReferenceId ?? existing.referenceId;
-        const url = safeUrl(existing.InvoicePrintUrl ?? existing.invoicePrintUrl ?? existing.PrintUrl ?? null);
-        if (id) {
-          console.log('[NEPURIX] Found existing invoice for order, reusing:', id);
-          await prisma.customerOrderManagement.update({
-            where: { id: order.id },
-            data: { accountingProvider: service.code, accountingInvoiceId: String(id), accountingInvoiceUrl: url, accountingSyncError: null }
-          });
-          return { provider: service.code, id: String(id), url };
-        }
-      }
-    } catch (err) {
-      console.error('[NEPURIX] Failed to check existing invoices list:', err.message);
-    }
-  }
 
   try {
     const itemsToUse = await buildAccountingItems(prisma, ispId, order, service);
@@ -502,14 +541,28 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
   }
 }
 
-async function fetchAccountingInvoices(prisma, ispId, orders) {
+async function fetchAccountingInvoices(prisma, ispId, orders, { liveRefresh = false } = {}) {
   const eligible = orders.filter(order => order.accountingInvoiceId);
   if (!eligible.length) return new Map();
+
+  // Fast path: return cached invoice IDs and print URLs directly from DB to keep invoice list fast.
+  if (!liveRefresh) {
+    return new Map(
+      eligible.map(order => [
+        order.id,
+        {
+          id: order.accountingInvoiceId,
+          invoicePrintUrl: order.accountingInvoiceUrl || null
+        }
+      ])
+    );
+  }
+
   const service = await getEnabledAccountingClient(prisma, ispId);
   if (!service) return new Map();
-  
+
   console.log(`[ACCOUNTING FETCH] Fetching ${eligible.length} invoices using provider ${service.code}...`);
-  
+
   const pairs = await Promise.all(eligible.map(async order => {
     if (order.accountingProvider && order.accountingProvider !== service.code) return [order.id, null];
     try {
@@ -525,4 +578,11 @@ async function fetchAccountingInvoices(prisma, ispId, orders) {
   return new Map(pairs);
 }
 
-module.exports = { taxName, buildNepurixPayload, syncOrderToAccounting, fetchAccountingInvoices };
+module.exports = {
+  taxName,
+  resolveCustomerReseller,
+  formatPaymentModeLabel,
+  buildNepurixPayload,
+  syncOrderToAccounting,
+  fetchAccountingInvoices
+};

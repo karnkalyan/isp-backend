@@ -42,6 +42,9 @@ model Branch {
   deductBalanceOnCredit    Boolean @default(true)
   allowTrialToActive       Boolean @default(true)
   walletBalance            Float   @default(0)
+  isReseller               Boolean @default(false)
+  accountingFinTag         String?
+  accountingFinTagCategory String?
   smsEnabled               Boolean @default(true)
   smsUseParentProvider     Boolean @default(true)
   smsProviderCode          String?
@@ -2625,8 +2628,8 @@ model BranchRequest {
   id          Int      @id @default(autoincrement())
   ispId       Int
   branchId    Int
-  customerId  Int
-  type        String   @db.VarChar(50) // 'DISCOUNT' or 'PACKAGE_CHANGE'
+  customerId  Int?
+  type        String   @db.VarChar(50) // 'DISCOUNT', 'PACKAGE_CHANGE', 'BALANCE_TOPUP', 'DEVICE_REQUEST', 'MATERIAL_REQUEST', 'GENERAL'
   status      String   @default("PENDING") @db.VarChar(50) // 'PENDING', 'APPROVED', 'REJECTED'
   details     String   @db.LongText // JSON with details (e.g. { packageId, discountAmount, etc. })
   reason      String?  @db.Text
@@ -2635,8 +2638,8 @@ model BranchRequest {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  branch   Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade, map: "branch_request_branch_fkey")
-  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "branch_request_customer_fkey")
+  branch   Branch    @relation(fields: [branchId], references: [id], onDelete: Cascade, map: "branch_request_branch_fkey")
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "branch_request_customer_fkey")
   isp      ISP      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "branch_request_isp_fkey")
 
   @@map("branch_requests")

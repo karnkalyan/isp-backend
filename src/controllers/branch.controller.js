@@ -72,6 +72,9 @@ async function createBranch(req, res, next) {
             allowCredit: req.body.allowCredit !== false,
             deductBalanceOnCredit: req.body.deductBalanceOnCredit !== false,
             allowTrialToActive: req.body.allowTrialToActive !== false,
+            isReseller: req.body.isReseller === true,
+            accountingFinTag: req.body.accountingFinTag ? String(req.body.accountingFinTag).trim() : null,
+            accountingFinTagCategory: req.body.accountingFinTagCategory ? String(req.body.accountingFinTagCategory).trim() : null,
             smsEnabled: req.body.smsEnabled !== false,
             smsUseParentProvider: req.body.smsUseParentProvider !== false,
             smsProviderCode: req.body.smsProviderCode || null,
@@ -347,6 +350,9 @@ async function updateBranch(req, res, next) {
             allowCredit: req.body.allowCredit !== undefined ? Boolean(req.body.allowCredit) : undefined,
             deductBalanceOnCredit: req.body.deductBalanceOnCredit !== undefined ? Boolean(req.body.deductBalanceOnCredit) : undefined,
             allowTrialToActive: req.body.allowTrialToActive !== undefined ? Boolean(req.body.allowTrialToActive) : undefined,
+            isReseller: req.body.isReseller !== undefined ? Boolean(req.body.isReseller) : undefined,
+            accountingFinTag: req.body.accountingFinTag !== undefined ? (req.body.accountingFinTag ? String(req.body.accountingFinTag).trim() : null) : undefined,
+            accountingFinTagCategory: req.body.accountingFinTagCategory !== undefined ? (req.body.accountingFinTagCategory ? String(req.body.accountingFinTagCategory).trim() : null) : undefined,
             smsEnabled: req.body.smsEnabled !== undefined ? Boolean(req.body.smsEnabled) : undefined,
             smsUseParentProvider: req.body.smsUseParentProvider !== undefined ? Boolean(req.body.smsUseParentProvider) : undefined,
             smsProviderCode: req.body.smsProviderCode !== undefined ? (req.body.smsProviderCode || null) : undefined,
@@ -1479,6 +1485,155 @@ async function updateBranchPlans(req, res, next) {
     }
 }
 
+async function fetchNormalizedAccountingFinTags(prisma, ispId, requestedCategory = '') {
+    const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+    const clients = await ServiceFactory.getActiveBillingClients(Number(ispId), prisma);
+    const nepurixService = clients.find(c => c?.client?.fintag);
+    if (!nepurixService?.client?.fintag) {
+        return { configured: false, categories: [], finTags: [] };
+    }
+
+    const extractTagName = (item) => String(item?.FinTag || item?.finTag || item?.Name || item?.name || item?.TagName || item?.tagName || '').trim();
+    const extractCategoryName = (item, fallbackCat = '') => String(item?.Category || item?.category || item?.FinTagCategory || item?.finTagCategory || item?.CategoryName || item?.categoryName || fallbackCat || '').trim();
+
+    let categories = [];
+    if (nepurixService.client.fintagCategory) {
+        try {
+            const rawCats = await nepurixService.client.fintagCategory.list();
+            categories = (Array.isArray(rawCats) ? rawCats : (rawCats?.Data || rawCats?.data || []))
+                .map(c => typeof c === 'string' ? c.trim() : String(c?.Category || c?.category || c?.Name || c?.name || '').trim())
+                .filter(Boolean);
+        } catch (err) {
+            console.warn('[FIN-TAG] Category list fetch warning:', err.message);
+        }
+    }
+
+    const categoriesToQuery = requestedCategory
+        ? [String(requestedCategory).trim()]
+        : Array.from(new Set(['Organization', 'Branch', ...categories]));
+
+    const allTags = [];
+    const seen = new Set();
+
+    for (const cat of categoriesToQuery) {
+        try {
+            const rawTags = await nepurixService.client.fintag.list(cat);
+            const list = Array.isArray(rawTags) ? rawTags : (rawTags?.Data || rawTags?.data || []);
+            for (const item of list) {
+                const finTag = extractTagName(item);
+                if (!finTag) continue;
+                const category = extractCategoryName(item, cat) || cat;
+                const dedupKey = `${category.toLowerCase()}::${finTag.toLowerCase()}`;
+                if (seen.has(dedupKey)) continue;
+                seen.add(dedupKey);
+                allTags.push({ category, finTag, raw: item });
+            }
+        } catch (err) {
+            console.warn(`[FIN-TAG] Failed fetching fintags for category "${cat}":`, err.message);
+        }
+    }
+
+    // Fallback: query without category parameter if categorized queries returned nothing
+    if (allTags.length === 0 && !requestedCategory) {
+        try {
+            const rawTags = await nepurixService.client.fintag.list('');
+            const list = Array.isArray(rawTags) ? rawTags : (rawTags?.Data || rawTags?.data || []);
+            for (const item of list) {
+                const finTag = extractTagName(item);
+                if (!finTag) continue;
+                const category = extractCategoryName(item, '');
+                const dedupKey = `${category.toLowerCase()}::${finTag.toLowerCase()}`;
+                if (seen.has(dedupKey)) continue;
+                seen.add(dedupKey);
+                allTags.push({ category, finTag, raw: item });
+            }
+        } catch (_) {}
+    }
+
+    return {
+        configured: true,
+        categories: Array.from(new Set([...categories, ...allTags.map(t => t.category).filter(Boolean)])),
+        finTags: allTags
+    };
+}
+
+async function listAccountingFinTags(req, res, next) {
+    try {
+        const category = String(req.query.category || '').trim();
+        const result = await fetchNormalizedAccountingFinTags(req.prisma, req.ispId, category);
+        return res.json({ success: true, ...result });
+    } catch (err) {
+        return next(err);
+    }
+}
+
+async function syncAccountingFinTags(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const { configured, categories, finTags } = await fetchNormalizedAccountingFinTags(req.prisma, ispId);
+        if (!configured) {
+            return res.status(400).json({ error: 'No active Nepurix / Accounting service with FinTag API is configured for this ISP.' });
+        }
+
+        const branches = await req.prisma.Branch.findMany({
+            where: { ispId, isDeleted: false },
+            select: { id: true, name: true, code: true, parentId: true, accountingFinTag: true, accountingFinTagCategory: true }
+        });
+
+        let matchedCount = 0;
+        const matches = [];
+        for (const branch of branches) {
+            const preferredCat = branch.parentId ? 'branch' : 'organization';
+            const cleanName = String(branch.name || '').trim().toLowerCase();
+            const cleanCode = String(branch.code || '').trim().toLowerCase();
+            if (!cleanName && !cleanCode) continue;
+
+            const exactCatMatch = finTags.find(t =>
+                String(t.category || '').trim().toLowerCase() === preferredCat &&
+                (t.finTag.toLowerCase() === cleanName || (cleanCode && t.finTag.toLowerCase() === cleanCode))
+            );
+            const anyCatMatch = exactCatMatch || finTags.find(t =>
+                t.finTag.toLowerCase() === cleanName || (cleanCode && t.finTag.toLowerCase() === cleanCode)
+            );
+
+            if (anyCatMatch) {
+                const resolvedCategory = anyCatMatch.category || (branch.parentId ? 'Branch' : 'Organization');
+                if (
+                    branch.accountingFinTag !== anyCatMatch.finTag ||
+                    branch.accountingFinTagCategory !== resolvedCategory
+                ) {
+                    await req.prisma.Branch.update({
+                        where: { id: branch.id },
+                        data: {
+                            accountingFinTag: anyCatMatch.finTag,
+                            accountingFinTagCategory: resolvedCategory
+                        }
+                    });
+                }
+                matchedCount++;
+                matches.push({
+                    branchId: branch.id,
+                    branchName: branch.name,
+                    finTag: anyCatMatch.finTag,
+                    category: resolvedCategory
+                });
+            }
+        }
+
+        return res.json({
+            success: true,
+            matchedCount,
+            totalBranches: branches.length,
+            totalFinTags: finTags.length,
+            categories,
+            finTags,
+            matches
+        });
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     createBranch,
     listBranches,
@@ -1496,5 +1651,7 @@ module.exports = {
     updateBranchSmsSettings,
     listInvoiceRanges,
     createInvoiceRange,
-    updateInvoiceRange
+    updateInvoiceRange,
+    listAccountingFinTags,
+    syncAccountingFinTags
 };

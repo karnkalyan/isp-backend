@@ -30,6 +30,7 @@ const {
     listPaymentMethods,
     savePaymentMethod
     ,syncInvoiceToAccounting
+    ,markOrderAsCredit
 } = require('../controllers/billing.controller');
 
 const isAuthenticated = require('../middlewares/isAuthenticated');
@@ -71,6 +72,8 @@ module.exports = (prisma) => {
     router.get('/invoices', checkAnyPermission(['billing_read', 'billing_read_self']), listInvoices);
     router.get('/invoices/summary', checkAnyPermission(['billing_read', 'billing_read_self']), getInvoiceSummary);
     router.post('/invoices/:id/sync-accounting', checkPermission('billing_update'), syncInvoiceToAccounting);
+    router.post('/invoices/:id/mark-credit', checkPermission('billing_update'), markOrderAsCredit);
+    router.post('/orders/:orderId/mark-credit', checkPermission('billing_update'), markOrderAsCredit);
 
     // New Invoice Range allocation endpoints
     router.get('/invoice-ranges', checkAnyPermission(['billing_read', 'billing_read_self']), listInvoiceRanges);

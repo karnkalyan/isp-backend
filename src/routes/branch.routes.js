@@ -16,7 +16,9 @@ const {
     updateBranchPlans,
     listInvoiceRanges,
     createInvoiceRange,
-    updateInvoiceRange
+    updateInvoiceRange,
+    listAccountingFinTags,
+    syncAccountingFinTags
 } = require('../controllers/branch.controller');
 
 
@@ -37,6 +39,8 @@ module.exports = (prisma) => {
     router.post('/', checkPermission('branches_create'), createBranch);
 
     router.get('/', listBranches);
+    router.get('/fintags', checkPermission('branches_read'), listAccountingFinTags);
+    router.post('/sync-fintags', checkPermission('branches_update'), syncAccountingFinTags);
     router.get('/:id/invoice-ranges', checkPermission('branches_read'), listInvoiceRanges);
     router.post('/:id/invoice-ranges', checkPermission('branches_update'), createInvoiceRange);
     router.put('/:id/invoice-range', checkPermission('branches_update'), createInvoiceRange);
