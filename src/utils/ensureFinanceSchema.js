@@ -276,6 +276,50 @@ async function runEnsureFinanceSchema(prisma) {
     'rejectionReason',
     'ALTER TABLE `CustomerDocument` ADD COLUMN `rejectionReason` VARCHAR(500) NULL'
   );
+  await ensureColumnExists(
+    prisma,
+    'CustomerOrderManagement',
+    'accountingApiEndpoint',
+    'ALTER TABLE `CustomerOrderManagement` ADD COLUMN `accountingApiEndpoint` VARCHAR(255) NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'CustomerOrderManagement',
+    'accountingApiPayload',
+    'ALTER TABLE `CustomerOrderManagement` ADD COLUMN `accountingApiPayload` JSON NULL'
+  );
+  await ensureColumnExists(
+    prisma,
+    'CustomerOrderManagement',
+    'accountingApiResponse',
+    'ALTER TABLE `CustomerOrderManagement` ADD COLUMN `accountingApiResponse` JSON NULL'
+  );
+
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`accounting_api_logs\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`ispId\` INT NOT NULL,
+        \`orderId\` INT NULL,
+        \`invoiceId\` VARCHAR(191) NULL,
+        \`provider\` VARCHAR(64) NOT NULL,
+        \`method\` VARCHAR(16) NOT NULL DEFAULT 'POST',
+        \`endpoint\` VARCHAR(255) NOT NULL,
+        \`requestPayload\` JSON NULL,
+        \`responsePayload\` JSON NULL,
+        \`statusCode\` INT NULL,
+        \`success\` BOOLEAN NOT NULL DEFAULT FALSE,
+        \`errorMessage\` TEXT NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        INDEX \`accounting_api_logs_ispId_idx\` (\`ispId\`),
+        INDEX \`accounting_api_logs_orderId_idx\` (\`orderId\`),
+        INDEX \`accounting_api_logs_provider_idx\` (\`provider\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+  } catch (err) {
+    console.warn('[ensureFinanceSchema] accounting_api_logs table warning:', err.message);
+  }
 
   try {
     await prisma.$executeRawUnsafe(`

@@ -113,25 +113,50 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
 
   const isTrial = Number(order.totalAmount || 0) === 0;
 
-  let charges = [];
-  if (order.packagePrice?.oneTimeCharges && order.packagePrice.oneTimeCharges.length > 0) {
-    charges = order.packagePrice.oneTimeCharges;
-  }
+  const pkgCharges = Array.isArray(order.packagePrice?.oneTimeCharges) ? order.packagePrice.oneTimeCharges : [];
+  const isTaxLine = (name = '') => {
+    const cleaned = String(name || '').trim().toLowerCase();
+    return cleaned === 'taxes & vat' || cleaned === 'tax & vat' || cleaned === 'vat' || cleaned === 'tax' || cleaned === 'taxes' || /^taxes\s*&\s*vat/i.test(cleaned);
+  };
+  const realOrderItems = (Array.isArray(order.items) ? order.items : []).filter((it) => {
+    if (!it) return false;
+    const ref = String(it.referenceId || '').trim().toUpperCase();
+    if (ref === 'DISCOUNT' || number(it.itemPrice) < 0) return false;
+    if (isTaxLine(it.itemName)) return false;
+    return true;
+  });
 
-  // If no charges from packagePrice, check order.items for standard items
-  if (charges.length === 0 && order.items && order.items.length > 0) {
-    const standardItemsInOrder = order.items.filter(it => isStandardItemName(it.itemName));
-    if (standardItemsInOrder.length > 0) {
-      charges = standardItemsInOrder.map(it => ({
+  let charges = [];
+  if (realOrderItems.length > 0) {
+    charges = realOrderItems.map((it) => {
+      const refKey = String(it.referenceId || '').trim().toUpperCase();
+      const nameKey = String(it.itemName || '').split(' (')[0].trim().toUpperCase();
+      const matchedPkgCharge = pkgCharges.find((c) => {
+        const cRef = String(c.referenceId || '').trim().toUpperCase();
+        const cName = String(c.name || '').split(' (')[0].trim().toUpperCase();
+        return (refKey && cRef === refKey) || (nameKey && cName === nameKey);
+      });
+      if (matchedPkgCharge) {
+        return {
+          ...matchedPkgCharge,
+          name: it.itemName || matchedPkgCharge.name,
+          amount: Number(it.itemPrice || 0),
+          _fromOrderItem: true
+        };
+      }
+      return {
         id: it.id || 0,
         name: it.itemName,
         referenceId: it.referenceId,
         code: it.referenceId ? it.referenceId.replace(/^INT-/, '') : null,
         isTaxable: true,
-        isTscApplicable: it.itemName.toUpperCase().includes('INTERNET'),
-        amount: Number(it.itemPrice || 0)
-      }));
-    }
+        isTscApplicable: String(it.itemName || '').toUpperCase().includes('INTERNET'),
+        amount: Number(it.itemPrice || 0),
+        _fromOrderItem: true
+      };
+    });
+  } else if (pkgCharges.length > 0) {
+    charges = pkgCharges;
   }
 
   // If we still have no charges, create the standard ones based on plan/package name
@@ -183,9 +208,11 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
 
   let itemsToUse = charges.map(charge => {
     const cleanChargeName = (charge.name || '').split(' (')[0].trim().toUpperCase();
-    const customVal = resolvedCustomPrices[cleanChargeName] !== undefined
-      ? resolvedCustomPrices[cleanChargeName]
-      : customPrices[String(charge.id)];
+    const customVal = charge._fromOrderItem
+      ? Number(charge.amount || 0)
+      : (resolvedCustomPrices[cleanChargeName] !== undefined
+          ? resolvedCustomPrices[cleanChargeName]
+          : customPrices[String(charge.id)]);
 
     let finalName = charge.name || 'Package Item';
     const devices = Array.isArray(order.customer?.devices) ? order.customer.devices : [];
@@ -502,17 +529,27 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
 
   console.log(`[ACCOUNTING SYNC REQUEST] Syncing order ${orderId} to provider ${service.code}...`);
 
+  const endpoint = service.code === SERVICE_CODES.NEPURIX
+    ? '/api/v1/sales-invoices'
+    : '/api/v1/sales-invoice';
+  let payload = null;
+  let apiResult = null;
+
   try {
+    const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+    await ensureFinanceSchemaOnce(prisma);
+
     const itemsToUse = await buildAccountingItems(prisma, ispId, order, service);
     const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
     const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
     const tscPct = number(tscSetting?.value || 10);
-    const payload = service.code === SERVICE_CODES.NEPURIX
+    payload = service.code === SERVICE_CODES.NEPURIX
       ? await buildNepurixPayload(prisma, ispId, order, itemsToUse, service)
       : buildTshulPayload(order, itemsToUse, tscPct, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
     
     console.log(`[ACCOUNTING SYNC] Creating invoice on ${service.code} with payload:`, JSON.stringify(payload));
     const result = await service.client.sales.create(payload);
+    apiResult = result ?? null;
     
     if (result && result.Error) {
       console.error(`[ACCOUNTING SYNC ERROR] ${service.code} API error:`, result.Error);
@@ -529,17 +566,61 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
     }
     
     console.log(`[ACCOUNTING SYNC SUCCESS] Invoice successfully synced to ${service.code}. Invoice ID: ${id}`);
+
+    await prisma.accountingApiLog.create({
+      data: {
+        ispId: Number(ispId),
+        orderId: order.id,
+        invoiceId: order.invoiceId ? String(order.invoiceId) : null,
+        provider: service.code,
+        method: 'POST',
+        endpoint,
+        requestPayload: payload,
+        responsePayload: apiResult,
+        statusCode: Number(result?.Status || 200),
+        success: true
+      }
+    }).catch((logErr) => console.warn('[ACCOUNTING API LOG] Failed to write log:', logErr.message));
     
     await prisma.customerOrderManagement.update({
       where: { id: order.id },
-      data: { accountingProvider: service.code, accountingInvoiceId: String(id), accountingInvoiceUrl: url, accountingSyncError: null }
+      data: {
+        accountingProvider: service.code,
+        accountingInvoiceId: String(id),
+        accountingInvoiceUrl: url,
+        accountingSyncError: null,
+        accountingApiEndpoint: `POST ${endpoint}`,
+        accountingApiPayload: payload,
+        accountingApiResponse: apiResult
+      }
     });
     return { provider: service.code, id: String(id), url, data };
   } catch (error) {
     console.error(`[ACCOUNTING SYNC ERROR] Exception during sync for order ${orderId}:`, error.message);
+    await prisma.accountingApiLog.create({
+      data: {
+        ispId: Number(ispId),
+        orderId: order.id,
+        invoiceId: order.invoiceId ? String(order.invoiceId) : null,
+        provider: service.code,
+        method: 'POST',
+        endpoint,
+        requestPayload: payload,
+        responsePayload: apiResult || { error: String(error.message || error) },
+        statusCode: Number(apiResult?.Status || error?.statusCode || 500),
+        success: false,
+        errorMessage: String(error.message || error).slice(0, 2000)
+      }
+    }).catch(() => {});
     await prisma.customerOrderManagement.update({
       where: { id: order.id },
-      data: { accountingProvider: service.code, accountingSyncError: String(error.message || error).slice(0, 2000) }
+      data: {
+        accountingProvider: service.code,
+        accountingSyncError: String(error.message || error).slice(0, 2000),
+        accountingApiEndpoint: `POST ${endpoint}`,
+        ...(payload ? { accountingApiPayload: payload } : {}),
+        ...(apiResult ? { accountingApiResponse: apiResult } : {})
+      }
     }).catch(() => {});
     throw error;
   }

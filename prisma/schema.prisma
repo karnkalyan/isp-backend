@@ -1221,12 +1221,36 @@ model CustomerOrderManagement {
   paymentId       String?
   fiscalYearId    Int?
   paymentMethodId Int?
-  accountingProvider String?
-  accountingInvoiceId String?
-  accountingInvoiceUrl String? @db.Text
-  accountingSyncError String? @db.Text
-  createdAt       DateTime             @default(now())
-  updatedAt       DateTime             @updatedAt
+  accountingProvider    String?
+  accountingInvoiceId   String?
+  accountingInvoiceUrl  String?  @db.Text
+  accountingSyncError   String?  @db.Text
+  accountingApiEndpoint String?  @db.VarChar(255)
+  accountingApiPayload  Json?
+  accountingApiResponse Json?
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
+}
+
+model AccountingApiLog {
+  id              Int      @id @default(autoincrement())
+  ispId           Int
+  orderId         Int?
+  invoiceId       String?
+  provider        String
+  method          String   @default("POST")
+  endpoint        String
+  requestPayload  Json?
+  responsePayload Json?
+  statusCode      Int?
+  success         Boolean  @default(false)
+  errorMessage    String?  @db.Text
+  createdAt       DateTime @default(now())
+
+  @@index([ispId])
+  @@index([orderId])
+  @@index([provider])
+  @@map("accounting_api_logs")
 }
 
 model OrderDetail {

@@ -329,6 +329,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'customer_disconnect_session', menuName: 'special_customer_actions', legacy: [] },
   { name: 'customer_send_sms', menuName: 'special_customer_actions', legacy: [] },
   { name: 'customer_change_to_trial', menuName: 'special_customer_actions', legacy: [] },
+  { name: 'billing_view_accounting_url', menuName: 'special_customer_actions', legacy: [] },
 
   // Special Permissions - Customer Module
   { name: 'export_data', menuName: 'special_customer', legacy: [] },

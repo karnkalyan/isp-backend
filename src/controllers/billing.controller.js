@@ -3242,6 +3242,51 @@ async function syncInvoiceToAccounting(req, res, next) {
     }
 }
 
+async function getOrderAccountingLogs(req, res, next) {
+    try {
+        const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+        await ensureFinanceSchemaOnce(req.prisma);
+
+        const orderId = Number(req.params.orderId || req.params.id);
+        if (isNaN(orderId)) return res.status(400).json({ error: 'Invalid order ID' });
+
+        const order = await req.prisma.customerOrderManagement.findFirst({
+            where: {
+                id: orderId,
+                isDeleted: false,
+                customer: { ispId: req.ispId }
+            },
+            select: {
+                id: true,
+                invoiceId: true,
+                accountingProvider: true,
+                accountingInvoiceId: true,
+                accountingInvoiceUrl: true,
+                accountingSyncError: true,
+                accountingApiEndpoint: true,
+                accountingApiPayload: true,
+                accountingApiResponse: true
+            }
+        });
+        if (!order) return res.status(404).json({ error: 'Invoice not found' });
+
+        const logs = await req.prisma.accountingApiLog.findMany({
+            where: { orderId: order.id, ispId: req.ispId },
+            orderBy: { createdAt: 'desc' }
+        }).catch(() => []);
+
+        return res.json({
+            success: true,
+            data: {
+                ...order,
+                logs
+            }
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 async function markOrderAsCredit(req, res, next) {
     const prisma = req.prisma;
     try {
@@ -4010,4 +4055,5 @@ module.exports = {
     ,savePaymentMethod
     ,syncInvoiceToAccounting
     ,markOrderAsCredit
+    ,getOrderAccountingLogs
 };

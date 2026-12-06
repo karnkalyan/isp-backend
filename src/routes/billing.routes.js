@@ -20,6 +20,7 @@ const {
     getBillingStats,
     listInvoices,
     getInvoiceSummary,
+    getOrderAccountingLogs,
     listInvoiceRanges,
     createInvoiceRange,
     toggleInvoiceRange,
@@ -72,6 +73,8 @@ module.exports = (prisma) => {
     router.get('/invoices', checkAnyPermission(['billing_read', 'billing_read_self']), listInvoices);
     router.get('/invoices/summary', checkAnyPermission(['billing_read', 'billing_read_self']), getInvoiceSummary);
     router.post('/invoices/:id/sync-accounting', checkPermission('billing_update'), syncInvoiceToAccounting);
+    router.get('/orders/:orderId/accounting-logs', checkAnyPermission(['billing_read', 'billing_read_self']), getOrderAccountingLogs);
+    router.get('/invoices/:id/accounting-logs', checkAnyPermission(['billing_read', 'billing_read_self']), getOrderAccountingLogs);
     router.post('/invoices/:id/mark-credit', checkPermission('billing_update'), markOrderAsCredit);
     router.post('/orders/:orderId/mark-credit', checkPermission('billing_update'), markOrderAsCredit);
 
