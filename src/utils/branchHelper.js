@@ -34,12 +34,17 @@ async function getAllSubBranchIds(prisma, branchId) {
  * @returns {Promise<Object|undefined>} The 'where' clause for branch filtering
  */
 async function getBranchFilter(req, fieldName = 'branchId') {
-    const roleName = (typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-    const isGlobal = roleName === 'administrator' || 
-                    roleName === 'admin' ||
-                    roleName === 'isp_admin' ||
-                    roleName === 'global manager' || 
-                    roleName.startsWith('global ');
+    const roleName = (typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    const isGlobal = [
+        'administrator',
+        'admin',
+        'super admin',
+        'superadmin',
+        'super_admin',
+        'isp_admin',
+        'isp admin',
+        'global manager'
+    ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
                     
     // If user has global access (Admin, Global Manager, Global Technical, Global Support, Global Marketing),
     // they see all data across all branches by default.

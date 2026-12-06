@@ -50,9 +50,8 @@ async function listInventoryItems(req, res, next) {
                 where.status = 'ASSIGNED_TO_USER';
                 where.userId = Number(req.user?.id);
             } else {
-                // Head Office / Global Support can provision devices allocated to the selected org/branch
-                // (or assigned to any user belonging to that branch/org)
-                where.status = { in: ['ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'IN_STOCK'] };
+                // Admin & Global roles can provision any available device (in stock or assigned to any branch/staff)
+                where.status = { in: ['ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'ASSIGNED_TO_ROLE', 'IN_STOCK', 'RETURNED'] };
             }
         }
 
@@ -70,33 +69,8 @@ async function listInventoryItems(req, res, next) {
                 }
 
                 const { getAllSubBranchIds } = require('../utils/branchHelper');
-                const [reqBranchRow, allSubBranchIds] = await Promise.all([
-                    req.prisma.branch.findUnique({ where: { id: requestedBranchId }, select: { id: true, parentId: true } }).catch(() => null),
-                    getAllSubBranchIds(req.prisma, requestedBranchId)
-                ]);
-                const scopeBranchIds = Array.from(new Set([
-                    requestedBranchId,
-                    ...(reqBranchRow?.parentId ? [Number(reqBranchRow.parentId)] : []),
-                    ...allSubBranchIds
-                ].filter(Boolean)));
-                if (forProvisioning === 'true' && !branchFilter) {
-                    where.AND = [
-                        ...(where.AND || []),
-                        {
-                            OR: [
-                                { branchId: { in: scopeBranchIds } },
-                                {
-                                    user: {
-                                        OR: [
-                                            { branchId: { in: scopeBranchIds } },
-                                            { userBranches: { some: { branchId: { in: scopeBranchIds } } } }
-                                        ]
-                                    }
-                                }
-                            ]
-                        }
-                    ];
-                } else {
+                const allSubBranchIds = await getAllSubBranchIds(req.prisma, requestedBranchId);
+                if (!(forProvisioning === 'true' && !branchFilter)) {
                     where.branchId = { in: allSubBranchIds };
                 }
             }
@@ -207,7 +181,7 @@ async function listInventoryItems(req, res, next) {
             items = await req.prisma.InventoryItem.findMany({
                 where,
                 orderBy: { updatedAt: 'desc' },
-                ...(forProvisioning === 'true' ? { take: 250 } : {})
+                ...(forProvisioning === 'true' ? { take: 1000 } : {})
             });
         }
 

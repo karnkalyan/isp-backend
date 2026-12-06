@@ -133,16 +133,17 @@ const isAuthenticatedMiddleware = (prisma) => {
     let selectedBranchId = !isNaN(parsedHeaderBranchId) && parsedHeaderBranchId ? parsedHeaderBranchId : user.branchId;
 
     // Only global roles bypass branch restrictions; non-global roles (e.g. Branch Support) are always branch-scoped
-    const roleName = user.role?.name?.toLowerCase() || '';
+    const roleName = user.role?.name?.trim().toLowerCase() || '';
     const isGlobal = [
       'administrator',
       'admin',
       'super admin',
       'superadmin',
+      'super_admin',
       'isp_admin',
       'isp admin',
       'global manager'
-    ].includes(roleName) || roleName.startsWith('global ');
+    ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
     const isAllAccess = isGlobal;
     let hasAccess = isAllAccess ||
       user.branchId === selectedBranchId ||
