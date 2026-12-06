@@ -3425,7 +3425,7 @@ async function listCustomers(req, res, next) {
     }
 
     let matchedCustomerOnline = 0;
-    if (activeUsernameSet.size > 0 && !isLightQuery && branchFilter) {
+    if (activeUsernameSet.size > 0 && !isLightQuery) {
       const connRows = await req.prisma.connectionUser.findMany({
         where: {
           isDeleted: false,
@@ -3446,7 +3446,7 @@ async function listCustomers(req, res, next) {
       }
       matchedCustomerOnline = matchedCustomerIds.size;
     }
-    const scopedOnlineCount = branchFilter ? matchedCustomerOnline : activeUsernameSet.size;
+    const scopedOnlineCount = matchedCustomerOnline || (branchFilter ? 0 : activeUsernameSet.size);
 
     return res.json({
       data: transformed,
