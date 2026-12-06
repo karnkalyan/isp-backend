@@ -2668,6 +2668,7 @@ model WalletTransaction {
   fromBranchId      Int?
   toEntityType      String   @db.VarChar(30)
   toBranchId        Int?
+  orderId           Int?
   amount            Float
   paymentMethod     String   @default("CASH") @db.VarChar(60)
   referenceNumber   String?  @db.VarChar(120)
