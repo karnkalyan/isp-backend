@@ -207,6 +207,9 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'dashboard_finance', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
   { name: 'dashboard_nas', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
   { name: 'dashboard_system_info', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_tickets', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_tasks', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
+  { name: 'dashboard_billing', menuName: 'sidebar_dashboards', legacy: ['dashboard_view'] },
   { name: 'dashboard_settings', menuName: 'sidebar_system', legacy: ['settings_read'] },
 
   // Management
