@@ -557,6 +557,145 @@ async function deleteLocalBackup(req, res, next) {
   }
 }
 
+async function listSyncedAccountingInvoices(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only system administrators can access accounting revalidation.' });
+    }
+    const prisma = req.prisma;
+    const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+    await ensureFinanceSchemaOnce(prisma);
+
+    const ispId = Number(req.ispId);
+    const { startDate, endDate, search = '', limit = '100' } = req.query || {};
+    const take = Math.min(300, Math.max(1, Number(limit) || 100));
+
+    const where = {
+      isDeleted: false,
+      accountingInvoiceId: { not: null },
+      customer: { ispId }
+    };
+
+    if (startDate || endDate) {
+      where.orderDate = {};
+      if (startDate) where.orderDate.gte = new Date(`${startDate}T00:00:00+05:45`);
+      if (endDate) where.orderDate.lte = new Date(`${endDate}T23:59:59.999+05:45`);
+    }
+
+    if (String(search || '').trim()) {
+      const q = String(search).trim();
+      where.OR = [
+        { invoiceId: { contains: q } },
+        { accountingInvoiceId: { contains: q } },
+        { customer: { customerUniqueId: { contains: q } } },
+        { customer: { lead: { firstName: { contains: q } } } },
+        { customer: { lead: { lastName: { contains: q } } } }
+      ];
+    }
+
+    const orders = await prisma.customerOrderManagement.findMany({
+      where,
+      take,
+      orderBy: { id: 'desc' },
+      select: {
+        id: true,
+        invoiceId: true,
+        orderDate: true,
+        totalAmount: true,
+        paymentId: true,
+        isPaid: true,
+        accountingProvider: true,
+        accountingInvoiceId: true,
+        accountingSyncError: true,
+        accountingApiEndpoint: true,
+        customer: {
+          select: {
+            id: true,
+            customerUniqueId: true,
+            lead: { select: { firstName: true, lastName: true } },
+            connectionUsers: { where: { isDeleted: false }, select: { username: true }, take: 1 }
+          }
+        }
+      }
+    });
+
+    const rows = orders.map((o) => ({
+      orderId: o.id,
+      invoiceId: o.invoiceId || `INV-${o.id}`,
+      orderDate: o.orderDate,
+      totalAmount: Number(o.totalAmount || 0),
+      status: o.isPaid ? 'PAID' : (String(o.paymentId || '').toUpperCase().includes('CREDIT') ? 'CREDIT' : 'PENDING'),
+      accountingProvider: o.accountingProvider || 'NEPURIX',
+      accountingInvoiceId: o.accountingInvoiceId,
+      accountingSyncError: o.accountingSyncError || null,
+      accountingApiEndpoint: o.accountingApiEndpoint || null,
+      customerName: [o.customer?.lead?.firstName, o.customer?.lead?.lastName].filter(Boolean).join(' ').trim() || o.customer?.customerUniqueId || 'Customer',
+      username: o.customer?.connectionUsers?.[0]?.username || o.customer?.customerUniqueId || ''
+    }));
+
+    return res.json({ success: true, data: rows });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function revalidateAccountingInvoices(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only system administrators can revalidate accounting invoices.' });
+    }
+    const { revalidateAccountingInvoice } = require('../services/accountingInvoice.service');
+    const prisma = req.prisma;
+    const ispId = Number(req.ispId);
+    const { apiPath, method = 'PUT', orderIds, orderId, accountingInvoiceId } = req.body || {};
+
+    const targets = [];
+    if (Array.isArray(orderIds) && orderIds.length > 0) {
+      for (const id of orderIds) {
+        targets.push({ orderId: Number(id) });
+      }
+    } else if (orderId || accountingInvoiceId) {
+      targets.push({ orderId: orderId || null, accountingInvoiceId: accountingInvoiceId || null });
+    } else {
+      return res.status(400).json({ error: 'Provide orderIds, orderId, or accountingInvoiceId to push update.' });
+    }
+
+    const results = [];
+    let succeeded = 0;
+    let failed = 0;
+
+    for (const target of targets) {
+      try {
+        const result = await revalidateAccountingInvoice(prisma, ispId, {
+          ...target,
+          apiPath,
+          method
+        });
+        succeeded += 1;
+        results.push(result);
+      } catch (err) {
+        failed += 1;
+        results.push({
+          orderId: target.orderId || null,
+          accountingInvoiceId: target.accountingInvoiceId || null,
+          success: false,
+          error: err.message || 'Failed to revalidate'
+        });
+      }
+    }
+
+    return res.json({
+      success: failed === 0,
+      total: targets.length,
+      succeeded,
+      failed,
+      results
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   truncateDatabase,
   downloadBackup,
@@ -565,5 +704,7 @@ module.exports = {
   sendBackupNow,
   listLocalBackups,
   downloadLocalBackup,
-  deleteLocalBackup
+  deleteLocalBackup,
+  listSyncedAccountingInvoices,
+  revalidateAccountingInvoices
 };

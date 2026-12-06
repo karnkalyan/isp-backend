@@ -541,6 +541,11 @@ class NepurixClient {
       return this.#normalizeResult(res);
     },
   };
+
+  async requestRaw(method = 'PUT', path = '/api/v1/sales-invoices', payload = null) {
+    const cleanPath = String(path || '').startsWith('/') ? String(path) : `/${String(path || '')}`;
+    return this.#apiRequest(cleanPath, String(method || 'PUT').toUpperCase(), payload);
+  }
 }
 
 module.exports = { NepurixClient };

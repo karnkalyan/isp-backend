@@ -8,7 +8,9 @@ const {
   sendBackupNow,
   listLocalBackups,
   downloadLocalBackup,
-  deleteLocalBackup
+  deleteLocalBackup,
+  listSyncedAccountingInvoices,
+  revalidateAccountingInvoices
 } = require('../controllers/secureSettings.controller');
 
 module.exports = (prisma) => {
@@ -28,6 +30,8 @@ module.exports = (prisma) => {
   router.get('/backup/local', auth, listLocalBackups);
   router.get('/backup/local/:filename', auth, downloadLocalBackup);
   router.delete('/backup/local/:filename', auth, deleteLocalBackup);
+  router.get('/accounting/synced-invoices', auth, listSyncedAccountingInvoices);
+  router.post('/accounting/revalidate', auth, revalidateAccountingInvoices);
 
   return router;
 };

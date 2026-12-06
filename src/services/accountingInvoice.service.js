@@ -665,11 +665,155 @@ async function fetchAccountingInvoices(prisma, ispId, orders, { liveRefresh = fa
   return new Map(pairs);
 }
 
+async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, accountingInvoiceId = null, apiPath = '', method = 'PUT' } = {}) {
+  const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+  await ensureFinanceSchemaOnce(prisma);
+
+  const where = {
+    isDeleted: false,
+    customer: { ispId: Number(ispId) }
+  };
+  if (orderId) {
+    const parsedNum = Number(orderId);
+    where.OR = [
+      ...(!isNaN(parsedNum) ? [{ id: parsedNum }] : []),
+      { invoiceId: String(orderId).trim() }
+    ];
+  } else if (accountingInvoiceId) {
+    where.accountingInvoiceId = String(accountingInvoiceId).trim();
+  } else {
+    throw new Error('orderId or accountingInvoiceId is required');
+  }
+
+  const orderRow = await prisma.customerOrderManagement.findFirst({
+    where,
+    select: { id: true, invoiceId: true, accountingInvoiceId: true }
+  });
+  if (!orderRow) {
+    throw new Error('Matching order/invoice not found');
+  }
+
+  const order = await loadOrder(prisma, ispId, orderRow.id);
+  if (!order) {
+    throw new Error(`Order #${orderRow.id} could not be loaded`);
+  }
+
+  const targetAccountingId = accountingInvoiceId
+    ? String(accountingInvoiceId).trim()
+    : (order.accountingInvoiceId ? String(order.accountingInvoiceId).trim() : '');
+  if (!targetAccountingId) {
+    throw new Error(`Order #${order.id} does not have an accountingInvoiceId yet`);
+  }
+
+  const service = await getEnabledAccountingClient(prisma, ispId);
+  if (!service) {
+    throw new Error('No active accounting service is enabled for this ISP');
+  }
+
+  const normalizedMethod = String(method || 'PUT').trim().toUpperCase();
+  const rawTemplate = String(apiPath || '').trim() || '/api/v1/sales-invoices?id={id}';
+  const resolvedEndpoint = rawTemplate
+    .replace(/\{id\}/gi, encodeURIComponent(targetAccountingId))
+    .replace(/\{orderId\}/gi, encodeURIComponent(String(order.id)))
+    .replace(/\{invoiceId\}/gi, encodeURIComponent(String(order.invoiceId || order.id)));
+
+  let payload = null;
+  let apiResult = null;
+  try {
+    const itemsToUse = await buildAccountingItems(prisma, ispId, order, service);
+    const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
+    const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
+    const tscPct = number(tscSetting?.value || 10);
+
+    payload = service.code === SERVICE_CODES.NEPURIX
+      ? await buildNepurixPayload(prisma, ispId, order, itemsToUse, service)
+      : buildTshulPayload(order, itemsToUse, tscPct, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
+
+    if (typeof service.client.requestRaw === 'function') {
+      apiResult = await service.client.requestRaw(normalizedMethod, resolvedEndpoint, payload);
+    } else if (service.client?.sales?.update) {
+      apiResult = await service.client.sales.update(targetAccountingId, payload);
+    } else {
+      throw new Error(`Update request is not supported for ${service.code}`);
+    }
+
+    if (apiResult && apiResult.Error) {
+      throw new Error(String(apiResult.Error));
+    }
+
+    await prisma.accountingApiLog.create({
+      data: {
+        ispId: Number(ispId),
+        orderId: order.id,
+        invoiceId: order.invoiceId ? String(order.invoiceId) : null,
+        provider: service.code,
+        method: normalizedMethod,
+        endpoint: resolvedEndpoint,
+        requestPayload: payload,
+        responsePayload: apiResult,
+        statusCode: Number(apiResult?.Status || 200),
+        success: true
+      }
+    }).catch(() => {});
+
+    await prisma.customerOrderManagement.update({
+      where: { id: order.id },
+      data: {
+        accountingProvider: service.code,
+        accountingInvoiceId: targetAccountingId,
+        accountingSyncError: null,
+        accountingApiEndpoint: `${normalizedMethod} ${resolvedEndpoint}`,
+        accountingApiPayload: payload,
+        accountingApiResponse: apiResult
+      }
+    });
+
+    return {
+      orderId: order.id,
+      invoiceId: order.invoiceId || `INV-${order.id}`,
+      accountingInvoiceId: targetAccountingId,
+      endpoint: `${normalizedMethod} ${resolvedEndpoint}`,
+      success: true,
+      payload,
+      response: apiResult
+    };
+  } catch (error) {
+    await prisma.accountingApiLog.create({
+      data: {
+        ispId: Number(ispId),
+        orderId: order.id,
+        invoiceId: order.invoiceId ? String(order.invoiceId) : null,
+        provider: service.code,
+        method: normalizedMethod,
+        endpoint: resolvedEndpoint,
+        requestPayload: payload,
+        responsePayload: apiResult || { error: String(error.message || error) },
+        statusCode: Number(apiResult?.Status || error?.statusCode || 500),
+        success: false,
+        errorMessage: String(error.message || error).slice(0, 2000)
+      }
+    }).catch(() => {});
+
+    await prisma.customerOrderManagement.update({
+      where: { id: order.id },
+      data: {
+        accountingSyncError: String(error.message || error).slice(0, 2000),
+        accountingApiEndpoint: `${normalizedMethod} ${resolvedEndpoint}`,
+        ...(payload ? { accountingApiPayload: payload } : {}),
+        ...(apiResult ? { accountingApiResponse: apiResult } : {})
+      }
+    }).catch(() => {});
+
+    throw error;
+  }
+}
+
 module.exports = {
   taxName,
   resolveCustomerReseller,
   formatPaymentModeLabel,
   buildNepurixPayload,
   syncOrderToAccounting,
+  revalidateAccountingInvoice,
   fetchAccountingInvoices
 };
