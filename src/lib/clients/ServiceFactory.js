@@ -373,7 +373,10 @@ class ServiceFactory {
             includeClient = true
         } = options;
 
-        const categoryList = Array.isArray(categories) ? categories : [categories];
+        const validCategories = new Set(Object.values(SERVICE_CATEGORIES));
+        const categoryList = (Array.isArray(categories) ? categories : [categories])
+            .map((c) => String(c || '').toUpperCase())
+            .filter((c) => validCategories.has(c));
         const serviceWhere = {
             isActive: true,
             isDeleted: false,
@@ -452,8 +455,7 @@ class ServiceFactory {
      * Get the single active/default accounting service & client for an ISP
      */
     static async getActiveAccountingService(ispId, prismaClient = prisma, options = {}) {
-        const accountingCategories = [SERVICE_CATEGORIES.BILLING, 'ACCOUNTING'].filter(Boolean);
-        return this.getActiveServiceByCategory(ispId, accountingCategories, prismaClient, {
+        return this.getActiveServiceByCategory(ispId, [SERVICE_CATEGORIES.BILLING], prismaClient, {
             fallbackCodes: [SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX],
             requireBaseUrl: true,
             requireCredentials: true,

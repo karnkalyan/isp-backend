@@ -432,8 +432,8 @@ class ServiceController {
         where: { code: serviceCode }
       });
       const exclusiveCategoryGroups = [
-        ['VOIP'],
-        ['BILLING', 'ACCOUNTING']
+        [SERVICE_CATEGORIES.VOIP],
+        [SERVICE_CATEGORIES.BILLING]
       ];
       const matchedGroup = exclusiveCategoryGroups.find(
         (group) => existingServiceRecord && group.includes(existingServiceRecord.category)
@@ -1659,7 +1659,7 @@ class ServiceController {
         code: rawCode,
         isDeleted: false,
         OR: [
-          { category: { in: ['BILLING', 'ACCOUNTING'] } },
+          { category: SERVICE_CATEGORIES.BILLING },
           { code: { in: [SERVICE_CODES.TSHUL, SERVICE_CODES.NEPURIX] } }
         ]
       }
