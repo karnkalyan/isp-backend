@@ -1812,14 +1812,41 @@ async function validateCustomerInvoiceNumber(prisma, { ispId, customer, fiscalYe
             customer: { ispId },
             ...(checkPaidOnlyDuplicate ? { OR: [{ isPaid: true }, { paymentId: 'CANCELLED' }, { isActive: false }] } : {})
         };
-        const existingInvoice = await prisma.customerOrderManagement.findFirst({ where: duplicateWhere });
+        const existingInvoice = await prisma.customerOrderManagement.findFirst({
+            where: duplicateWhere,
+            include: {
+                customer: {
+                    select: {
+                        id: true,
+                        customerUniqueId: true,
+                        lead: { select: { firstName: true, middleName: true, lastName: true } },
+                        connectionUsers: {
+                            where: { isDeleted: false },
+                            select: { username: true },
+                            orderBy: { id: 'asc' },
+                            take: 1
+                        }
+                    }
+                }
+            }
+        });
         if (existingInvoice) {
             const isVoided = !existingInvoice.isActive || String(existingInvoice.paymentId || '').toUpperCase() === 'CANCELLED';
+            const usedUsername = existingInvoice.customer?.connectionUsers?.[0]?.username || existingInvoice.customer?.customerUniqueId || null;
+            const usedFullName = [
+                existingInvoice.customer?.lead?.firstName,
+                existingInvoice.customer?.lead?.middleName,
+                existingInvoice.customer?.lead?.lastName
+            ].filter(Boolean).join(' ').trim();
+            const usedByLabel = usedFullName && usedUsername && usedFullName !== usedUsername
+                ? `${usedFullName} (${usedUsername})`
+                : (usedUsername || usedFullName || null);
+
             return {
                 ok: false,
                 error: isVoided
-                    ? `Invoice number ${rawInvoiceStr} was cancelled/voided (not freed) in this fiscal year and cannot be reused`
-                    : 'Invoice number is already used/duplicate in this fiscal year'
+                    ? `Invoice number ${rawInvoiceStr} was cancelled/voided (not freed)${usedByLabel ? ` for customer ${usedByLabel}` : ''} in this fiscal year and cannot be reused`
+                    : `Invoice number ${rawInvoiceStr} is already used${usedByLabel ? ` in customer ${usedByLabel}` : ''} in this fiscal year`
             };
         }
 
