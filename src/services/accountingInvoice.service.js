@@ -711,7 +711,7 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
   }
 
   const normalizedMethod = String(method || 'PUT').trim().toUpperCase();
-  const rawTemplate = String(apiPath || '').trim() || '/api/v1/sales-invoices?id={id}';
+  const rawTemplate = String(apiPath || '').trim() || '/api/v1/update-sales-invoices';
   const resolvedEndpoint = rawTemplate
     .replace(/\{id\}/gi, encodeURIComponent(targetAccountingId))
     .replace(/\{orderId\}/gi, encodeURIComponent(String(order.id)))
@@ -725,9 +725,18 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
     const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
     const tscPct = number(tscSetting?.value || 10);
 
-    payload = service.code === SERVICE_CODES.NEPURIX
-      ? await buildNepurixPayload(prisma, ispId, order, itemsToUse, service)
-      : buildTshulPayload(order, itemsToUse, tscPct, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
+    if (service.code === SERVICE_CODES.NEPURIX) {
+      const basePayload = await buildNepurixPayload(prisma, ispId, order, itemsToUse, service);
+      const { deactivationDate, ...restPayload } = basePayload;
+      payload = {
+        ...restPayload,
+        date: convertToNepaliDate(order.orderDate) || basePayload.date,
+        deActivationDate: deactivationDate,
+        salesinvoiceId: /^\d+$/.test(targetAccountingId) ? Number(targetAccountingId) : targetAccountingId
+      };
+    } else {
+      payload = buildTshulPayload(order, itemsToUse, tscPct, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
+    }
 
     if (typeof service.client.requestRaw === 'function') {
       apiResult = await service.client.requestRaw(normalizedMethod, resolvedEndpoint, payload);
