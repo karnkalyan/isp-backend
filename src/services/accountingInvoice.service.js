@@ -368,6 +368,22 @@ function extractOrderDiscountAmount(order) {
   return round(total);
 }
 
+function allocateOrderDiscountWithGuard(itemsToUse, order, tscRate, mode = 'PROPORTIONAL_AMOUNT') {
+  const orderDiscount = extractOrderDiscountAmount(order);
+  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate, mode);
+  const isZeroTotalDiscount =
+    Number(order?.totalAmount ?? 0) <= 0 &&
+    (orderDiscount > 0 || String(order?.paymentId || '').toUpperCase().includes('DISCOUNT_100'));
+
+  if (isZeroTotalDiscount && allocation.netTotal > 0.01 && allocation.subTotal > 0) {
+    // When a 100% discount was stored pre-tax in order.items, re-allocate using the full gross (tax-inclusive) total
+    // so every line discounts to 0 and taxableAmount / netAmount both become 0.
+    const grossAlloc = allocateTaxAwareDiscount(itemsToUse, 0, tscRate, mode);
+    return allocateTaxAwareDiscount(itemsToUse, grossAlloc.netTotal, tscRate, mode);
+  }
+  return allocation;
+}
+
 async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null, service = null) {
   const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
   const tscRate = number(tscSetting?.value || 10) / 100;
@@ -380,8 +396,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   });
 
   const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
-  const orderDiscount = extractOrderDiscountAmount(order);
-  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
+  const allocation = allocateOrderDiscountWithGuard(itemsToUse, order, tscRate, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
 
   const detail = allocation.lines.map(line => ({
     item: line.itemName,
@@ -496,8 +511,7 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAll
     return ref !== 'DISCOUNT' && number(item.itemPrice) >= 0;
   });
   const tscRate = number(tscPercentage || 10) / 100;
-  const orderDiscount = extractOrderDiscountAmount(order);
-  const allocation = allocateTaxAwareDiscount(itemsToUse, orderDiscount, tscRate, discountAllocationMode);
+  const allocation = allocateOrderDiscountWithGuard(itemsToUse, order, tscRate, discountAllocationMode);
   const netAmount = allocation.netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : allocation.netTotal);
 
   return {
