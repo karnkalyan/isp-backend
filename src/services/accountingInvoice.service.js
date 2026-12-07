@@ -168,11 +168,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
     }
   }
 
-  const recurringPkgCharges = isRenewalOrder
-    ? pkgCharges.filter(c => c && c.isRenewal === true)
-    : pkgCharges;
-  const effectivePkgCharges = recurringPkgCharges.length > 0 ? recurringPkgCharges : pkgCharges;
-
+  const recurringPkgCharges = pkgCharges.filter(c => c && c.isRenewal === true);
   const nonRecurringRefs = new Set(
     pkgCharges.filter(c => c && c.isRenewal !== true && c.referenceId).map(c => String(c.referenceId).trim().toUpperCase())
   );
@@ -181,7 +177,38 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
   );
   const { isDropWireCharge } = require('../utils/dropWireHelper');
 
-  const realOrderItems = (Array.isArray(order.items) ? order.items : []).filter((it) => {
+  const isNonRecurringOrderItem = (it) => {
+    const ref = String(it.referenceId || '').trim().toUpperCase();
+    const cleanNameLower = String(it.itemName || '').split(' (')[0].trim().toLowerCase();
+    return Boolean(
+      (ref && nonRecurringRefs.has(ref)) ||
+      (cleanNameLower && nonRecurringNames.has(cleanNameLower)) ||
+      isDropWireCharge({ name: it.itemName, referenceId: it.referenceId })
+    );
+  };
+
+  const estimateGross = (itemsList) => {
+    const mapped = itemsList.map(it => {
+      const ref = String(it.referenceId || '').trim().toUpperCase();
+      const nameKey = String(it.itemName || it.name || '').split(' (')[0].trim().toUpperCase();
+      const matched = pkgCharges.find(c =>
+        (ref && String(c.referenceId || '').trim().toUpperCase() === ref) ||
+        (nameKey && String(c.name || '').split(' (')[0].trim().toUpperCase() === nameKey)
+      );
+      const isTaxable = matched ? matched.isTaxable !== false : true;
+      const isTsc = matched ? (matched.isTscApplicable === true || /internet/i.test(nameKey)) : /internet/i.test(nameKey);
+      const price = Number(it.itemPrice ?? it.amount ?? 0);
+      const tsc = isTsc ? price * tscRate : 0;
+      const vat = isTaxable ? (price + tsc) * 0.13 : 0;
+      return price + tsc + vat;
+    });
+    return mapped.reduce((a, b) => a + b, 0);
+  };
+
+  const discountAbs = extractOrderDiscountAmount(order);
+  const expectedGross = Number(order.totalAmount || 0) + discountAbs;
+
+  const baseOrderItems = (Array.isArray(order.items) ? order.items : []).filter((it) => {
     if (!it) return false;
     const ref = String(it.referenceId || '').trim().toUpperCase();
     if (ref === 'DISCOUNT' || number(it.itemPrice) < 0) return false;
@@ -192,14 +219,29 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
       (pkgNameCandidates.has(itemNameNorm) || (pkgRefId && ref === pkgRefId)) &&
       !matchesAnyPkgCharge(it);
     if (isPackageNameRow) return false;
-    if (isRenewalOrder && recurringPkgCharges.length > 0) {
-      const cleanNameLower = String(it.itemName || '').split(' (')[0].trim().toLowerCase();
-      if ((ref && nonRecurringRefs.has(ref)) || (cleanNameLower && nonRecurringNames.has(cleanNameLower)) || isDropWireCharge({ name: it.itemName, referenceId: it.referenceId })) {
-        return false;
-      }
-    }
     return true;
   });
+
+  // Only strip non-recurring items if the invoice is a renewal (or total matches recurring-only pricing)
+  // AND the full item list doesn't already match the order's actual total (e.g., renewal + extra router bought).
+  const recurringOrderItems = recurringPkgCharges.length > 0
+    ? baseOrderItems.filter(it => !isNonRecurringOrderItem(it))
+    : baseOrderItems;
+  let useRecurringOnly = isRenewalOrder;
+  if (!isTrial && expectedGross > 0 && recurringPkgCharges.length > 0) {
+    if (baseOrderItems.length > 0 && recurringOrderItems.length > 0 && recurringOrderItems.length < baseOrderItems.length) {
+      const diffFull = Math.abs(estimateGross(baseOrderItems) - expectedGross);
+      const diffRecurring = Math.abs(estimateGross(recurringOrderItems) - expectedGross);
+      useRecurringOnly = diffRecurring <= diffFull;
+    } else if (baseOrderItems.length === 0 && pkgCharges.length > recurringPkgCharges.length) {
+      const diffFull = Math.abs(estimateGross(pkgCharges) - expectedGross);
+      const diffRecurring = Math.abs(estimateGross(recurringPkgCharges) - expectedGross);
+      useRecurringOnly = isRenewalOrder ? diffRecurring <= diffFull + 1 : diffRecurring + 5 < diffFull && diffRecurring <= 2;
+    }
+  }
+
+  const realOrderItems = useRecurringOnly && recurringOrderItems.length > 0 ? recurringOrderItems : baseOrderItems;
+  const effectivePkgCharges = (useRecurringOnly && recurringPkgCharges.length > 0) ? recurringPkgCharges : pkgCharges;
 
   let charges = [];
   if (realOrderItems.length > 0) {
