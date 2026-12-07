@@ -340,20 +340,42 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
           : customPrices[String(charge.id)]);
 
     let finalName = charge.name || 'Package Item';
+    let hasSelectedInventoryName = false;
     const devices = Array.isArray(order.customer?.devices) ? order.customer.devices : [];
     const cType = String(charge.itemType || '').toUpperCase();
-    if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(finalName)) {
+
+    // Extract selected item if order item was formatted like "Drop Wire - <Selected Item> (25m x 25)"
+    const cleanedOrderItem = String(finalName).replace(/\s*\(\d+(?:\.\d+)?m\s*x\s*\d+(?:\.\d+)?\)\s*$/i, '').trim();
+    const dashMatch = cleanedOrderItem.match(/^(?:drop\s*wire|ont|router|set\s*top\s*box|stb)\s*-\s*(.+)$/i);
+    if (dashMatch && dashMatch[1]?.trim()) {
+      finalName = dashMatch[1].trim();
+      hasSelectedInventoryName = true;
+    }
+
+    if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(charge.name || '')) {
       const dwDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
-      if (dwDev?.accountingItemName) finalName = dwDev.accountingItemName;
-    } else if (cType === 'ONT' || /\bont\b/i.test(finalName)) {
+      if (dwDev?.accountingItemName) {
+        finalName = dwDev.accountingItemName;
+        hasSelectedInventoryName = true;
+      }
+    } else if (cType === 'ONT' || /\bont\b/i.test(charge.name || '')) {
       const ontDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ONT');
-      if (ontDev?.accountingItemName) finalName = ontDev.accountingItemName;
-    } else if (cType === 'ROUTER' || /router/i.test(finalName)) {
+      if (ontDev?.accountingItemName) {
+        finalName = ontDev.accountingItemName;
+        hasSelectedInventoryName = true;
+      }
+    } else if (cType === 'ROUTER' || /router/i.test(charge.name || '')) {
       const rDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
-      if (rDev?.accountingItemName) finalName = rDev.accountingItemName;
-    } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(finalName)) {
+      if (rDev?.accountingItemName) {
+        finalName = rDev.accountingItemName;
+        hasSelectedInventoryName = true;
+      }
+    } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(charge.name || '')) {
       const stbDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
-      if (stbDev?.accountingItemName) finalName = stbDev.accountingItemName;
+      if (stbDev?.accountingItemName) {
+        finalName = stbDev.accountingItemName;
+        hasSelectedInventoryName = true;
+      }
     }
     
     // Tax rules from database OneTimeCharge record (guarantee Internet=TSC+VAT and Support=VAT even if imported duplicate has 0)
@@ -367,19 +389,26 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
 
     // Override with Nepurix catalog item properties if matched
     if (Array.isArray(nepurixItems) && nepurixItems.length > 0) {
-      const match = nepurixItems.find(ni => {
-        const niCode = String(ni.Code || '').toUpperCase().trim();
-        const niRef = String(ni.ReferenceId || '').toUpperCase().trim();
-        const niName = String(ni.Name || '').toUpperCase().trim();
+      const selectedTargetName = String(finalName || '').toUpperCase().trim();
+      let match = hasSelectedInventoryName
+        ? nepurixItems.find(ni => String(ni.Name || '').toUpperCase().trim() === selectedTargetName)
+        : null;
 
-        const chargeCode = String(charge.code || '').toUpperCase().trim();
-        const chargeRef = String(charge.referenceId || '').toUpperCase().trim();
-        const chargeName = String(charge.name || '').toUpperCase().trim();
+      if (!match && !hasSelectedInventoryName) {
+        match = nepurixItems.find(ni => {
+          const niCode = String(ni.Code || '').toUpperCase().trim();
+          const niRef = String(ni.ReferenceId || '').toUpperCase().trim();
+          const niName = String(ni.Name || '').toUpperCase().trim();
 
-        return (chargeCode && niCode === chargeCode) ||
-               (chargeRef && niRef === chargeRef) ||
-               (chargeName && niName === chargeName);
-      });
+          const chargeCode = String(charge.code || '').toUpperCase().trim();
+          const chargeRef = String(charge.referenceId || '').toUpperCase().trim();
+          const chargeName = String(charge.name || '').toUpperCase().trim();
+
+          return (chargeCode && niCode === chargeCode) ||
+                 (chargeRef && niRef === chargeRef) ||
+                 (chargeName && niName === chargeName);
+        });
+      }
 
       if (match) {
         if (match.Name) finalName = match.Name;

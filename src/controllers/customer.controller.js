@@ -1679,8 +1679,26 @@ async function createCustomer(req, res, next) {
               taxableAmount += lineTotal + lineTsc;
             }
 
+            // Include selected inventory item name in our system invoice item (e.g. "Drop Wire - Cat6 (25m x 25)")
+            const cType = String(otc.itemType || '').toUpperCase();
+            const baseOtcName = String(otc.name || 'One-Time Charge').trim();
+            let matchedDev = null;
+            if (isDropWire || cType === 'DROP_WIRE') {
+              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'DROPWIRE');
+            } else if (cType === 'ONT' || /\bont\b/i.test(baseOtcName)) {
+              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ONT');
+            } else if (cType === 'ROUTER' || /router/i.test(baseOtcName)) {
+              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ROUTER');
+            } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName)) {
+              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'STB');
+            }
+            const selectedDevName = String(matchedDev?.accountingItemName || matchedDev?.model || '').trim();
+            const labelWithSelected = selectedDevName && selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()
+              ? `${baseOtcName} - ${selectedDevName}`
+              : baseOtcName;
+
             initialItems.push({
-              itemName: isDropWire && dropWireUsed > 0 ? `${otc.name} (${dropWireUsed}m x ${unitRate})` : (otc.name || 'One-Time Charge'),
+              itemName: isDropWire && dropWireUsed > 0 ? `${labelWithSelected} (${dropWireUsed}m x ${unitRate})` : labelWithSelected,
               referenceId: otc.referenceId || null,
               itemPrice: lineTotal
             });
@@ -6156,55 +6174,60 @@ async function deleteCustomerDevice(req, res, next) {
         });
       }
 
-      // Unlink and remove from TR069 device
+      // Unlink and remove from TR069 device (Tr069Device links via leadId/serialNumber/macAddress, no customerId column)
       const tr069Serials = [...new Set([device.serialNumber, device.ponSerial].filter(Boolean).map(s => String(s).trim()))];
-      if (tr069Serials.length > 0) {
+      const tr069Or = [
+        ...(tr069Serials.length > 0 ? [{ serialNumber: { in: tr069Serials } }] : []),
+        ...(device.macAddress ? [{ macAddress: String(device.macAddress).trim() }] : [])
+      ];
+      if (tr069Or.length > 0) {
         await tx.tr069Device.updateMany({
           where: {
             ispId: req.ispId,
-            OR: [
-              { serialNumber: { in: tr069Serials } },
-              device.macAddress ? { macAddress: String(device.macAddress).trim() } : undefined
-            ].filter(Boolean)
+            OR: tr069Or
           },
           data: {
             isDeleted: true,
             isActive: false,
             leadId: null,
-            customerId: null,
             updatedAt: new Date()
           }
         });
 
         // Also delete from GenieACS if present
-        try {
-          const genieClient = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId).catch(() => null);
-          if (genieClient) {
-            for (const s of tr069Serials) {
-              await genieClient.deleteDevice(s).catch(err => {
-                console.warn(`[deleteCustomerDevice] Could not delete ${s} from GenieACS:`, err.message);
-              });
+        if (tr069Serials.length > 0) {
+          try {
+            const genieClient = await ServiceFactory.getClient(SERVICE_CODES.GENIEACS, req.ispId).catch(() => null);
+            if (genieClient) {
+              for (const s of tr069Serials) {
+                await genieClient.deleteDevice(s).catch(err => {
+                  console.warn(`[deleteCustomerDevice] Could not delete ${s} from GenieACS:`, err.message);
+                });
+              }
             }
+          } catch (gErr) {
+            console.warn(`[deleteCustomerDevice] GenieACS deletion warning:`, gErr.message);
           }
-        } catch (gErr) {
-          console.warn(`[deleteCustomerDevice] GenieACS deletion warning:`, gErr.message);
         }
       }
 
       // 2. Unassign corresponding InventoryItem if it exists and is assigned to this customer
-      const invSerials = [...new Set([device.serialNumber, device.ponSerial].filter(Boolean).map(s => String(s).trim()))];
-      for (const s of invSerials) {
-        const invItem = await tx.InventoryItem.findFirst({
+      const invOr = [
+        ...(device.inventoryItemId ? [{ id: Number(device.inventoryItemId) }] : []),
+        ...[...new Set([device.serialNumber, device.ponSerial].filter(Boolean).map(s => String(s).trim()))].flatMap(s => [
+          { serialNumber: s },
+          { ponSerialNumber: s }
+        ])
+      ];
+      if (invOr.length > 0) {
+        const matchedInvItems = await tx.InventoryItem.findMany({
           where: {
             ispId: req.ispId,
-            OR: [
-              { serialNumber: s },
-              { ponSerialNumber: s }
-            ],
-            customerId
+            customerId,
+            OR: invOr
           }
         });
-        if (invItem) {
+        for (const invItem of matchedInvItems) {
           const targetStatus = invItem.branchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
           await tx.InventoryItem.update({
             where: { id: invItem.id },
@@ -6214,7 +6237,7 @@ async function deleteCustomerDevice(req, res, next) {
               updatedAt: new Date()
             }
           });
-          
+
           await tx.InventoryLog.create({
             data: {
               inventoryItemId: invItem.id,
@@ -6223,7 +6246,7 @@ async function deleteCustomerDevice(req, res, next) {
               toEntityId: invItem.branchId,
               entityType: invItem.branchId ? 'BRANCH' : 'HEAD_OFFICE',
               actionByUserId: req.user?.id || null,
-              note: `Unassigned via customer device deletion of serial: ${s}`
+              note: `Unassigned via customer device deletion${device.serialNumber ? ` of serial: ${device.serialNumber}` : ''}`
             }
           });
         }

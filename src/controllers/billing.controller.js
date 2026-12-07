@@ -1002,7 +1002,7 @@ async function updateCustomerDropWire(req, res, next) {
  */
 async function addAdjustmentItem(req, res, next) {
     const prisma = req.prisma;
-    const { orderId, itemName, itemPrice } = req.body;
+    const { orderId, itemName, itemPrice, referenceId } = req.body;
 
     try {
         const order = await prisma.customerOrderManagement.findUnique({
@@ -1060,7 +1060,7 @@ async function addAdjustmentItem(req, res, next) {
                 data: {
                     orderId: order.id,
                     itemName,
-                    referenceId: isTaxLineItem(itemName) ? null : (parsedPrice < 0 ? 'DISCOUNT' : 'ADJUSTMENT'),
+                    referenceId: isTaxLineItem(itemName) ? null : (parsedPrice < 0 ? 'DISCOUNT' : (referenceId ? String(referenceId).trim() : 'ADJUSTMENT')),
                     itemPrice: parsedPrice
                 }
             });

@@ -43,6 +43,7 @@ async function getBranchFilter(req, fieldName = 'branchId') {
         'super_admin',
         'isp_admin',
         'isp admin',
+        'global',
         'global manager'
     ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
                     

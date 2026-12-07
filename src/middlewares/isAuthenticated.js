@@ -146,6 +146,7 @@ const isAuthenticatedMiddleware = (prisma) => {
       'super_admin',
       'isp_admin',
       'isp admin',
+      'global',
       'global manager'
     ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
     const isAllAccess = isGlobal;
