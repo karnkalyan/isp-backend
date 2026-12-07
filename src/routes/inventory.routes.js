@@ -20,6 +20,7 @@ module.exports = (prisma) => {
     router.post('/bulk-import', auth, checkPermission('inventory_manage'), inventoryController.bulkAddInventoryItems);
     router.post('/bulk-transfer', auth, checkPermission('inventory_manage'), inventoryController.bulkTransferItems);
     router.put('/:itemId/return', auth, checkPermission('inventory_manage'), inventoryController.returnItem);
+    router.post('/:itemId/return', auth, checkPermission('inventory_manage'), inventoryController.returnItem);
     router.put('/:itemId/assign', auth, checkPermission('inventory_manage'), inventoryController.assignInventoryItem);
 
     return router;

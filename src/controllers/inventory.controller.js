@@ -684,7 +684,7 @@ async function transferItem(req, res, next) {
 async function returnItem(req, res, next) {
     try {
         const { itemId } = req.params;
-        const { status, note, toBranchId } = req.body; // status: RETURNED or FAULTY
+        const { status, note, toBranchId } = req.body || {}; // status: IN_STOCK, ASSIGNED_TO_BRANCH, or FAULTY
 
         const item = await req.prisma.InventoryItem.findUnique({
             where: { id: Number(itemId) }
@@ -695,21 +695,27 @@ async function returnItem(req, res, next) {
         }
 
         const fromStatus = item.status;
-        const targetStatus = status || 'IN_STOCK'; // Default back to stock if not specified as faulty
+        const resolvedBranchId = toBranchId ? Number(toBranchId) : item.branchId;
+        const targetStatus = status
+            ? (status === 'IN_STOCK' && resolvedBranchId ? 'ASSIGNED_TO_BRANCH' : status)
+            : (resolvedBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK');
+        const deviceMatchOr = [{ inventoryItemId: Number(item.id) }];
+        if (item.serialNumber) deviceMatchOr.push({ serialNumber: item.serialNumber });
+        if (item.macAddress) deviceMatchOr.push({ macAddress: item.macAddress });
+
         const assignedDevice = item.customerId
             ? await req.prisma.CustomerDevice.findFirst({
-                where: { customerId: item.customerId, serialNumber: item.serialNumber },
+                where: { customerId: item.customerId, OR: deviceMatchOr },
                 select: { serialNumber: true, ponSerial: true }
             })
             : null;
         
-        // If returning from customer, we might want to also remove the CustomerDevice entry or mark it
+        // Remove the linked CustomerDevice entry cleanly
         if (item.customerId) {
-            // Find the CustomerDevice entry and delete it or mark it as returned
             await req.prisma.CustomerDevice.deleteMany({
                 where: { 
                     customerId: item.customerId,
-                    serialNumber: item.serialNumber
+                    OR: deviceMatchOr
                 }
             });
         }
