@@ -2983,11 +2983,16 @@ async function listCustomers(req, res, next) {
     const shouldSkipSessions = String(skipSessions || '').toLowerCase() === 'true';
 
     const branchFilter = await getBranchFilter(req);
+    const branchScopeClause = branchFilter?.branchId
+      ? { OR: [{ branchId: branchFilter.branchId }, { subBranchId: branchFilter.branchId }] }
+      : (branchFilter ? branchFilter : null);
     const andConditions = [];
-    const where = { 
-      isDeleted: false, 
-      ispId: req.ispId,
-      ...(branchFilter || {})
+    if (branchScopeClause) {
+      andConditions.push(branchScopeClause);
+    }
+    const where = {
+      isDeleted: false,
+      ispId: req.ispId
     };
     if (status && status !== 'all') where.status = status;
     if (onboardStatus && onboardStatus !== 'all') where.onboardStatus = onboardStatus;
@@ -3381,7 +3386,7 @@ async function listCustomers(req, res, next) {
       isLightQuery ? Promise.resolve(0) : req.prisma.customer.count({ where }),
       isLightQuery ? Promise.resolve([]) : req.prisma.customer.groupBy({
         by: ['status'],
-        where: { isDeleted: false, ispId: req.ispId, ...(branchFilter || {}) },
+        where: { isDeleted: false, ispId: req.ispId, ...(branchScopeClause || {}) },
         _count: { _all: true }
       }).catch(() => [])
     ]);
@@ -3549,7 +3554,7 @@ async function listCustomers(req, res, next) {
           customer: {
             isDeleted: false,
             ispId: req.ispId,
-            ...(branchFilter || {})
+            ...(branchScopeClause || {})
           }
         },
         select: { customerId: true, username: true }
@@ -5981,11 +5986,16 @@ async function createOwnReferral(req, res, next) {
 async function getCustomerStatusSummary(req, res, next) {
   try {
     const ispId = req.ispId;
+    const branchFilter = await getBranchFilter(req);
+    const branchScopeClause = branchFilter?.branchId
+      ? { OR: [{ branchId: branchFilter.branchId }, { subBranchId: branchFilter.branchId }] }
+      : (branchFilter ? branchFilter : {});
+    const baseWhere = { ispId, isDeleted: false, ...branchScopeClause };
     const [total, draft, active, inactive] = await Promise.all([
-      req.prisma.customer.count({ where: { ispId, isDeleted: false } }),
-      req.prisma.customer.count({ where: { ispId, status: 'draft', isDeleted: false } }),
-      req.prisma.customer.count({ where: { ispId, status: 'active', isDeleted: false } }),
-      req.prisma.customer.count({ where: { ispId, status: 'inactive', isDeleted: false } })
+      req.prisma.customer.count({ where: baseWhere }),
+      req.prisma.customer.count({ where: { ...baseWhere, status: 'draft' } }),
+      req.prisma.customer.count({ where: { ...baseWhere, status: 'active' } }),
+      req.prisma.customer.count({ where: { ...baseWhere, status: 'inactive' } })
     ]);
 
     return res.json({
