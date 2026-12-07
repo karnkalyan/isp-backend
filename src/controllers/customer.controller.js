@@ -1033,6 +1033,9 @@ async function createCustomer(req, res, next) {
     const effectiveBranchId = branchId || lead.branchId;
     const effectiveSubBranchId = subBranchId || lead.subBranchId;
 
+    const { getResellerBranchContext, getAllSubBranchIds } = require('../utils/branchHelper');
+    const resellerCtx = await getResellerBranchContext(prisma, effectiveSubBranchId || effectiveBranchId);
+
     const requirementRows = await prisma.iSPSettings.findMany({
       where: { ispId: req.ispId, key: { in: ['customerDocumentsRequired', 'customerDeviceRequired', 'fiberOnuRequired'] } }
     });
@@ -1041,12 +1044,28 @@ async function createCustomer(req, res, next) {
     if (requirements.customerDocumentsRequired && uploadedFileCount === 0) {
       return res.status(400).json({ success: false, error: 'Customer documents are required by system settings.' });
     }
-    if (requirements.customerDeviceRequired && parsedDevices.length === 0) {
-      return res.status(400).json({ success: false, error: 'A customer device is required by system settings.' });
-    }
-    if (requirements.fiberOnuRequired && parsedServiceConnection.connectionType === 'fiber') {
-      const hasOnu = parsedDevices.some(device => ['ONU', 'ONT'].includes(String(device.deviceType || device.type || '').toUpperCase()) && String(device.serialNumber || device.ponSerial || '').trim());
-      if (!hasOnu) return res.status(400).json({ success: false, error: 'An ONU/ONT with a serial number is required for Fiber customers.' });
+    if (!resellerCtx.isReseller) {
+      const hasOntItem = parsedDevices.some(device =>
+        ['ONU', 'ONT'].includes(String(device.deviceType || device.type || '').toUpperCase()) &&
+        (Boolean(device.inventoryItemId) || Boolean(String(device.serialNumber || device.ponSerial || '').trim()))
+      );
+      const hasDropWireItem = parsedDevices.some(device =>
+        String(device.deviceType || device.type || '').toUpperCase() === 'DROPWIRE' &&
+        (Boolean(device.inventoryItemId) || Boolean(String(device.accountingItemName || device.model || '').trim()))
+      );
+      if (!hasOntItem || !hasDropWireItem) {
+        return res.status(400).json({
+          success: false,
+          error: 'Both an ONT device and a Drop Wire item from inventory are compulsory when adding a customer.'
+        });
+      }
+      if (requirements.customerDeviceRequired && parsedDevices.length === 0) {
+        return res.status(400).json({ success: false, error: 'A customer device is required by system settings.' });
+      }
+      if (requirements.fiberOnuRequired && parsedServiceConnection.connectionType === 'fiber') {
+        const hasOnu = parsedDevices.some(device => ['ONU', 'ONT'].includes(String(device.deviceType || device.type || '').toUpperCase()) && String(device.serialNumber || device.ponSerial || '').trim());
+        if (!hasOnu) return res.status(400).json({ success: false, error: 'An ONU/ONT with a serial number is required for Fiber customers.' });
+      }
     }
 
     if (parsedServiceConnection.connectionType === 'infra_share') {
@@ -1421,11 +1440,18 @@ async function createCustomer(req, res, next) {
                 throw Object.assign(new Error('Selected inventory device is already assigned to another customer.'), { statusCode: 400 });
               }
 
-              const reqBranchFilter = await getBranchFilter(req);
-              if (reqBranchFilter) {
-                // Branch-scoped / non-global user: must be assigned to this user
-                if (!(candidateItem.status === 'ASSIGNED_TO_USER' && Number(candidateItem.userId) === Number(req.user.id)) && candidateItem.customerId !== createdCustomer.id) {
-                  throw Object.assign(new Error('You can only assign devices currently assigned to your user.'), { statusCode: 403 });
+              if (resellerCtx.isReseller && resellerCtx.resellerRootBranchId) {
+                const resellerBranchIds = await getAllSubBranchIds(tx, resellerCtx.resellerRootBranchId);
+                if (!candidateItem.branchId || !resellerBranchIds.includes(Number(candidateItem.branchId))) {
+                  throw Object.assign(new Error('Reseller branches can only assign devices from their own reseller inventory.'), { statusCode: 403 });
+                }
+              } else {
+                const reqBranchFilter = await getBranchFilter(req);
+                if (reqBranchFilter) {
+                  // Branch-scoped / non-global user: must be assigned to this user
+                  if (!(candidateItem.status === 'ASSIGNED_TO_USER' && Number(candidateItem.userId) === Number(req.user.id)) && candidateItem.customerId !== createdCustomer.id) {
+                    throw Object.assign(new Error('You can only assign devices currently assigned to your user.'), { statusCode: 403 });
+                  }
                 }
               }
               // Admin & Global users (!reqBranchFilter) can provision any available device (stock, branch, or staff-assigned)

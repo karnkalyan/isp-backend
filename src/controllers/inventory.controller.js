@@ -31,8 +31,13 @@ async function listInventoryItems(req, res, next) {
         const ispId = req.ispId;
         const normalizedType = normalizeInventoryType(type);
 
-        const { getBranchFilter } = require('../utils/branchHelper');
+        const { getBranchFilter, getAllSubBranchIds, getResellerBranchContext } = require('../utils/branchHelper');
         const branchFilter = await getBranchFilter(req);
+
+        const targetCheckBranchId = (branchId && branchId !== 'all' && !isNaN(Number(branchId)))
+            ? Number(branchId)
+            : (req.branchId || req.selectedBranchId || req.user?.branchId || null);
+        const resellerCtx = await getResellerBranchContext(req.prisma, targetCheckBranchId);
 
         const where = {
             ispId,
@@ -45,33 +50,57 @@ async function listInventoryItems(req, res, next) {
 
         if (forProvisioning === 'true') {
             where.customerId = null;
-            if (branchFilter) {
-                // Branch-scoped users can ONLY provision devices assigned to them
+            if (resellerCtx.isReseller) {
+                // Reseller branches/orgs manage and assign from their own reseller inventory pool (never HQ/non-reseller stock)
+                where.status = { in: ['ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'ASSIGNED_TO_ROLE', 'IN_STOCK', 'RETURNED'] };
+            } else if (branchFilter) {
+                // Non-reseller branch-scoped users can ONLY provision devices assigned to their user
                 where.status = 'ASSIGNED_TO_USER';
                 where.userId = Number(req.user?.id);
             } else {
-                // Admin & Global roles can provision any available device (in stock or assigned to any branch/staff)
+                // Admin & Global roles provisioning for non-reseller branches can access HQ/non-reseller stock
                 where.status = { in: ['ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'ASSIGNED_TO_ROLE', 'IN_STOCK', 'RETURNED'] };
             }
         }
 
-        if (branchFilter?.branchId) {
-            where.branchId = branchFilter.branchId;
-        }
+        if (resellerCtx.isReseller && resellerCtx.resellerRootBranchId) {
+            const resellerSubIds = await getAllSubBranchIds(req.prisma, resellerCtx.resellerRootBranchId);
+            where.branchId = { in: resellerSubIds };
+        } else {
+            if (branchFilter?.branchId) {
+                where.branchId = branchFilter.branchId;
+            }
 
-        if (branchId && branchId !== 'all') {
-            const requestedBranchId = Number(branchId);
-            if (!isNaN(requestedBranchId)) {
-                const allowedBranchIds = branchFilter?.branchId?.in;
+            if (branchId && branchId !== 'all') {
+                const requestedBranchId = Number(branchId);
+                if (!isNaN(requestedBranchId)) {
+                    const allowedBranchIds = branchFilter?.branchId?.in;
 
-                if (Array.isArray(allowedBranchIds) && !allowedBranchIds.includes(requestedBranchId)) {
-                    return res.status(403).json({ error: 'Access denied for selected branch' });
+                    if (Array.isArray(allowedBranchIds) && !allowedBranchIds.includes(requestedBranchId)) {
+                        return res.status(403).json({ error: 'Access denied for selected branch' });
+                    }
+
+                    const allSubBranchIds = await getAllSubBranchIds(req.prisma, requestedBranchId);
+                    if (!(forProvisioning === 'true' && !branchFilter)) {
+                        where.branchId = { in: allSubBranchIds };
+                    }
                 }
+            }
 
-                const { getAllSubBranchIds } = require('../utils/branchHelper');
-                const allSubBranchIds = await getAllSubBranchIds(req.prisma, requestedBranchId);
-                if (!(forProvisioning === 'true' && !branchFilter)) {
-                    where.branchId = { in: allSubBranchIds };
+            // Exclude reseller-owned inventory items from non-reseller provisioning/main views
+            if (forProvisioning === 'true' || !branchFilter) {
+                const resellerBranches = await req.prisma.Branch.findMany({
+                    where: { ispId, isReseller: true, isDeleted: false },
+                    select: { id: true }
+                }).catch(() => []);
+                const resellerIdsSet = new Set();
+                for (const rb of resellerBranches) {
+                    const subIds = await getAllSubBranchIds(req.prisma, rb.id);
+                    subIds.forEach(sid => resellerIdsSet.add(sid));
+                }
+                const excludedResellerIds = Array.from(resellerIdsSet);
+                if (excludedResellerIds.length > 0 && !where.branchId) {
+                    where.AND = [...(where.AND || []), { OR: [{ branchId: null }, { branchId: { notIn: excludedResellerIds } }] }];
                 }
             }
         }
@@ -383,9 +412,24 @@ async function addInventoryItem(req, res, next) {
             }
         }
 
-        const targetBranchId = (branchId !== undefined && branchId !== null && branchId !== 'none')
+        const { getBranchFilter } = require('../utils/branchHelper');
+        const branchFilter = await getBranchFilter(req);
+        const requestedBranchId = (branchId !== undefined && branchId !== null && branchId !== 'none' && branchId !== '')
             ? Number(branchId)
-            : (branchId === 'none' || branchId === null ? null : (req.selectedBranchId || null));
+            : null;
+        let targetBranchId = requestedBranchId;
+        if (branchFilter?.branchId) {
+            const allowedIds = Array.isArray(branchFilter.branchId.in) ? branchFilter.branchId.in : [];
+            if (requestedBranchId && allowedIds.includes(requestedBranchId)) {
+                targetBranchId = requestedBranchId;
+            } else {
+                targetBranchId = req.selectedBranchId || req.branchId || req.user?.branchId || allowedIds[0] || null;
+            }
+        } else if (branchId === 'none' || branchId === null) {
+            targetBranchId = null;
+        } else if (!targetBranchId) {
+            targetBranchId = req.selectedBranchId || null;
+        }
         const initialStatus = targetBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
         const itemQty = qty ? Number(qty) : 1;
 

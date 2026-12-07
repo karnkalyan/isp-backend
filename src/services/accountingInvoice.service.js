@@ -107,6 +107,36 @@ function isStandardItemName(name) {
   return n.includes('INTERNET') || n.includes('SUPPORT') || n.includes('NETTV') || n.includes('NET TV') || n.includes('CHARGE') || n.includes('INSTALLATION') || n.includes('DEPOSIT') || n.includes('WIRE');
 }
 
+async function detectOrderIsRenewal(prisma, order) {
+  if (!order) return false;
+  const matchesRenewPricing = Boolean(
+    Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
+    Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
+    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
+      Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+  );
+  if (matchesRenewPricing) return true;
+  if (!order.customerId || !order.id) return false;
+  const earlierNonZeroOrder = await prisma.customerOrderManagement.findFirst({
+    where: {
+      customerId: Number(order.customerId),
+      isDeleted: false,
+      isActive: true,
+      id: { lt: Number(order.id) },
+      totalAmount: { gt: 0 },
+      NOT: { paymentId: 'CANCELLED' }
+    },
+    select: { id: true }
+  }).catch(() => null);
+  return Boolean(earlierNonZeroOrder);
+}
+
+function cleanAccountingItemLabel(rawName = '') {
+  return String(rawName || '')
+    .replace(/\s*\(\s*\d+(?:\.\d+)?\s*(?:m|mtr|meter|meters|pcs|unit|units)?\s*(?:x\s*\d+(?:\.\d+)?)?\s*\)\s*$/i, '')
+    .trim();
+}
+
 async function buildAccountingItems(prisma, ispId, order, service = null) {
   const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
   const tscRate = number(tscSetting?.value || 10) / 100;
@@ -142,31 +172,9 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
 
   // Detect renewal orders so one-time setup charges (Drop Wire, Router, Service Charge, etc.) are never
   // pushed on renewal invoices (matching getCustomerById / local invoice PDF behavior).
-  let isRenewalOrder = false;
-  if (!isTrial && order.customerId && pkgCharges.length > 0) {
-    const matchesRenewPricing = Boolean(
-      Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
-      Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
-      Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
-        Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
-    );
-    if (matchesRenewPricing) {
-      isRenewalOrder = true;
-    } else {
-      const earlierNonZeroOrder = await prisma.customerOrderManagement.findFirst({
-        where: {
-          customerId: Number(order.customerId),
-          isDeleted: false,
-          isActive: true,
-          id: { lt: Number(order.id) },
-          totalAmount: { gt: 0 },
-          NOT: { paymentId: 'CANCELLED' }
-        },
-        select: { id: true }
-      }).catch(() => null);
-      if (earlierNonZeroOrder) isRenewalOrder = true;
-    }
-  }
+  const isRenewalOrder = !isTrial && pkgCharges.length > 0
+    ? await detectOrderIsRenewal(prisma, order)
+    : false;
 
   const recurringPkgCharges = pkgCharges.filter(c => c && c.isRenewal === true);
   const nonRecurringRefs = new Set(
@@ -339,41 +347,40 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
           ? resolvedCustomPrices[cleanChargeName]
           : customPrices[String(charge.id)]);
 
-    let finalName = charge.name || 'Package Item';
+    let finalName = cleanAccountingItemLabel(charge.name || 'Package Item') || 'Package Item';
     let hasSelectedInventoryName = false;
     const devices = Array.isArray(order.customer?.devices) ? order.customer.devices : [];
     const cType = String(charge.itemType || '').toUpperCase();
 
     // Extract selected item if order item was formatted like "Drop Wire - <Selected Item> (25m x 25)"
-    const cleanedOrderItem = String(finalName).replace(/\s*\(\d+(?:\.\d+)?m\s*x\s*\d+(?:\.\d+)?\)\s*$/i, '').trim();
-    const dashMatch = cleanedOrderItem.match(/^(?:drop\s*wire|ont|router|set\s*top\s*box|stb)\s*-\s*(.+)$/i);
+    const dashMatch = finalName.match(/^(?:drop\s*wire|ont|router|set\s*top\s*box|stb)\s*-\s*(.+)$/i);
     if (dashMatch && dashMatch[1]?.trim()) {
-      finalName = dashMatch[1].trim();
+      finalName = cleanAccountingItemLabel(dashMatch[1].trim());
       hasSelectedInventoryName = true;
     }
 
     if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(charge.name || '')) {
       const dwDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
       if (dwDev?.accountingItemName) {
-        finalName = dwDev.accountingItemName;
+        finalName = cleanAccountingItemLabel(dwDev.accountingItemName);
         hasSelectedInventoryName = true;
       }
     } else if (cType === 'ONT' || /\bont\b/i.test(charge.name || '')) {
       const ontDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ONT');
       if (ontDev?.accountingItemName) {
-        finalName = ontDev.accountingItemName;
+        finalName = cleanAccountingItemLabel(ontDev.accountingItemName);
         hasSelectedInventoryName = true;
       }
     } else if (cType === 'ROUTER' || /router/i.test(charge.name || '')) {
       const rDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
       if (rDev?.accountingItemName) {
-        finalName = rDev.accountingItemName;
+        finalName = cleanAccountingItemLabel(rDev.accountingItemName);
         hasSelectedInventoryName = true;
       }
     } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(charge.name || '')) {
       const stbDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
       if (stbDev?.accountingItemName) {
-        finalName = stbDev.accountingItemName;
+        finalName = cleanAccountingItemLabel(stbDev.accountingItemName);
         hasSelectedInventoryName = true;
       }
     }
@@ -395,6 +402,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
         : null;
 
       if (!match && !hasSelectedInventoryName) {
+        const cleanedChargeName = cleanAccountingItemLabel(charge.name || '').toUpperCase().trim();
         match = nepurixItems.find(ni => {
           const niCode = String(ni.Code || '').toUpperCase().trim();
           const niRef = String(ni.ReferenceId || '').toUpperCase().trim();
@@ -402,11 +410,10 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
 
           const chargeCode = String(charge.code || '').toUpperCase().trim();
           const chargeRef = String(charge.referenceId || '').toUpperCase().trim();
-          const chargeName = String(charge.name || '').toUpperCase().trim();
 
           return (chargeCode && niCode === chargeCode) ||
                  (chargeRef && niRef === chargeRef) ||
-                 (chargeName && niName === chargeName);
+                 (cleanedChargeName && niName === cleanedChargeName);
         });
       }
 
@@ -575,6 +582,11 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
       finTag: branchNode.accountingFinTag || branchNode.name
     });
   }
+  const isRenewalConnection = await detectOrderIsRenewal(prisma, order);
+  finTagDetail.push({
+    category: 'Connection Type',
+    finTag: isRenewalConnection ? 'Renew' : 'New Connection'
+  });
 
   const isReseller = resolveCustomerReseller(order.customer);
   const isCreditInvoice =

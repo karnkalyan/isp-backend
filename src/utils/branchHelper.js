@@ -84,7 +84,34 @@ async function getBranchFilter(req, fieldName = 'branchId') {
     return { [fieldName]: -1 }; // Deny access if no branch context
 }
 
+async function getResellerBranchContext(prisma, branchId) {
+    if (!branchId || !prisma) return { isReseller: false, resellerRootBranchId: null };
+    let currentId = Number(branchId);
+    if (isNaN(currentId) || currentId <= 0) return { isReseller: false, resellerRootBranchId: null };
+
+    let isReseller = false;
+    let resellerRootBranchId = null;
+    const visited = new Set();
+
+    while (currentId && !visited.has(currentId)) {
+        visited.add(currentId);
+        const branch = await prisma.branch.findUnique({
+            where: { id: currentId },
+            select: { id: true, parentId: true, isReseller: true }
+        }).catch(() => null);
+        if (!branch) break;
+        if (branch.isReseller === true) {
+            isReseller = true;
+            resellerRootBranchId = branch.id;
+        }
+        currentId = branch.parentId || null;
+    }
+
+    return { isReseller, resellerRootBranchId };
+}
+
 module.exports = {
     getAllSubBranchIds,
-    getBranchFilter
+    getBranchFilter,
+    getResellerBranchContext
 };

@@ -392,8 +392,8 @@ async function getLeadById(req, res, next) {
       },
       include: {
         membership: true,
-        branch: true,
-        subBranch: true,
+        branch: { include: { parent: { include: { parent: true } } } },
+        subBranch: { include: { parent: { include: { parent: true } } } },
         assignedUser: {
           select: {
             id: true,
