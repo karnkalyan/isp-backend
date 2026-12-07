@@ -118,11 +118,38 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
     const cleaned = String(name || '').trim().toLowerCase();
     return cleaned === 'taxes & vat' || cleaned === 'tax & vat' || cleaned === 'vat' || cleaned === 'tax' || cleaned === 'taxes' || /^taxes\s*&\s*vat/i.test(cleaned);
   };
+  const pkgNameCandidates = new Set(
+    [
+      order.packagePrice?.packageName,
+      order.packagePrice?.packagePlanDetails?.planName,
+      order.package
+    ]
+      .map(v => String(v || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const pkgRefId = String(order.packagePrice?.referenceId || '').trim().toUpperCase();
+
+  const matchesAnyPkgCharge = (it) => {
+    const refKey = String(it.referenceId || '').trim().toUpperCase();
+    const nameKey = String(it.itemName || '').split(' (')[0].trim().toUpperCase();
+    return pkgCharges.some((c) => {
+      const cRef = String(c.referenceId || '').trim().toUpperCase();
+      const cName = String(c.name || '').split(' (')[0].trim().toUpperCase();
+      return (refKey && cRef === refKey) || (nameKey && cName === nameKey);
+    });
+  };
+
   const realOrderItems = (Array.isArray(order.items) ? order.items : []).filter((it) => {
     if (!it) return false;
     const ref = String(it.referenceId || '').trim().toUpperCase();
     if (ref === 'DISCOUNT' || number(it.itemPrice) < 0) return false;
     if (isTaxLine(it.itemName)) return false;
+    // Skip legacy single-line order items that just store the package name instead of add-on charge items
+    const itemNameLower = String(it.itemName || '').trim().toLowerCase();
+    const isPackageNameRow =
+      (pkgNameCandidates.has(itemNameLower) || (pkgRefId && ref === pkgRefId)) &&
+      !matchesAnyPkgCharge(it);
+    if (isPackageNameRow) return false;
     return true;
   });
 
