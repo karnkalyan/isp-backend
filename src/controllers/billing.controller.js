@@ -1082,10 +1082,42 @@ async function addAdjustmentItem(req, res, next) {
  * - Optionally releases the invoice number (`releaseInvoiceNumber: true`) so the branch can reuse it on next recharge
  * - Reverses the customer's subscription expiry date back to the previous expiry date & syncs RADIUS
  */
+function parseOrderBoundaryDate(input) {
+    if (!input) return null;
+    if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
+        const parsed = new Date(`${input.trim()}T00:00:00+05:45`);
+        return isNaN(parsed.getTime()) ? null : atPlanBoundary(parsed);
+    }
+    const parsed = new Date(input);
+    return isNaN(parsed.getTime()) ? null : atPlanBoundary(parsed);
+}
+
+function computeNextOrderSuggestedWindow(nextOrder, fallbackStart) {
+    const startBoundary = atPlanBoundary(fallbackStart || nextOrder.packageStart || nextOrder.orderDate || new Date());
+    let endBoundary = null;
+    if (nextOrder?.packagePrice?.packageDuration) {
+        endBoundary = computeExpiryFromBase(startBoundary, nextOrder.packagePrice.packageDuration);
+    } else if (nextOrder?.packageStart && nextOrder?.packageEnd) {
+        const spanMs = Math.max(86400000, new Date(nextOrder.packageEnd).getTime() - new Date(nextOrder.packageStart).getTime());
+        endBoundary = atPlanBoundary(new Date(startBoundary.getTime() + spanMs));
+    } else {
+        endBoundary = computeExpiryFromBase(startBoundary, '1 month');
+    }
+    return { suggestedStart: startBoundary, suggestedEnd: endBoundary };
+}
+
 async function cancelInvoice(req, res, next) {
     const prisma = req.prisma;
     const orderId = Number(req.params.orderId || req.body.orderId);
-    const { reason, releaseInvoiceNumber = true, deductionAmount = 0 } = req.body || {};
+    const {
+        reason,
+        releaseInvoiceNumber = true,
+        deductionAmount = 0,
+        adjustNextInvoiceDates = true,
+        nextOrderId,
+        nextPackageStart,
+        nextPackageEnd
+    } = req.body || {};
 
     if (!orderId || isNaN(orderId)) {
         return res.status(400).json({ error: 'Valid orderId is required' });
@@ -1218,19 +1250,28 @@ async function cancelInvoice(req, res, next) {
             });
             const otherPaidOrdersCount = otherActiveOrders.filter(o => o.isPaid).length;
 
+            const olderActiveOrders = otherActiveOrders.filter(o => o.id < order.id);
+            const newerActiveOrders = otherActiveOrders.filter(o => o.id > order.id).sort((a, b) => a.id - b.id);
             const activeSub = allSubs.find(s => s.isActive) || allSubs[0] || null;
             const orderSub = (order.subscriptionId ? allSubs.find(s => s.id === order.subscriptionId) : null) || activeSub;
             const prevSub = orderSub
                 ? (allSubs.find(s => s.id < orderSub.id) || allSubs.find(s => s.id !== orderSub.id) || null)
                 : null;
             const prevValidOrder =
+                olderActiveOrders.find(o => o.isPaid && o.packageEnd) ||
+                olderActiveOrders.find(o => o.packageEnd) ||
                 otherActiveOrders.find(o => o.isPaid && o.packageEnd) ||
                 otherActiveOrders.find(o => o.packageEnd) ||
                 null;
+            const nextActiveOrder = (nextOrderId ? newerActiveOrders.find(o => o.id === Number(nextOrderId)) : null)
+                || newerActiveOrders.find(o => o.isPaid)
+                || newerActiveOrders[0]
+                || null;
 
             let previousExpiryBeforeCancel = orderSub?.planEnd || order.subscription?.planEnd || order.packageEnd || null;
             let revertedExpiryDate = null;
             let revertedPlanGroupName = null;
+            let adjustedNextOrder = null;
 
             const subtractDurationFromDate = (endDate, durationStr) => {
                 const d = new Date(endDate);
@@ -1245,7 +1286,93 @@ async function cancelInvoice(req, res, next) {
                 return atPlanBoundary(d);
             };
 
-            if (order.subscriptionId && orderSub && prevSub && orderSub.isActive) {
+            if (nextActiveOrder) {
+                // Case N: Newer active order(s) exist after the cancelled invoice -> do NOT wipe their duration.
+                // Optionally shift/adjust nextActiveOrder dates cleanly and sync CustomerSubscription + RADIUS to the remaining latest active order.
+                const prevPriorOrder =
+                    olderActiveOrders.find(o => o.isPaid && o.packageEnd) ||
+                    olderActiveOrders.find(o => o.packageEnd) ||
+                    null;
+
+                if (adjustNextInvoiceDates !== false) {
+                    const fallbackStart = prevPriorOrder?.packageEnd || order.packageStart || nextActiveOrder.packageStart || order.orderDate;
+                    const { suggestedStart, suggestedEnd } = computeNextOrderSuggestedWindow(nextActiveOrder, fallbackStart);
+                    const parsedStart = parseOrderBoundaryDate(nextPackageStart) || suggestedStart;
+                    let parsedEnd = parseOrderBoundaryDate(nextPackageEnd);
+                    if (!parsedEnd) {
+                        parsedEnd = nextPackageStart
+                            ? computeNextOrderSuggestedWindow(nextActiveOrder, parsedStart).suggestedEnd
+                            : suggestedEnd;
+                    }
+                    if (!parsedStart || !parsedEnd || parsedEnd <= parsedStart) {
+                        const badRangeErr = new Error('Next invoice end date must be after start date');
+                        badRangeErr.status = 400;
+                        throw badRangeErr;
+                    }
+                    await tx.customerOrderManagement.update({
+                        where: { id: nextActiveOrder.id },
+                        data: {
+                            packageStart: parsedStart,
+                            packageEnd: parsedEnd
+                        }
+                    });
+                    nextActiveOrder.packageStart = parsedStart;
+                    nextActiveOrder.packageEnd = parsedEnd;
+                    adjustedNextOrder = {
+                        id: nextActiveOrder.id,
+                        invoiceId: nextActiveOrder.invoiceId,
+                        packageStart: parsedStart,
+                        packageEnd: parsedEnd
+                    };
+                }
+
+                const remainingLatestOrder =
+                    [...newerActiveOrders].reverse().find(o => o.isPaid && o.packageEnd) ||
+                    [...newerActiveOrders].reverse().find(o => o.packageEnd) ||
+                    nextActiveOrder;
+
+                const targetSub = (remainingLatestOrder.subscriptionId
+                    ? allSubs.find(s => s.id === remainingLatestOrder.subscriptionId)
+                    : null) || activeSub || orderSub;
+
+                if (order.subscriptionId && orderSub && targetSub && orderSub.id !== targetSub.id && orderSub.isActive) {
+                    await tx.customerSubscription.update({
+                        where: { id: orderSub.id },
+                        data: { isActive: false, isInvoicing: false }
+                    });
+                }
+
+                if (targetSub) {
+                    const effectiveEnd = remainingLatestOrder.packageEnd || targetSub.planEnd;
+                    const effectiveStart = remainingLatestOrder.packageStart || targetSub.planStart;
+                    await tx.customerSubscription.update({
+                        where: { id: targetSub.id },
+                        data: {
+                            ...(effectiveStart ? { planStart: effectiveStart } : {}),
+                            ...(effectiveEnd ? { planEnd: effectiveEnd } : {}),
+                            isActive: true,
+                            isInvoicing: true,
+                            ...(otherPaidOrdersCount > 0 ? { isTrial: false } : {}),
+                            ...(remainingLatestOrder.package ? { package: remainingLatestOrder.package } : {})
+                        }
+                    });
+                    revertedExpiryDate = effectiveEnd;
+                    revertedPlanGroupName = remainingLatestOrder.packagePrice?.packagePlanDetails?.planName || targetSub.packagePrice?.packagePlanDetails?.planName || null;
+
+                    const isNowExpired = revertedExpiryDate && new Date(revertedExpiryDate) <= new Date();
+                    const nextStatus = isNowExpired
+                        ? (targetSub.isTrial && otherPaidOrdersCount === 0 ? 'trial' : 'inactive')
+                        : (targetSub.isTrial && otherPaidOrdersCount === 0 ? 'trial' : 'active');
+                    await tx.customer.update({
+                        where: { id: order.customerId },
+                        data: {
+                            status: nextStatus,
+                            ...(remainingLatestOrder.package ? { subscribedPkgId: remainingLatestOrder.package, assignedPkg: remainingLatestOrder.package } : {}),
+                            ...(otherPaidOrdersCount === 0 && targetSub.isTrial ? { isRechargeable: false } : {})
+                        }
+                    });
+                }
+            } else if (order.subscriptionId && orderSub && prevSub && orderSub.isActive) {
                 // Case A: Renewal/recharge created a new CustomerSubscription row -> deactivate it and reactivate previous subscription
                 await tx.customerSubscription.update({
                     where: { id: orderSub.id },
@@ -1345,6 +1472,7 @@ async function cancelInvoice(req, res, next) {
                 reason: cleanReason,
                 previousExpiryBeforeCancel,
                 revertedExpiryDate,
+                adjustedNextOrder,
                 walletRefund
             }, req);
 
@@ -1354,6 +1482,7 @@ async function cancelInvoice(req, res, next) {
                 releasedInvoiceNumber: shouldReleaseInvoice ? originalInvoiceId : null,
                 revertedExpiryDate,
                 revertedPlanGroupName,
+                adjustedNextOrder,
                 cancelNote,
                 walletRefund
             };
@@ -1379,6 +1508,7 @@ async function cancelInvoice(req, res, next) {
             originalInvoiceId: result.originalInvoiceId,
             releasedInvoiceNumber: result.releasedInvoiceNumber,
             revertedExpiryDate: result.revertedExpiryDate,
+            adjustedNextOrder: result.adjustedNextOrder,
             cancelNote: result.cancelNote,
             walletRefund: result.walletRefund
         });
@@ -1430,6 +1560,55 @@ async function getCancelInvoicePreview(req, res, next) {
             : 0;
         const suggestedRefund = Math.max(0, roundMoney(originalDeducted - suggestedDeduction));
 
+        const [newerActiveOrders, prevActiveOrder] = await Promise.all([
+            prisma.customerOrderManagement.findMany({
+                where: {
+                    customerId: order.customerId,
+                    id: { gt: order.id },
+                    isActive: true,
+                    isDeleted: false
+                },
+                include: {
+                    packagePrice: {
+                        include: {
+                            packagePlanDetails: { select: { planName: true } }
+                        }
+                    }
+                },
+                orderBy: [{ id: 'asc' }]
+            }),
+            prisma.customerOrderManagement.findFirst({
+                where: {
+                    customerId: order.customerId,
+                    id: { lt: order.id },
+                    isActive: true,
+                    isDeleted: false,
+                    packageEnd: { not: null }
+                },
+                orderBy: [{ isPaid: 'desc' }, { id: 'desc' }]
+            })
+        ]);
+
+        const nextActiveOrderRecord = newerActiveOrders.find(o => o.isPaid) || newerActiveOrders[0] || null;
+        let nextActiveOrder = null;
+        if (nextActiveOrderRecord) {
+            const fallbackStart = prevActiveOrder?.packageEnd || order.packageStart || nextActiveOrderRecord.packageStart || order.orderDate;
+            const { suggestedStart, suggestedEnd } = computeNextOrderSuggestedWindow(nextActiveOrderRecord, fallbackStart);
+            const planLabel = nextActiveOrderRecord.packagePrice
+                ? `${nextActiveOrderRecord.packagePrice.packagePlanDetails?.planName || nextActiveOrderRecord.packagePrice.packageName || ''}${nextActiveOrderRecord.packagePrice.packageDuration ? ` (${nextActiveOrderRecord.packagePrice.packageDuration})` : ''}`.trim()
+                : null;
+            nextActiveOrder = {
+                id: nextActiveOrderRecord.id,
+                invoiceId: nextActiveOrderRecord.invoiceId,
+                isPaid: nextActiveOrderRecord.isPaid,
+                packageName: planLabel,
+                currentPackageStart: nextActiveOrderRecord.packageStart,
+                currentPackageEnd: nextActiveOrderRecord.packageEnd,
+                suggestedStart,
+                suggestedEnd
+            };
+        }
+
         res.json({
             orderId: order.id,
             originalDeducted,
@@ -1437,7 +1616,149 @@ async function getCancelInvoicePreview(req, res, next) {
             usedDays,
             totalDays,
             suggestedDeduction,
-            suggestedRefund
+            suggestedRefund,
+            nextActiveOrder
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function updateOrderDates(req, res, next) {
+    const prisma = req.prisma;
+    const orderId = Number(req.params.orderId || req.body.orderId);
+    const { packageStart, packageEnd, syncSubscription = true } = req.body || {};
+
+    if (!orderId || isNaN(orderId)) {
+        return res.status(400).json({ error: 'Valid orderId is required' });
+    }
+
+    const parsedStart = parseOrderBoundaryDate(packageStart);
+    const parsedEnd = parseOrderBoundaryDate(packageEnd);
+    if (!parsedStart || !parsedEnd || parsedEnd <= parsedStart) {
+        return res.status(400).json({ error: 'Valid packageStart and packageEnd (end after start) are required' });
+    }
+
+    try {
+        const branchFilter = req.branchId ? { OR: [{ branchId: req.branchId }, { subBranchId: req.branchId }] } : {};
+        const order = await prisma.customerOrderManagement.findFirst({
+            where: {
+                id: orderId,
+                isDeleted: false,
+                customer: {
+                    ispId: req.ispId,
+                    ...branchFilter
+                }
+            },
+            include: {
+                customer: {
+                    include: {
+                        connectionUsers: { where: { isDeleted: false } }
+                    }
+                },
+                subscription: true,
+                packagePrice: {
+                    include: {
+                        packagePlanDetails: { select: { planName: true } }
+                    }
+                }
+            }
+        });
+
+        if (!order) return res.status(404).json({ error: 'Invoice not found or access denied' });
+        if (!order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED') {
+            return res.status(400).json({ error: 'Cannot adjust dates of a cancelled invoice' });
+        }
+
+        const result = await prisma.$transaction(async (tx) => {
+            const updatedOrder = await tx.customerOrderManagement.update({
+                where: { id: order.id },
+                data: {
+                    packageStart: parsedStart,
+                    packageEnd: parsedEnd
+                }
+            });
+
+            let updatedSubscription = null;
+            let syncedExpiry = null;
+            let planGroupName = order.packagePrice?.packagePlanDetails?.planName || null;
+
+            if (syncSubscription !== false) {
+                const [allSubs, activeOrders] = await Promise.all([
+                    tx.customerSubscription.findMany({
+                        where: { customerId: order.customerId },
+                        orderBy: [{ id: 'desc' }]
+                    }),
+                    tx.customerOrderManagement.findMany({
+                        where: { customerId: order.customerId, isActive: true, isDeleted: false },
+                        include: {
+                            packagePrice: {
+                                include: { packagePlanDetails: { select: { planName: true } } }
+                            }
+                        },
+                        orderBy: [{ id: 'desc' }]
+                    })
+                ]);
+
+                const latestPaidOrder = activeOrders.find(o => o.isPaid && o.packageEnd) || activeOrders[0] || updatedOrder;
+                const targetSub = (latestPaidOrder.subscriptionId ? allSubs.find(s => s.id === latestPaidOrder.subscriptionId) : null)
+                    || allSubs.find(s => s.isActive)
+                    || allSubs[0]
+                    || null;
+
+                if (targetSub) {
+                    const effectiveEnd = latestPaidOrder.id === order.id ? parsedEnd : (latestPaidOrder.packageEnd || parsedEnd);
+                    const effectiveStart = latestPaidOrder.id === order.id ? parsedStart : (latestPaidOrder.packageStart || parsedStart);
+                    updatedSubscription = await tx.customerSubscription.update({
+                        where: { id: targetSub.id },
+                        data: {
+                            planStart: effectiveStart,
+                            planEnd: effectiveEnd,
+                            isActive: true,
+                            ...(activeOrders.some(o => o.isPaid) ? { isTrial: false } : {})
+                        }
+                    });
+                    syncedExpiry = effectiveEnd;
+                    planGroupName = latestPaidOrder.packagePrice?.packagePlanDetails?.planName || planGroupName;
+
+                    const isNowExpired = new Date(effectiveEnd) <= new Date();
+                    await tx.customer.update({
+                        where: { id: order.customerId },
+                        data: {
+                            status: isNowExpired ? 'inactive' : 'active'
+                        }
+                    });
+                }
+            }
+
+            await logAudit(tx, req.user?.id, 'ORDER_DATES_UPDATED', {
+                orderId: order.id,
+                customerId: order.customerId,
+                previousStart: order.packageStart,
+                previousEnd: order.packageEnd,
+                newStart: parsedStart,
+                newEnd: parsedEnd,
+                syncedExpiry
+            }, req);
+
+            return { updatedOrder, updatedSubscription, syncedExpiry, planGroupName };
+        });
+
+        if (result.syncedExpiry && order.customer?.connectionUsers?.length) {
+            await syncRadiusExpirationAndDisconnect(
+                req.ispId,
+                order.customer.connectionUsers,
+                result.syncedExpiry,
+                'manual invoice date adjustment',
+                result.planGroupName || null
+            );
+        }
+
+        res.json({
+            success: true,
+            order: result.updatedOrder,
+            subscription: result.updatedSubscription,
+            syncedExpiry: result.syncedExpiry
         });
     } catch (err) {
         next(err);
@@ -4035,6 +4356,7 @@ module.exports = {
     updateCustomerDropWire,
     cancelInvoice,
     getCancelInvoicePreview,
+    updateOrderDates,
     applyDiscount,
     payOrder,
     syncOrderBilling,
