@@ -313,11 +313,19 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
     }
   }
 
-  // Fetch Nepurix catalog items for exact code/reference ID matching
+  // Fetch Nepurix catalog items (cached per ISP for 5 minutes to avoid repeated 300KB+ downloads in bulk pushes)
   let nepurixItems = [];
   if (service && service.code === SERVICE_CODES.NEPURIX && service.client?.item?.list) {
     try {
-      nepurixItems = await service.client.item.list().catch(() => []);
+      const cacheKey = String(ispId);
+      const cached = global.__nepurixItemsCache?.get(cacheKey);
+      if (cached && (Date.now() - cached.ts) < 5 * 60 * 1000) {
+        nepurixItems = cached.items;
+      } else {
+        nepurixItems = await service.client.item.list().catch(() => []);
+        if (!global.__nepurixItemsCache) global.__nepurixItemsCache = new Map();
+        global.__nepurixItemsCache.set(cacheKey, { ts: Date.now(), items: nepurixItems });
+      }
     } catch (e) {
       console.warn('[NEPURIX] Failed to fetch items list for matching:', e.message);
     }

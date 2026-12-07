@@ -285,7 +285,15 @@ class NepurixClient {
 
       const apiErr = NepurixClient.#pickApiError(res.data, res.status);
       if (res.status >= 200 && res.status < 300 && !apiErr) {
-        console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Data: ${JSON.stringify(res.data)}`);
+        const isBulkItemList = method === 'GET' && urlPath === '/api/v1/item';
+        if (isBulkItemList) {
+          const itemCount = Array.isArray(res.data?.Data) ? res.data.Data.length : (Array.isArray(res.data) ? res.data.length : 0);
+          console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Items: ${itemCount}`);
+        } else {
+          const rawJson = JSON.stringify(res.data);
+          const preview = rawJson.length > 2000 ? `${rawJson.slice(0, 2000)}... [truncated ${rawJson.length} chars]` : rawJson;
+          console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Data: ${preview}`);
+        }
         
         await prisma.serviceLog.create({
           data: {
@@ -296,7 +304,9 @@ class NepurixClient {
             message: `Status: ${res.status}`,
             data: {
               request: { data },
-              response: res.data
+              response: isBulkItemList
+                ? { cachedSummary: true, count: Array.isArray(res.data?.Data) ? res.data.Data.length : 0 }
+                : res.data
             }
           }
         }).catch(e => console.error('Failed to save service log', e));
