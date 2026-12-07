@@ -647,7 +647,7 @@ async function revalidateAccountingInvoices(req, res, next) {
     const { revalidateAccountingInvoice } = require('../services/accountingInvoice.service');
     const prisma = req.prisma;
     const ispId = Number(req.ispId);
-    const { apiPath, method = 'PUT', orderIds, orderId, accountingInvoiceId } = req.body || {};
+    const { apiPath, method = 'POST', orderIds, orderId, accountingInvoiceId } = req.body || {};
 
     const targets = [];
     if (Array.isArray(orderIds) && orderIds.length > 0) {
@@ -712,7 +712,7 @@ async function tempPushAllSyncedNepurixInvoices(req, res, next) {
 
     const src = { ...(req.query || {}), ...(req.body || {}) };
     const apiPath = String(src.apiPath || '/api/v1/update-sales-invoices').trim();
-    const method = String(src.method || 'PUT').trim().toUpperCase();
+    const method = String(src.method || 'POST').trim().toUpperCase();
     const dryRun = src.dryRun === true || String(src.dryRun || '').toLowerCase() === 'true';
     const verbose = src.verbose === true || String(src.verbose || '').toLowerCase() === 'true';
     const limit = src.limit ? Math.max(1, parseInt(src.limit, 10)) : undefined;

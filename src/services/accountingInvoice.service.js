@@ -140,6 +140,47 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
     });
   };
 
+  // Detect renewal orders so one-time setup charges (Drop Wire, Router, Service Charge, etc.) are never
+  // pushed on renewal invoices (matching getCustomerById / local invoice PDF behavior).
+  let isRenewalOrder = false;
+  if (!isTrial && order.customerId && pkgCharges.length > 0) {
+    const matchesRenewPricing = Boolean(
+      Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
+      Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
+      Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
+        Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+    );
+    if (matchesRenewPricing) {
+      isRenewalOrder = true;
+    } else {
+      const earlierNonZeroOrder = await prisma.customerOrderManagement.findFirst({
+        where: {
+          customerId: Number(order.customerId),
+          isDeleted: false,
+          isActive: true,
+          id: { lt: Number(order.id) },
+          totalAmount: { gt: 0 },
+          NOT: { paymentId: 'CANCELLED' }
+        },
+        select: { id: true }
+      }).catch(() => null);
+      if (earlierNonZeroOrder) isRenewalOrder = true;
+    }
+  }
+
+  const recurringPkgCharges = isRenewalOrder
+    ? pkgCharges.filter(c => c && c.isRenewal === true)
+    : pkgCharges;
+  const effectivePkgCharges = recurringPkgCharges.length > 0 ? recurringPkgCharges : pkgCharges;
+
+  const nonRecurringRefs = new Set(
+    pkgCharges.filter(c => c && c.isRenewal !== true && c.referenceId).map(c => String(c.referenceId).trim().toUpperCase())
+  );
+  const nonRecurringNames = new Set(
+    pkgCharges.filter(c => c && c.isRenewal !== true && c.name).map(c => String(c.name).split(' (')[0].trim().toLowerCase())
+  );
+  const { isDropWireCharge } = require('../utils/dropWireHelper');
+
   const realOrderItems = (Array.isArray(order.items) ? order.items : []).filter((it) => {
     if (!it) return false;
     const ref = String(it.referenceId || '').trim().toUpperCase();
@@ -151,6 +192,12 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
       (pkgNameCandidates.has(itemNameNorm) || (pkgRefId && ref === pkgRefId)) &&
       !matchesAnyPkgCharge(it);
     if (isPackageNameRow) return false;
+    if (isRenewalOrder && recurringPkgCharges.length > 0) {
+      const cleanNameLower = String(it.itemName || '').split(' (')[0].trim().toLowerCase();
+      if ((ref && nonRecurringRefs.has(ref)) || (cleanNameLower && nonRecurringNames.has(cleanNameLower)) || isDropWireCharge({ name: it.itemName, referenceId: it.referenceId })) {
+        return false;
+      }
+    }
     return true;
   });
 
@@ -159,7 +206,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
     charges = realOrderItems.map((it) => {
       const refKey = String(it.referenceId || '').trim().toUpperCase();
       const nameKey = String(it.itemName || '').split(' (')[0].trim().toUpperCase();
-      const matchedPkgCharge = pkgCharges.find((c) => {
+      const matchedPkgCharge = effectivePkgCharges.find((c) => {
         const cRef = String(c.referenceId || '').trim().toUpperCase();
         const cName = String(c.name || '').split(' (')[0].trim().toUpperCase();
         return (refKey && cRef === refKey) || (nameKey && cName === nameKey);
@@ -183,8 +230,8 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
         _fromOrderItem: true
       };
     });
-  } else if (pkgCharges.length > 0) {
-    charges = pkgCharges;
+  } else if (effectivePkgCharges.length > 0) {
+    charges = effectivePkgCharges;
   }
 
   // If we still have no charges, create the standard ones based on plan/package name
@@ -707,7 +754,7 @@ async function fetchAccountingInvoices(prisma, ispId, orders, { liveRefresh = fa
   return new Map(pairs);
 }
 
-async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, accountingInvoiceId = null, apiPath = '', method = 'PUT' } = {}) {
+async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, accountingInvoiceId = null, apiPath = '', method = 'POST' } = {}) {
   const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
   await ensureFinanceSchemaOnce(prisma);
 
@@ -752,7 +799,7 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
     throw new Error('No active accounting service is enabled for this ISP');
   }
 
-  const normalizedMethod = String(method || 'PUT').trim().toUpperCase();
+  const normalizedMethod = String(method || 'POST').trim().toUpperCase();
   const rawTemplate = String(apiPath || '').trim() || '/api/v1/update-sales-invoices';
   const resolvedEndpoint = rawTemplate
     .replace(/\{id\}/gi, encodeURIComponent(targetAccountingId))
