@@ -572,8 +572,15 @@ async function listSyncedAccountingInvoices(req, res, next) {
 
     const where = {
       isDeleted: false,
-      accountingInvoiceId: { not: null },
-      customer: { ispId }
+      customer: { ispId },
+      AND: [
+        { accountingInvoiceId: { not: null } },
+        { NOT: { accountingInvoiceId: '' } },
+        { NOT: { accountingInvoiceId: 'null' } },
+        { NOT: { accountingInvoiceId: 'undefined' } },
+        { NOT: { accountingInvoiceId: '0' } },
+        { OR: [{ accountingProvider: null }, { accountingProvider: 'NEPURIX' }] }
+      ]
     };
 
     if (startDate || endDate) {
@@ -722,8 +729,14 @@ async function tempPushAllSyncedNepurixInvoices(req, res, next) {
       where: {
         isDeleted: false,
         customer: { ispId },
-        accountingInvoiceId: { not: null },
-        NOT: [{ accountingInvoiceId: '' }, { accountingProvider: 'TSHUL' }]
+        AND: [
+          { accountingInvoiceId: { not: null } },
+          { NOT: { accountingInvoiceId: '' } },
+          { NOT: { accountingInvoiceId: 'null' } },
+          { NOT: { accountingInvoiceId: 'undefined' } },
+          { NOT: { accountingInvoiceId: '0' } },
+          { OR: [{ accountingProvider: null }, { accountingProvider: 'NEPURIX' }] }
+        ]
       },
       select: {
         id: true,
