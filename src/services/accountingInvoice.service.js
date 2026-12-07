@@ -118,13 +118,14 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
     const cleaned = String(name || '').trim().toLowerCase();
     return cleaned === 'taxes & vat' || cleaned === 'tax & vat' || cleaned === 'vat' || cleaned === 'tax' || cleaned === 'taxes' || /^taxes\s*&\s*vat/i.test(cleaned);
   };
+  const normPkgText = (v = '') => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const pkgNameCandidates = new Set(
     [
       order.packagePrice?.packageName,
       order.packagePrice?.packagePlanDetails?.planName,
       order.package
     ]
-      .map(v => String(v || '').trim().toLowerCase())
+      .map(v => normPkgText(v))
       .filter(Boolean)
   );
   const pkgRefId = String(order.packagePrice?.referenceId || '').trim().toUpperCase();
@@ -145,9 +146,9 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
     if (ref === 'DISCOUNT' || number(it.itemPrice) < 0) return false;
     if (isTaxLine(it.itemName)) return false;
     // Skip legacy single-line order items that just store the package name instead of add-on charge items
-    const itemNameLower = String(it.itemName || '').trim().toLowerCase();
+    const itemNameNorm = normPkgText(it.itemName);
     const isPackageNameRow =
-      (pkgNameCandidates.has(itemNameLower) || (pkgRefId && ref === pkgRefId)) &&
+      (pkgNameCandidates.has(itemNameNorm) || (pkgRefId && ref === pkgRefId)) &&
       !matchesAnyPkgCharge(it);
     if (isPackageNameRow) return false;
     return true;
