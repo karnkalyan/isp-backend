@@ -696,6 +696,100 @@ async function revalidateAccountingInvoices(req, res, next) {
   }
 }
 
+/**
+ * Temporary route handler: finds all already-synced Nepurix invoices
+ * (accountingInvoiceId != null/empty) and pushes updated sales payload
+ * to /api/v1/update-sales-invoices without altering local invoice records.
+ */
+async function tempPushAllSyncedNepurixInvoices(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only system administrators can run bulk Nepurix update push.' });
+    }
+    const { revalidateAccountingInvoice } = require('../services/accountingInvoice.service');
+    const prisma = req.prisma;
+    const ispId = Number(req.ispId);
+
+    const src = { ...(req.query || {}), ...(req.body || {}) };
+    const apiPath = String(src.apiPath || '/api/v1/update-sales-invoices').trim();
+    const method = String(src.method || 'PUT').trim().toUpperCase();
+    const dryRun = src.dryRun === true || String(src.dryRun || '').toLowerCase() === 'true';
+    const verbose = src.verbose === true || String(src.verbose || '').toLowerCase() === 'true';
+    const limit = src.limit ? Math.max(1, parseInt(src.limit, 10)) : undefined;
+    const offset = src.offset ? Math.max(0, parseInt(src.offset, 10)) : 0;
+
+    const syncedOrders = await prisma.customerOrderManagement.findMany({
+      where: {
+        isDeleted: false,
+        customer: { ispId },
+        accountingInvoiceId: { not: null },
+        NOT: [{ accountingInvoiceId: '' }, { accountingProvider: 'TSHUL' }]
+      },
+      select: {
+        id: true,
+        invoiceId: true,
+        accountingInvoiceId: true,
+        accountingProvider: true
+      },
+      orderBy: { id: 'asc' },
+      ...(offset ? { skip: offset } : {}),
+      ...(limit ? { take: limit } : {})
+    });
+
+    if (dryRun) {
+      return res.json({
+        success: true,
+        dryRun: true,
+        total: syncedOrders.length,
+        orders: syncedOrders
+      });
+    }
+
+    const results = [];
+    let succeeded = 0;
+    let failed = 0;
+
+    for (const row of syncedOrders) {
+      try {
+        const result = await revalidateAccountingInvoice(prisma, ispId, {
+          orderId: row.id,
+          accountingInvoiceId: row.accountingInvoiceId,
+          apiPath,
+          method
+        });
+        succeeded += 1;
+        results.push({
+          orderId: result.orderId,
+          invoiceId: result.invoiceId,
+          accountingInvoiceId: result.accountingInvoiceId,
+          success: true,
+          ...(verbose ? { payload: result.payload, response: result.response } : {})
+        });
+      } catch (err) {
+        failed += 1;
+        results.push({
+          orderId: row.id,
+          invoiceId: row.invoiceId || `INV-${row.id}`,
+          accountingInvoiceId: row.accountingInvoiceId,
+          success: false,
+          error: err.message || 'Failed to push update'
+        });
+      }
+    }
+
+    return res.json({
+      success: failed === 0,
+      endpoint: `${method} ${apiPath}`,
+      total: syncedOrders.length,
+      succeeded,
+      failed,
+      results
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   truncateDatabase,
   downloadBackup,
@@ -706,5 +800,6 @@ module.exports = {
   downloadLocalBackup,
   deleteLocalBackup,
   listSyncedAccountingInvoices,
-  revalidateAccountingInvoices
+  revalidateAccountingInvoices,
+  tempPushAllSyncedNepurixInvoices
 };
