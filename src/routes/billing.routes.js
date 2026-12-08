@@ -63,7 +63,7 @@ module.exports = (prisma) => {
     router.post('/pay', checkPermission('billing_update'), payOrder);
     router.post('/pay-order/:orderId', checkPermission('billing_update'), payOrder);
     router.get('/orders/:orderId/cancel-preview', checkAnyPermission(['billing_update', 'finance_cancel_invoice', 'sub_revert_cancel_invoice']), getCancelInvoicePreview);
-    router.put('/orders/:orderId/dates', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'finance_cancel_invoice', 'sub_set_expiry_date', 'customer_update']), updateOrderDates);
+    router.put('/orders/:orderId/dates', checkAnyPermission(['sub_adjust_order_dates']), updateOrderDates);
     router.post('/orders/:orderId/sync-billing', checkAnyPermission(['billing_update', 'sub_renew', 'customer_update']), syncOrderBilling);
     router.post('/create-custom-invoice', checkPermission('billing_create'), createCustomInvoice);
     router.post('/update-payment-mode', checkPermission('billing_update'), updatePaymentMode);
