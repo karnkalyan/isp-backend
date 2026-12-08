@@ -6612,10 +6612,26 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
 
       // Sort radacct newest-first to resolve secondary valid MAC if matched session has a numeric VLAN ID (e.g. "208")
       const sortedRadAcct = [...(Array.isArray(radAcct) ? radAcct : [])].sort((a, b) => {
-        const aTime = new Date(a.acctupdatetime || a.acctUpdateTime || a.acctstarttime || a.acctStartTime || 0).getTime();
-        const bTime = new Date(b.acctupdatetime || b.acctUpdateTime || b.acctstarttime || b.acctStartTime || 0).getTime();
-        return bTime - aTime;
+        const aTime = Math.max(getSessionStartMs(a), getSessionLatestActivityMs(a));
+        const bTime = Math.max(getSessionStartMs(b), getSessionLatestActivityMs(b));
+        if (bTime !== aTime) return bTime - aTime;
+        return (Number(b?.radacctid ?? b?.id ?? 0) || 0) - (Number(a?.radacctid ?? a?.id ?? 0) || 0);
       });
+      const closedInfo = getLatestClosedSessionInfo(sortedRadAcct);
+      const liveSessionsList = await withTimeout(getCachedActiveRadiusSessions(req.ispId, client).catch(() => []), 1500, []);
+      const targetLower = String(username || '').trim().toLowerCase();
+      const matchedLive = Array.isArray(liveSessionsList) && liveSessionsList.some(s => {
+        const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
+        return sUser === targetLower && !isStaleDisconnectedSession(s) && !isSessionSupersededByClosedRow(s, closedInfo);
+      });
+      const sessionInfoStop = sessionInfo?.acctstoptime ?? sessionInfo?.acctStopTime ?? sessionInfo?.stop_time;
+      const isLiveSessionValid = Boolean(
+        sessionInfo?.online &&
+        (!sessionInfoStop || sessionInfoStop === '0000-00-00 00:00:00') &&
+        !isStaleDisconnectedSession(sessionInfo) &&
+        !isSessionSupersededByClosedRow(sessionInfo, closedInfo) &&
+        (matchedLive || !Array.isArray(liveSessionsList) || liveSessionsList.length === 0 || (Date.now() - Math.max(getSessionStartMs(sessionInfo), getSessionLatestActivityMs(sessionInfo)) <= 2 * 60 * 1000))
+      );
       const latestValidRadacctMac = (() => {
         for (const s of sortedRadAcct) {
           const candidate = findMacAddress(
@@ -6667,7 +6683,7 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
         const mac = findMacAddress(
           matchedSession?.callingstationid || matchedSession?.callingStationId,
           eui64ToMac(matchedSession?.framedinterfaceid || matchedSession?.framedInterfaceId),
-          sessionInfo?.online ? sessionInfo?.mac : null,
+          isLiveSessionValid ? sessionInfo?.mac : null,
           latestValidRadacctMac,
           log.callingstationid || log.callingStationId,
           log.mac,
@@ -6742,31 +6758,43 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       allLogs.push(...enriched);
 
       if (enriched.length === 0 && Array.isArray(radAcct) && radAcct.length > 0) {
-        allLogs.push(...sortedRadAcct.map((session) => ({
-          id: session.radacctid || session.id || `acct-${username}-${session.acctsessionid || Math.random()}`,
-          date: session.acctstarttime || session.acctupdatetime || session.acctstoptime || null,
-          username,
-          password: 'N/A',
-          mac: findMacAddress(
-            session.callingstationid || session.callingStationId,
-            eui64ToMac(session.framedinterfaceid || session.framedInterfaceId),
-            latestValidRadacctMac,
-            deviceMac
-          ),
-          calledId: session.calledstationid || 'N/A',
-          framedIp: session.framedipaddress || 'N/A',
-          nasIp: session.nasipaddress || 'N/A',
-          nasPort: session.nasportid || 'N/A',
-          reply: 'Accounting',
-          reason: session.acctterminatecause || (session.acctstoptime ? 'Session stopped' : 'Session active'),
-          boundMac,
-          groups,
-          simultaneousUse: simultaneousUseCheck?.value || null
-        })));
+        allLogs.push(...sortedRadAcct.slice(0, 20).map((session) => {
+          const stopTime = session.acctstoptime ?? session.acctStopTime;
+          const isClosed = Boolean(stopTime && stopTime !== '0000-00-00 00:00:00');
+          const isSuperseded = !isClosed && (
+            isSessionSupersededByClosedRow(session, closedInfo) ||
+            isStaleDisconnectedSession(session) ||
+            (Array.isArray(liveSessionsList) && liveSessionsList.length > 0 && !matchedLive && (Date.now() - Math.max(getSessionStartMs(session), getSessionLatestActivityMs(session)) > 2 * 60 * 1000))
+          );
+          const stopLabel = isClosed ? ` (${new Date(stopTime).toLocaleString()})` : '';
+          return {
+            id: session.radacctid || session.id || `acct-${username}-${session.acctsessionid || Math.random()}`,
+            date: session.acctstoptime || session.acctstarttime || session.acctupdatetime || null,
+            username,
+            password: 'N/A',
+            mac: findMacAddress(
+              session.callingstationid || session.callingStationId,
+              eui64ToMac(session.framedinterfaceid || session.framedInterfaceId),
+              latestValidRadacctMac,
+              deviceMac
+            ),
+            calledId: session.calledstationid || 'N/A',
+            framedIp: session.framedipaddress || 'N/A',
+            nasIp: session.nasipaddress || 'N/A',
+            nasPort: session.nasportid || 'N/A',
+            reply: isClosed ? 'Session Ended' : (isSuperseded ? 'Stale Session (Offline)' : 'Accounting (Active)'),
+            reason: isClosed
+              ? `Disconnected: ${session.acctterminatecause || 'Session stopped'}${stopLabel}`
+              : (isSuperseded ? 'Orphan/stale session superseded by newer session (Offline)' : 'Session active'),
+            boundMac,
+            groups,
+            simultaneousUse: simultaneousUseCheck?.value || null
+          };
+        }));
       }
 
       if (enriched.length === 0 && (!Array.isArray(radAcct) || radAcct.length === 0)) {
-        const liveSession = sessionInfo?.online ? sessionInfo : null;
+        const liveSession = isLiveSessionValid ? sessionInfo : null;
         if (liveSession) {
           allLogs.push({
             id: `live-${liveSession.session_id || user.id}`,
