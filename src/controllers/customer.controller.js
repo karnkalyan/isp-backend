@@ -2215,6 +2215,61 @@ function markSessionDisconnected(sessionId) {
   STALE_DISCONNECTED_SESSIONS.set(id, Date.now() + STALE_SESSION_TTL_MS);
 }
 
+function getSessionLatestActivityMs(session) {
+  const candidates = [
+    session?.acctupdatetime,
+    session?.acctUpdateTime,
+    session?.acctstarttime,
+    session?.acctStartTime,
+    session?.started_at
+  ];
+  for (const val of candidates) {
+    if (!val) continue;
+    const ms = new Date(val).getTime();
+    if (!Number.isNaN(ms) && ms > 0) return ms;
+  }
+  return 0;
+}
+
+function getSessionStartMs(session) {
+  const raw = session?.acctstarttime ?? session?.acctStartTime ?? session?.started_at;
+  if (!raw) return 0;
+  const ms = new Date(raw).getTime();
+  return !Number.isNaN(ms) && ms > 0 ? ms : 0;
+}
+
+function getLatestClosedSessionInfo(radacctRows) {
+  if (!Array.isArray(radacctRows) || radacctRows.length === 0) {
+    return { latestClosedStartMs: 0, latestClosedId: 0 };
+  }
+  let latestClosedStartMs = 0;
+  let latestClosedId = 0;
+  for (const row of radacctRows) {
+    const stopTime = row?.acctstoptime ?? row?.acctStopTime;
+    const isClosed = Boolean(stopTime && stopTime !== '0000-00-00 00:00:00');
+    if (!isClosed) continue;
+    const startMs = getSessionStartMs(row);
+    const idNum = Number(row?.radacctid ?? row?.id ?? 0) || 0;
+    if (startMs > latestClosedStartMs) latestClosedStartMs = startMs;
+    if (idNum > latestClosedId) latestClosedId = idNum;
+  }
+  return { latestClosedStartMs, latestClosedId };
+}
+
+function isSessionSupersededByClosedRow(session, closedInfo) {
+  if (!session || !closedInfo) return false;
+  const { latestClosedStartMs, latestClosedId } = closedInfo;
+  const sessionStartMs = getSessionStartMs(session);
+  const sessionId = Number(session?.radacctid ?? session?.id ?? 0) || 0;
+  if (latestClosedStartMs > 0 && sessionStartMs > 0 && sessionStartMs < latestClosedStartMs) {
+    return true;
+  }
+  if (latestClosedId > 0 && sessionId > 0 && sessionId < latestClosedId) {
+    return true;
+  }
+  return false;
+}
+
 function isStaleDisconnectedSession(session) {
   const sid = String(session?.acctsessionid || session?.acctSessionId || session?.session_id || session?.sessionId || '').trim();
   if (!sid) return false;
@@ -2363,31 +2418,45 @@ async function getRealtimeNetworkStatus(prisma, customer) {
             withTimeout(radiusClient.getRadacctByUsername(username).catch(() => []), 1200, []),
             withTimeout(radiusClient.getRadpostauthByUsername(username).catch(() => []), 1200, [])
           ]);
+          const sortedSessions = Array.isArray(sessions)
+            ? [...sessions].sort((a, b) => {
+                const timeA = getSessionStartMs(a);
+                const timeB = getSessionStartMs(b);
+                if (timeB !== timeA) return timeB - timeA;
+                return (Number(b?.radacctid ?? b?.id ?? 0) || 0) - (Number(a?.radacctid ?? a?.id ?? 0) || 0);
+              })
+            : [];
+          const closedInfo = getLatestClosedSessionInfo(sortedSessions);
+
           const matchedLiveSession = Array.isArray(activeSessionsList)
             ? activeSessionsList.find(s => {
                 const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
                 const stopTime = s?.acctstoptime ?? s?.acctStopTime;
-                return usernameSet.has(sUser) && (!stopTime || stopTime === '0000-00-00 00:00:00');
+                return usernameSet.has(sUser)
+                  && (!stopTime || stopTime === '0000-00-00 00:00:00')
+                  && !isStaleDisconnectedSession(s)
+                  && !isSessionSupersededByClosedRow(s, closedInfo);
               })
             : null;
-          const hasAccessAccept = Array.isArray(postAuthLogs) && postAuthLogs.some(
-            log => String(log.reply || '').trim().toLowerCase() === 'access-accept'
-          );
-          const activeRadacctSession = Array.isArray(sessions) ? sessions.find(session => {
+          const activeRadacctSession = sortedSessions.find(session => {
             const stopTime = session.acctstoptime ?? session.acctStopTime;
-            return (!stopTime || stopTime === '0000-00-00 00:00:00') && !isStaleDisconnectedSession(session);
-          }) : null;
+            if (stopTime && stopTime !== '0000-00-00 00:00:00') return false;
+            if (isStaleDisconnectedSession(session)) return false;
+            if (isSessionSupersededByClosedRow(session, closedInfo)) return false;
+            if (Array.isArray(activeSessionsList) && activeSessionsList.length > 0 && !matchedLiveSession) {
+              const startMs = getSessionStartMs(session);
+              const activityMs = getSessionLatestActivityMs(session);
+              const newestActivity = Math.max(startMs, activityMs);
+              if (!newestActivity || (Date.now() - newestActivity > 2 * 60 * 1000)) {
+                return false;
+              }
+            }
+            return true;
+          }) || null;
           const activeSession = matchedLiveSession || activeRadacctSession;
-          const isRadiusOnline = Boolean(activeSession) || (Array.isArray(sessions) && sessions.length === 0 && hasAccessAccept);
+          const isRadiusOnline = Boolean(activeSession);
           radiusStatus = isRadiusOnline ? 'online' : 'offline';
 
-          const sortedSessions = Array.isArray(sessions)
-            ? [...sessions].sort((a, b) => {
-                const timeA = a.acctstarttime ? new Date(a.acctstarttime).getTime() : 0;
-                const timeB = b.acctstarttime ? new Date(b.acctstarttime).getTime() : 0;
-                return timeB - timeA;
-              })
-            : [];
           const latestSession = sortedSessions[0] || null;
           const targetSession = activeSession || latestSession;
 
@@ -3059,6 +3128,9 @@ async function listCustomers(req, res, next) {
     if (search && String(search).trim()) {
       const q = String(search).trim();
       const parts = q.split(/\s+/);
+      const cleanedMacHex = q.replace(/[^0-9A-Fa-f]/g, '').toLowerCase();
+      const looksLikeMac = q.includes(':') || q.includes('-') || (/^[0-9a-f]{4,}$/i.test(cleanedMacHex) && cleanedMacHex.length <= 12);
+
       const orList = [
         { lead: { firstName: { contains: q } } },
         { lead: { lastName: { contains: q } } },
@@ -3069,8 +3141,68 @@ async function listCustomers(req, res, next) {
         { connectionUsers: { some: { username: { contains: q }, isDeleted: false } } },
         { customerUniqueId: { contains: q } },
         { idNumber: { contains: q } },
-        { panNo: { contains: q } }
+        { panNo: { contains: q } },
+        { devices: { some: { macAddress: { contains: q } } } },
+        { devices: { some: { serialNumber: { contains: q } } } },
+        { devices: { some: { ponSerial: { contains: q } } } }
       ];
+
+      if (looksLikeMac && cleanedMacHex.length >= 4) {
+        const colonGrouped = cleanedMacHex.match(/.{1,2}/g)?.join(':') || '';
+        const dashGrouped = cleanedMacHex.match(/.{1,2}/g)?.join('-') || '';
+        if (colonGrouped && colonGrouped.toLowerCase() !== q.toLowerCase()) {
+          orList.push({ devices: { some: { macAddress: { contains: colonGrouped.toUpperCase() } } } });
+        }
+        if (dashGrouped && dashGrouped.toLowerCase() !== q.toLowerCase()) {
+          orList.push({ devices: { some: { macAddress: { contains: dashGrouped.toUpperCase() } } } });
+        }
+
+        try {
+          const acsMacRows = await req.prisma.tr069Device.findMany({
+            where: {
+              ispId: req.ispId,
+              isDeleted: false,
+              macAddress: { not: null }
+            },
+            select: { leadId: true, serialNumber: true, macAddress: true }
+          });
+          const matchedLeadIds = [];
+          const matchedSerials = [];
+          for (const row of acsMacRows) {
+            const norm = String(row.macAddress || '').replace(/[^0-9A-Fa-f]/g, '').toLowerCase();
+            if (norm && norm.includes(cleanedMacHex)) {
+              if (row.leadId) matchedLeadIds.push(row.leadId);
+              if (row.serialNumber) matchedSerials.push(row.serialNumber);
+            }
+          }
+          if (matchedLeadIds.length > 0) orList.push({ leadId: { in: matchedLeadIds } });
+          if (matchedSerials.length > 0) orList.push({ devices: { some: { serialNumber: { in: matchedSerials } } } });
+        } catch (_) {}
+
+        try {
+          const liveSessions = await getCachedActiveRadiusSessions(req.ispId);
+          const matchedUsernames = [];
+          for (const s of (Array.isArray(liveSessions) ? liveSessions : [])) {
+            const macCandidate = findMacAddress(
+              s?.callingstationid || s?.callingStationId || s?.mac,
+              eui64ToMac(s?.framedinterfaceid || s?.framedInterfaceId)
+            );
+            const norm = String(macCandidate || '').replace(/[^0-9A-Fa-f]/g, '').toLowerCase();
+            if (norm && norm !== 'n/a' && norm.includes(cleanedMacHex)) {
+              const uname = String(s?.username || s?.UserName || '').trim();
+              if (uname) matchedUsernames.push(uname);
+            }
+          }
+          if (matchedUsernames.length > 0) {
+            orList.push({
+              connectionUsers: {
+                some: { username: { in: Array.from(new Set(matchedUsernames)) }, isDeleted: false }
+              }
+            });
+          }
+        } catch (_) {}
+      }
+
       if (parts.length > 1) {
         orList.push({
           AND: [
@@ -3328,15 +3460,29 @@ async function listCustomers(req, res, next) {
       where.AND = andConditions;
     }
     let activeUsernameSet = prefetchedActiveUsernameSet || new Set();
-    if (!prefetchedActiveUsernameSet && !shouldSkipSessions) {
+    const activeMacByUsername = new Map();
+    if (!shouldSkipSessions) {
       try {
         const sessions = await getCachedActiveRadiusSessions(req.ispId);
         const active = Array.isArray(sessions)
           ? sessions.filter(s => !s?.acctstoptime || s.acctstoptime === '0000-00-00 00:00:00')
           : [];
-        activeUsernameSet = new Set(
-          active.map(s => String(s?.username || s?.UserName || '').trim().toLowerCase()).filter(Boolean)
-        );
+        if (!prefetchedActiveUsernameSet) {
+          activeUsernameSet = new Set(
+            active.map(s => String(s?.username || s?.UserName || '').trim().toLowerCase()).filter(Boolean)
+          );
+        }
+        for (const s of active) {
+          const uname = String(s?.username || s?.UserName || '').trim().toLowerCase();
+          if (!uname || activeMacByUsername.has(uname)) continue;
+          const resolvedMac = findMacAddress(
+            s?.callingstationid || s?.callingStationId || s?.mac,
+            eui64ToMac(s?.framedinterfaceid || s?.framedInterfaceId)
+          );
+          if (resolvedMac && resolvedMac !== 'N/A') {
+            activeMacByUsername.set(uname, resolvedMac);
+          }
+        }
       } catch (_) {}
     }
 
@@ -3411,8 +3557,9 @@ async function listCustomers(req, res, next) {
     });
     const portalUserMap = new Map(portalUsers.map(user => [user.customerId, user]));
 
-    // Batch-lookup TR-069 / ACS & OLT ONT status + RX/TX power for the current page's customers/devices
+    // Batch-lookup TR-069 / ACS & OLT ONT status + RX/TX power + MAC for the current page's customers/devices
     const pageCustomerIds = customers.map(c => c.id);
+    const pageLeadIds = Array.from(new Set(customers.map(c => c.leadId).filter(Boolean)));
     const pageSerials = Array.from(new Set(
       customers.flatMap(c => (c.devices || []).flatMap(d => [
         String(d?.serialNumber || '').trim(),
@@ -3421,11 +3568,16 @@ async function listCustomers(req, res, next) {
     ));
     const tr069StatusBySerial = new Map();
     const tr069PowerBySerial = new Map();
-    if (pageSerials.length > 0 && req.prisma.tr069Device) {
+    const tr069MacBySerial = new Map();
+    const tr069MacByLeadId = new Map();
+    if ((pageSerials.length > 0 || pageLeadIds.length > 0) && req.prisma.tr069Device) {
       try {
+        const trOr = [];
+        if (pageSerials.length > 0) trOr.push({ serialNumber: { in: pageSerials } });
+        if (pageLeadIds.length > 0) trOr.push({ leadId: { in: pageLeadIds } });
         const acsRows = await req.prisma.tr069Device.findMany({
-          where: { serialNumber: { in: pageSerials }, isDeleted: false },
-          select: { serialNumber: true, status: true, lastContact: true, rxPower: true }
+          where: { isDeleted: false, OR: trOr },
+          select: { leadId: true, serialNumber: true, status: true, lastContact: true, rxPower: true, macAddress: true }
         });
         const fiveMinAgo = Date.now() - 5 * 60 * 1000;
         for (const row of acsRows) {
@@ -3433,9 +3585,14 @@ async function listCustomers(req, res, next) {
           const isOnline =
             String(row.status || '').toLowerCase() === 'online' ||
             (row.lastContact && new Date(row.lastContact).getTime() > fiveMinAgo);
-          tr069StatusBySerial.set(snKey, isOnline ? 'online' : 'offline');
-          if (row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower))) {
+          if (snKey) tr069StatusBySerial.set(snKey, isOnline ? 'online' : 'offline');
+          if (snKey && row.rxPower !== null && row.rxPower !== undefined && Number.isFinite(Number(row.rxPower))) {
             tr069PowerBySerial.set(snKey, Number(row.rxPower));
+          }
+          const mac = findMacAddress(row.macAddress);
+          if (mac && mac !== 'N/A') {
+            if (snKey && !tr069MacBySerial.has(snKey)) tr069MacBySerial.set(snKey, mac);
+            if (row.leadId && !tr069MacByLeadId.has(row.leadId)) tr069MacByLeadId.set(row.leadId, mac);
           }
         }
       } catch (_) {}
@@ -3499,9 +3656,22 @@ async function listCustomers(req, res, next) {
       const resolvedOrg = c.subBranch?.parent || c.branch?.parent || c.branch || null;
       const constructedAddress = [c.lead?.street, meta?.city, c.lead?.district, c.lead?.province].filter(Boolean).join(', ');
       const resolvedAddress = c.lead?.address || constructedAddress || null;
+      const sessionMac = (c.connectionUsers || [])
+        .map(cu => activeMacByUsername.get(String(cu.username || '').trim().toLowerCase()))
+        .find(Boolean) || null;
+      const deviceMacRaw = (c.devices || [])
+        .map(d => findMacAddress(d?.macAddress))
+        .find(m => m && m !== 'N/A') || null;
+      const acsMac = validDeviceSerials.map(s => tr069MacBySerial.get(s.toLowerCase())).find(Boolean)
+        || (c.leadId ? tr069MacByLeadId.get(c.leadId) : null)
+        || null;
+      const resolvedMacAddress = sessionMac || deviceMacRaw || acsMac || null;
+
       return {
         ...c,
         radiusRealtimeStatus: (c.connectionUsers && c.connectionUsers.length > 0) ? (isRadiusOnline ? 'online' : 'offline') : 'N/A',
+        macAddress: resolvedMacAddress,
+        radiusMacAddress: sessionMac,
         ontRealtimeStatus,
         rxPower,
         txPower,
@@ -7419,12 +7589,47 @@ async function getSessionInfoForUser(req, res, next) {
   const username = req.params.username;
   try {
     const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
-    const result = await client.getSessionInfo(username);
-    if (result?.online && isStaleDisconnectedSession(result)) {
-      return res.json({ success: true, online: false, username, staleCleared: true });
+    const [result, radacctRows, liveSessionsList] = await Promise.all([
+      client.getSessionInfo(username),
+      withTimeout(client.getRadacctByUsername(username, 30).catch(() => []), 2000, []),
+      withTimeout(getCachedActiveRadiusSessions(req.ispId, client).catch(() => []), 1500, [])
+    ]);
+
+    const sortedRadacct = Array.isArray(radacctRows)
+      ? [...radacctRows].sort((a, b) => {
+          const tb = getSessionStartMs(b);
+          const ta = getSessionStartMs(a);
+          if (tb !== ta) return tb - ta;
+          return (Number(b?.radacctid ?? b?.id ?? 0) || 0) - (Number(a?.radacctid ?? a?.id ?? 0) || 0);
+        })
+      : [];
+    const closedInfo = getLatestClosedSessionInfo(sortedRadacct);
+    const targetLower = String(username || '').trim().toLowerCase();
+    const matchedInLiveCache = Array.isArray(liveSessionsList) && liveSessionsList.some(s => {
+      const sUser = String(s?.username || s?.UserName || s?.userName || '').trim().toLowerCase();
+      return sUser === targetLower && !isStaleDisconnectedSession(s) && !isSessionSupersededByClosedRow(s, closedInfo);
+    });
+
+    const isValidLiveSession = (s) => {
+      if (!s) return false;
+      const stopTime = s.acctstoptime ?? s.acctStopTime ?? s.stop_time;
+      if (stopTime && stopTime !== '0000-00-00 00:00:00') return false;
+      if (isStaleDisconnectedSession(s)) return false;
+      if (isSessionSupersededByClosedRow(s, closedInfo)) return false;
+      if (Array.isArray(liveSessionsList) && liveSessionsList.length > 0 && !matchedInLiveCache) {
+        const activityMs = Math.max(getSessionStartMs(s), getSessionLatestActivityMs(s));
+        if (!activityMs || (Date.now() - activityMs > 2 * 60 * 1000)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (result?.online && !isValidLiveSession(result)) {
+      return res.json({ success: true, online: false, username, sessions: [], staleCleared: true });
     }
     if (result && Array.isArray(result.sessions)) {
-      const filtered = result.sessions.filter(s => !isStaleDisconnectedSession(s));
+      const filtered = result.sessions.filter(isValidLiveSession);
       return res.json({ ...result, sessions: filtered, online: filtered.length > 0 });
     }
     return res.json(result);
@@ -8069,6 +8274,205 @@ async function checkUsernameAvailability(req, res, next) {
   }
 }
 
+let customerNotesSchemaEnsured = false;
+async function ensureCustomerNotesTable(prisma) {
+  if (customerNotesSchemaEnsured) return;
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS customer_notes (
+        id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        customerId INT NOT NULL,
+        title VARCHAR(255) NULL,
+        content TEXT NOT NULL,
+        color VARCHAR(32) NOT NULL DEFAULT 'yellow',
+        isPinned BOOLEAN NOT NULL DEFAULT FALSE,
+        createdById INT NULL,
+        createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        updatedAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        INDEX idx_customer_notes_lookup (customerId, isPinned, updatedAt)
+      )
+    `);
+    customerNotesSchemaEnsured = true;
+  } catch (err) {
+    console.warn('[ensureCustomerNotesTable] warning:', err.message);
+  }
+}
+
+async function listCustomerNotes(req, res, next) {
+  const customerId = Number(req.params.id);
+  if (isNaN(customerId)) return res.status(400).json({ error: 'Invalid customer ID' });
+  try {
+    await ensureCustomerNotesTable(req.prisma);
+    const customer = await req.prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: false },
+      select: { id: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const rows = await req.prisma.$queryRawUnsafe(`
+      SELECT n.id, n.customerId, n.title, n.content, n.color, n.isPinned, n.createdById,
+             n.createdAt, n.updatedAt, u.name AS createdByName, u.email AS createdByEmail
+      FROM customer_notes n
+      LEFT JOIN User u ON u.id = n.createdById
+      WHERE n.customerId = ?
+      ORDER BY n.isPinned DESC, n.updatedAt DESC, n.id DESC
+    `, customerId);
+
+    const data = (Array.isArray(rows) ? rows : []).map(r => ({
+      ...r,
+      id: Number(r.id),
+      customerId: Number(r.customerId),
+      createdById: r.createdById !== null && r.createdById !== undefined ? Number(r.createdById) : null,
+      isPinned: Boolean(r.isPinned),
+      createdBy: r.createdById ? { id: Number(r.createdById), name: r.createdByName || null, email: r.createdByEmail || null } : null
+    }));
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function createCustomerNote(req, res, next) {
+  const customerId = Number(req.params.id);
+  const { title = null, content, color = 'yellow', isPinned = false } = req.body || {};
+  if (isNaN(customerId)) return res.status(400).json({ error: 'Invalid customer ID' });
+  if (!content || !String(content).trim()) {
+    return res.status(400).json({ error: 'Note content is required' });
+  }
+  try {
+    await ensureCustomerNotesTable(req.prisma);
+    const customer = await req.prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: false },
+      select: { id: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const allowedColors = new Set(['yellow', 'amber', 'blue', 'green', 'pink', 'purple']);
+    const safeColor = allowedColors.has(String(color || '').toLowerCase()) ? String(color).toLowerCase() : 'yellow';
+    const cleanTitle = title && String(title).trim() ? String(title).trim().slice(0, 255) : null;
+    const cleanContent = String(content).trim();
+    const createdById = req.user?.id ? Number(req.user.id) : null;
+
+    await req.prisma.$executeRawUnsafe(
+      `INSERT INTO customer_notes (customerId, title, content, color, isPinned, createdById, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
+      customerId,
+      cleanTitle,
+      cleanContent,
+      safeColor,
+      isPinned ? 1 : 0,
+      createdById
+    );
+    const inserted = await req.prisma.$queryRawUnsafe(`
+      SELECT n.id, n.customerId, n.title, n.content, n.color, n.isPinned, n.createdById,
+             n.createdAt, n.updatedAt, u.name AS createdByName, u.email AS createdByEmail
+      FROM customer_notes n
+      LEFT JOIN User u ON u.id = n.createdById
+      WHERE n.customerId = ?
+      ORDER BY n.id DESC
+      LIMIT 1
+    `, customerId);
+    const row = Array.isArray(inserted) && inserted[0] ? inserted[0] : null;
+    res.status(201).json({
+      success: true,
+      data: row ? {
+        ...row,
+        id: Number(row.id),
+        customerId: Number(row.customerId),
+        createdById: row.createdById ? Number(row.createdById) : null,
+        isPinned: Boolean(row.isPinned),
+        createdBy: row.createdById ? { id: Number(row.createdById), name: row.createdByName || null, email: row.createdByEmail || null } : null
+      } : null
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateCustomerNote(req, res, next) {
+  const customerId = Number(req.params.id);
+  const noteId = Number(req.params.noteId);
+  const { title, content, color, isPinned } = req.body || {};
+  if (isNaN(customerId) || isNaN(noteId)) return res.status(400).json({ error: 'Invalid customer or note ID' });
+  try {
+    await ensureCustomerNotesTable(req.prisma);
+    const customer = await req.prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: false },
+      select: { id: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const existingRows = await req.prisma.$queryRawUnsafe(
+      `SELECT * FROM customer_notes WHERE id = ? AND customerId = ? LIMIT 1`,
+      noteId,
+      customerId
+    );
+    const existing = Array.isArray(existingRows) && existingRows[0] ? existingRows[0] : null;
+    if (!existing) return res.status(404).json({ error: 'Note not found' });
+
+    const allowedColors = new Set(['yellow', 'amber', 'blue', 'green', 'pink', 'purple']);
+    const nextTitle = title !== undefined ? (title && String(title).trim() ? String(title).trim().slice(0, 255) : null) : existing.title;
+    const nextContent = content !== undefined ? String(content).trim() : existing.content;
+    if (!nextContent) return res.status(400).json({ error: 'Note content cannot be empty' });
+    const nextColor = color !== undefined && allowedColors.has(String(color).toLowerCase()) ? String(color).toLowerCase() : existing.color;
+    const nextPinned = isPinned !== undefined ? (isPinned ? 1 : 0) : (existing.isPinned ? 1 : 0);
+
+    await req.prisma.$executeRawUnsafe(
+      `UPDATE customer_notes SET title = ?, content = ?, color = ?, isPinned = ?, updatedAt = NOW(3) WHERE id = ? AND customerId = ?`,
+      nextTitle,
+      nextContent,
+      nextColor,
+      nextPinned,
+      noteId,
+      customerId
+    );
+    const updatedRows = await req.prisma.$queryRawUnsafe(`
+      SELECT n.id, n.customerId, n.title, n.content, n.color, n.isPinned, n.createdById,
+             n.createdAt, n.updatedAt, u.name AS createdByName, u.email AS createdByEmail
+      FROM customer_notes n
+      LEFT JOIN User u ON u.id = n.createdById
+      WHERE n.id = ?
+      LIMIT 1
+    `, noteId);
+    const row = Array.isArray(updatedRows) && updatedRows[0] ? updatedRows[0] : null;
+    res.json({
+      success: true,
+      data: row ? {
+        ...row,
+        id: Number(row.id),
+        customerId: Number(row.customerId),
+        createdById: row.createdById ? Number(row.createdById) : null,
+        isPinned: Boolean(row.isPinned),
+        createdBy: row.createdById ? { id: Number(row.createdById), name: row.createdByName || null, email: row.createdByEmail || null } : null
+      } : null
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function deleteCustomerNote(req, res, next) {
+  const customerId = Number(req.params.id);
+  const noteId = Number(req.params.noteId);
+  if (isNaN(customerId) || isNaN(noteId)) return res.status(400).json({ error: 'Invalid customer or note ID' });
+  try {
+    await ensureCustomerNotesTable(req.prisma);
+    const customer = await req.prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: false },
+      select: { id: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    await req.prisma.$executeRawUnsafe(
+      `DELETE FROM customer_notes WHERE id = ? AND customerId = ?`,
+      noteId,
+      customerId
+    );
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   findCustomerForAuthenticatedUser,
   createCustomer,
@@ -8117,5 +8521,9 @@ module.exports = {
   disconnectFilteredCustomerSessions,
   disconnectBySessionId,
   checkUsernameAvailability,
-  radiusSync
+  radiusSync,
+  listCustomerNotes,
+  createCustomerNote,
+  updateCustomerNote,
+  deleteCustomerNote
 };

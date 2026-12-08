@@ -1,6 +1,36 @@
 const prisma = require('../../prisma/client');
 const { createSystemNotification } = require('../utils/notificationHelper');
-const { getBranchFilter } = require('../utils/branchHelper');
+const { getBranchFilter, getAllSubBranchIds } = require('../utils/branchHelper');
+
+function extractAllowedBranchIds(branchFilter) {
+    if (!branchFilter || branchFilter.branchId === undefined || branchFilter.branchId === null) {
+        return null;
+    }
+    if (typeof branchFilter.branchId === 'number') {
+        return [branchFilter.branchId];
+    }
+    if (typeof branchFilter.branchId === 'object' && Array.isArray(branchFilter.branchId.in)) {
+        return branchFilter.branchId.in.map(Number).filter(id => !isNaN(id));
+    }
+    return null;
+}
+
+async function canAccessTicketBranch(req, ticket) {
+    if (!ticket) return false;
+    const branchFilter = await getBranchFilter(req);
+    const allowedIds = extractAllowedBranchIds(branchFilter);
+    if (!allowedIds) return true; // Global role
+    const allowedSet = new Set(allowedIds);
+    const candidateIds = [
+        ticket.branchId,
+        ticket.customer?.branchId,
+        ticket.customer?.subBranchId,
+        ticket.lead?.branchId,
+        ticket.lead?.subBranchId,
+        ticket.createdBy?.branchId,
+    ].filter(v => v !== null && v !== undefined).map(Number);
+    return candidateIds.some(id => allowedSet.has(id));
+}
 
 const DEFAULT_TICKET_TAXONOMY = {
     'New Connection': ['Coverage Check', 'Plan Inquiry', 'New Installation', 'Installation Reschedule', 'Activation Issue'],
@@ -363,8 +393,8 @@ async function createTicket(req, res, next) {
             include: {
                 customer: customerIncludeBasic,
                 lead: leadInclude,
-                assignedTo: { select: { id: true, name: true, email: true } },
-                createdBy: { select: { id: true, name: true, email: true } },
+                assignedTo: { select: { id: true, name: true, email: true, role: { select: { name: true } } } },
+                createdBy: { select: { id: true, name: true, email: true, role: { select: { name: true } }, branch: { select: { id: true, name: true } } } },
                 branch: { select: { id: true, name: true } },
             }
         });
@@ -538,11 +568,12 @@ async function getTickets(req, res, next) {
         const { page = 1, limit = 20, status, priority, search, customerId, branchId: queryBranchId } = req.query;
 
         const branchFilter = await getBranchFilter(req);
-        const requestedBranchId = !branchFilter && queryBranchId && String(queryBranchId).toLowerCase() !== 'all'
+        const allowedBranchIds = extractAllowedBranchIds(branchFilter);
+        const requestedBranchId = !allowedBranchIds && queryBranchId && String(queryBranchId).toLowerCase() !== 'all'
             ? parseInt(queryBranchId, 10)
             : null;
-        const effectiveBranchCondition = branchFilter?.branchId
-            ? branchFilter.branchId
+        const effectiveBranchCondition = allowedBranchIds
+            ? (allowedBranchIds.length === 1 ? allowedBranchIds[0] : { in: allowedBranchIds })
             : (requestedBranchId && !isNaN(requestedBranchId) ? requestedBranchId : null);
 
         const where = {
@@ -653,8 +684,8 @@ async function getTickets(req, res, next) {
                 include: {
                     customer: customerIncludeBasic,
                     lead: leadInclude,
-                    assignedTo: { select: { id: true, name: true, email: true } },
-                    createdBy: { select: { id: true, name: true, email: true, branch: { select: { id: true, name: true } } } },
+                    assignedTo: { select: { id: true, name: true, email: true, role: { select: { name: true } } } },
+                    createdBy: { select: { id: true, name: true, email: true, role: { select: { name: true } }, branch: { select: { id: true, name: true } } } },
                     branch: { select: { id: true, name: true } },
                 },
                 orderBy: { createdAt: 'desc' },
@@ -699,8 +730,8 @@ async function getTicketById(req, res, next) {
             include: {
                 customer: customerInclude,
                 lead: leadInclude,
-                assignedTo: { select: { id: true, name: true, email: true } },
-                createdBy: { select: { id: true, name: true, email: true } },
+                assignedTo: { select: { id: true, name: true, email: true, role: { select: { name: true } } } },
+                createdBy: { select: { id: true, name: true, email: true, role: { select: { name: true } }, branch: { select: { id: true, name: true } } } },
                 branch: { select: { id: true, name: true } },
                 tasks: {
                     include: {
@@ -714,6 +745,8 @@ async function getTicketById(req, res, next) {
         });
 
         if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
+        const canAccess = await canAccessTicketBranch(req, ticket);
+        if (!canAccess) return res.status(404).json({ error: 'Ticket not found in your branch' });
         
         let comments = await req.prisma.ticketComment.findMany({
             where: { ticketId: ticket.id },
@@ -756,13 +789,23 @@ async function updateTicket(req, res, next) {
         const { id } = req.params;
         const { title, description, status, priority, category, assignedToId, resolution, ticketTypeId, departmentId, branchId, targetBranchId } = req.body;
 
-        const existing = await req.prisma.ticket.findFirst({ where: { id: parseInt(id), ispId: req.ispId, isDeleted: false } });
-        if (!existing || (req.branchId && existing.branchId !== req.branchId)) return res.status(404).json({ error: 'Ticket not found in your branch' });
+        const existing = await req.prisma.ticket.findFirst({
+            where: { id: parseInt(id), ispId: req.ispId, isDeleted: false },
+            include: {
+                customer: { select: { id: true, branchId: true, subBranchId: true } },
+                lead: { select: { id: true, branchId: true, subBranchId: true } },
+                createdBy: { select: { id: true, branchId: true } }
+            }
+        });
+        if (!existing) return res.status(404).json({ error: 'Ticket not found' });
+        const hasBranchAccess = await canAccessTicketBranch(req, existing);
+        if (!hasBranchAccess) return res.status(404).json({ error: 'Ticket not found in your branch' });
 
+        const resolvedTicketBranchId = existing.branchId || existing.customer?.subBranchId || existing.customer?.branchId || existing.lead?.subBranchId || existing.lead?.branchId || null;
         const incomingBranchId = targetBranchId !== undefined ? targetBranchId : branchId;
         const nextBranchId = (incomingBranchId !== undefined && !req.branchId)
             ? (incomingBranchId ? Number(incomingBranchId) : null)
-            : existing.branchId;
+            : resolvedTicketBranchId;
 
         const userRoleName = String(req.user?.role || '').trim().toLowerCase();
         const userDeptName = String(req.user?.department?.name || '').trim().toLowerCase();
@@ -780,16 +823,31 @@ async function updateTicket(req, res, next) {
             }
         }
         if (assignedToId) {
+            let relatedBranchIds = [];
+            if (nextBranchId) {
+                const subIds = await getAllSubBranchIds(req.prisma, nextBranchId).catch(() => [nextBranchId]);
+                const branchRow = await req.prisma.branch.findUnique({
+                    where: { id: nextBranchId },
+                    select: { id: true, parentId: true }
+                }).catch(() => null);
+                relatedBranchIds = Array.from(new Set([
+                    nextBranchId,
+                    ...subIds,
+                    ...(branchRow?.parentId ? [branchRow.parentId] : [])
+                ].filter(Boolean)));
+            }
             const assignee = await req.prisma.user.findFirst({
                 where: {
                     id: Number(assignedToId),
                     ispId: req.ispId,
                     isDeleted: false,
-                    ...(nextBranchId ? {
+                    ...(relatedBranchIds.length > 0 ? {
                         OR: [
-                            { branchId: nextBranchId },
-                            { userBranches: { some: { branchId: nextBranchId } } },
-                            { role: { name: { in: ['Administrator', 'Global Technical', 'Global Support', 'Global Manager', 'Global Field Staff'] } } }
+                            { branchId: { in: relatedBranchIds } },
+                            { branchId: null },
+                            { userBranches: { some: { branchId: { in: relatedBranchIds } } } },
+                            { role: { name: { contains: 'Global' } } },
+                            { role: { name: { in: ['Administrator', 'Admin', 'Super Admin', 'ISP Admin'] } } }
                         ]
                     } : {})
                 }
@@ -845,7 +903,8 @@ async function updateTicket(req, res, next) {
             data: updateData,
             include: {
                 customer: customerIncludeBasic,
-                assignedTo: { select: { id: true, name: true, email: true } },
+                assignedTo: { select: { id: true, name: true, email: true, role: { select: { name: true } } } },
+                createdBy: { select: { id: true, name: true, email: true, role: { select: { name: true } }, branch: { select: { id: true, name: true } } } },
             },
         });
 
@@ -1075,15 +1134,21 @@ async function saveSlaPolicy(req, res, next) {
 async function getTicketDashboard(req, res, next) {
     try {
         const branchFilter = await getBranchFilter(req);
+        const allowedBranchIds = extractAllowedBranchIds(branchFilter);
+        const branchCond = allowedBranchIds
+            ? (allowedBranchIds.length === 1 ? allowedBranchIds[0] : { in: allowedBranchIds })
+            : null;
         const where = {
             ispId: req.ispId,
             isDeleted: false,
-            ...(branchFilter?.branchId ? {
+            ...(branchCond ? {
                 OR: [
-                    { branchId: branchFilter.branchId },
-                    { customer: { branchId: branchFilter.branchId } },
-                    { customer: { subBranchId: branchFilter.branchId } },
-                    { createdBy: { branchId: branchFilter.branchId } }
+                    { branchId: branchCond },
+                    { customer: { branchId: branchCond } },
+                    { customer: { subBranchId: branchCond } },
+                    { lead: { branchId: branchCond } },
+                    { lead: { subBranchId: branchCond } },
+                    { createdBy: { branchId: branchCond } }
                 ]
             } : {})
         };

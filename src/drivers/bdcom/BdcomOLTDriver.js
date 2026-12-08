@@ -244,23 +244,47 @@ class BdcomOLTDriver {
         });
     }
 
-    async autofindall(slot) {
+    async autofindall(slot = null) {
         return this.runSession(async (send) => {
-            const serviceBoardType = await this.serviceBoardType(slot);
-            const cmd = serviceBoardType === 'gpon'
-                ? 'show gpon onu-rejected-information'
-                : `show ${serviceBoardType} rejected-onu`;
-            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll | board=${serviceBoardType} | slot=${slot ?? 'all'} | cmd="${cmd}"`);
-            let raw = await send(cmd);
-            if (serviceBoardType === 'gpon' && /unknown command|invalid input|incomplete command/i.test(raw || '')) {
-                const fallbackCmd = 'show gpon rejected-onu';
-                console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll fallback cmd="${fallbackCmd}"`);
-                raw = await send(fallbackCmd);
+            const boards = await prisma.serviceBoard.findMany({
+                where: {
+                    oltId: this.device.id,
+                    ...(slot !== null && slot !== undefined ? { slot: Number(slot) } : {})
+                },
+                select: { type: true }
+            }).catch(() => []);
+
+            const boardTypes = Array.from(new Set(
+                boards.map(b => String(b.type || '').trim().toLowerCase()).filter(t => t === 'gpon' || t === 'epon')
+            ));
+            if (boardTypes.length === 0) {
+                boardTypes.push(await this.serviceBoardType(slot));
             }
-            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll raw output:\n${raw}`);
-            const parsed = this.parseRejectONT(raw);
-            console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll parsed count=${parsed.length}`);
-            return parsed;
+
+            const combined = [];
+            const seen = new Set();
+            for (const serviceBoardType of boardTypes) {
+                const cmd = serviceBoardType === 'gpon'
+                    ? 'show gpon onu-rejected-information'
+                    : `show ${serviceBoardType} rejected-onu`;
+                console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll | board=${serviceBoardType} | slot=${slot ?? 'all'} | cmd="${cmd}"`);
+                let raw = await send(cmd).catch(() => '');
+                if (serviceBoardType === 'gpon' && /unknown command|invalid input|incomplete command/i.test(raw || '')) {
+                    const fallbackCmd = 'show gpon rejected-onu';
+                    console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll fallback cmd="${fallbackCmd}"`);
+                    raw = await send(fallbackCmd).catch(() => '');
+                }
+                console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll raw output:\n${raw}`);
+                const parsed = this.parseRejectONT(raw);
+                console.log(`[BDCOM OLT ${this.device.name || this.device.ipAddress}] AutoFindAll parsed count=${parsed.length}`);
+                for (const item of parsed) {
+                    const key = `${item.interface}:${item.ont_id_details}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    combined.push(item);
+                }
+            }
+            return combined;
         });
     }
 

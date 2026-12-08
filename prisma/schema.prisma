@@ -207,6 +207,7 @@ model User {
   bulkUserAssignments BulkInventoryAssignment[] @relation("BulkInvUser")
   drumUserAssignments DrumAssignment[]          @relation("DrumUser")
   auditLogs           AuditLog[]                @relation("UserAuditLogs")
+  customerNotes       CustomerNote[]            @relation("CustomerNoteCreator")
   pushTokens          UserPushToken[]
   userPermissions     UserPermission[]
 
@@ -592,6 +593,7 @@ model Customer {
   tickets               Ticket[]
   tasks                 Task[]
   branchRequests        BranchRequest[]
+  customerNotes         CustomerNote[]
 
   status        String?  @default("active")
   isDeleted     Boolean? @default(false)
@@ -627,6 +629,23 @@ model CustomerDevice {
 
   @@index([customerId])
   @@index([serialNumber])
+}
+
+model CustomerNote {
+  id          Int      @id @default(autoincrement())
+  customerId  Int
+  customer    Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, map: "customer_note_customer_fkey")
+  title       String?
+  content     String   @db.Text
+  color       String   @default("yellow")
+  isPinned    Boolean  @default(false)
+  createdById Int?
+  createdBy   User?    @relation("CustomerNoteCreator", fields: [createdById], references: [id], map: "customer_note_creator_fkey")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([customerId, isPinned, updatedAt])
+  @@map("customer_notes")
 }
 
 model CustomerServiceConnection {

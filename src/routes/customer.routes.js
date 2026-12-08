@@ -46,7 +46,11 @@ const {
   disconnectPoolSessions,
   disconnectFilteredCustomerSessions,
   disconnectBySessionId,
-  checkUsernameAvailability
+  checkUsernameAvailability,
+  listCustomerNotes,
+  createCustomerNote,
+  updateCustomerNote,
+  deleteCustomerNote
 } = require('../controllers/customer.controller');
 
 const isAuthenticated = require('../middlewares/isAuthenticated');
@@ -183,6 +187,12 @@ module.exports = (prisma) => {
     checkPermission('customer_delete'),
     deleteDocument
   );
+
+  // Customer Sticky Notes endpoints
+  router.get('/:id/notes', checkAnyPermission(['customer_read', 'customers_list']), listCustomerNotes);
+  router.post('/:id/notes', checkAnyPermission(['customer_read', 'customer_update', 'customer_edit_profile', 'tickets_create']), createCustomerNote);
+  router.put('/:id/notes/:noteId', checkAnyPermission(['customer_read', 'customer_update', 'customer_edit_profile', 'tickets_create']), updateCustomerNote);
+  router.delete('/:id/notes/:noteId', checkAnyPermission(['customer_read', 'customer_update', 'customer_edit_profile']), deleteCustomerNote);
 
   return router;
 };

@@ -69,21 +69,37 @@ class HuaweiOLTDriver {
     // HIGH LEVEL ACTIONS
     // -------------------------
 
-    async autofindall(slot = 0) {
+    async autofindall(slot = null) {
         return this.runSession(async (send) => {
-            const boardType = await this.serviceBoardType(slot);
+            const boards = await prisma.serviceBoard.findMany({
+                where: {
+                    oltId: this.device.id,
+                    ...(slot !== null && slot !== undefined ? { slot: Number(slot) } : {})
+                },
+                select: { type: true }
+            }).catch(() => []);
 
-            if (boardType === 'gpon') {
-                const raw = await send('display ont autofind all');
-                return this.parseAutofind(raw);
+            const boardTypes = Array.from(new Set(
+                boards.map(b => String(b.type || '').trim().toLowerCase()).filter(t => t === 'gpon' || t === 'epon')
+            ));
+            if (boardTypes.length === 0) {
+                boardTypes.push('gpon');
             }
 
-            if (boardType === 'epon') {
-                const raw = await send('display epon ont autofind all');
-                return this.parseAutofind(raw);
+            const combined = [];
+            const seen = new Set();
+            for (const boardType of boardTypes) {
+                const cmd = boardType === 'epon' ? 'display epon ont autofind all' : 'display ont autofind all';
+                const raw = await send(cmd).catch(() => '');
+                const parsed = this.parseAutofind(raw);
+                for (const item of parsed) {
+                    const key = `${item.interface}:${item.ont_id_details}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    combined.push(item);
+                }
             }
-
-            throw new Error(`Unsupported board type: ${boardType}`);
+            return combined;
         });
     }
 
