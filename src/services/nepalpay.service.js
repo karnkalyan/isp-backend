@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { prisma } = require('../lib/prisma');
+const prisma = require('../../prisma/client.js');
 const { SERVICE_CODES } = require('../constants/serviceCodes');
 
 function sanitizeAscii(value, maxLen) {
