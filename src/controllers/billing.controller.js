@@ -14,6 +14,7 @@ const { RadiusClient } = require('../services/radiusClient');
 const { getBranchFilter } = require('../utils/branchHelper');
 const { syncOrderToAccounting, fetchAccountingInvoices, resolveCustomerReseller, formatPaymentModeLabel } = require('../services/accountingInvoice.service');
 const { applyDynamicDropWireCharges, isDropWireCharge } = require('../utils/dropWireHelper');
+const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
 const { logAudit } = require('../utils/auditLogger');
 
 async function syncPaidOrderAccounting(prisma, ispId, orderId) {
@@ -3161,22 +3162,30 @@ async function generateManualInvoice(req, res, next) {
         }
 
         const totalAmount = items.reduce((sum, i) => sum + parseFloat(i.itemPrice || 0), 0);
-        
-        const newOrder = await prisma.customerOrderManagement.create({
-            data: {
-                customer: { connect: { id: Number(customerId) } },
-                orderDate: new Date(),
-                totalAmount,
-                isPaid: false,
-                isActive: true,
-                items: {
-                    create: items.map(i => ({
-                        itemName: i.itemName,
-                        itemPrice: parseFloat(i.itemPrice)
-                    }))
-                }
-            },
-            include: { items: true }
+
+        const newOrder = await prisma.$transaction(async (tx) => {
+            const allocated = await allocateNextBranchInvoiceNumber(tx, {
+                ispId: req.ispId,
+                customerId: Number(customerId)
+            });
+            return tx.customerOrderManagement.create({
+                data: {
+                    customer: { connect: { id: Number(customerId) } },
+                    orderDate: new Date(),
+                    totalAmount,
+                    isPaid: false,
+                    isActive: true,
+                    ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+                    ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
+                    items: {
+                        create: items.map(i => ({
+                            itemName: i.itemName,
+                            itemPrice: parseFloat(i.itemPrice)
+                        }))
+                    }
+                },
+                include: { items: true }
+            });
         });
 
         res.json(newOrder);

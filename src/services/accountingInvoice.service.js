@@ -24,9 +24,13 @@ function formatBasePaymentMode(value, methodName = null) {
   const normalized = raw.toUpperCase();
   if (!raw) return 'Cash';
   if (normalized === 'CREDIT') return 'Credit';
+  if (normalized.includes('FONEPAY')) return 'Fonepay';
+  if (normalized.includes('NEPALPAY')) return 'NepalPay';
+  if (normalized.includes('CONNECTIPS')) return 'ConnectIPS';
+  if (normalized.includes('IMEPAY') || normalized.includes('IME_PAY')) return 'IME Pay';
   if (normalized.includes('ESEWA')) return 'eSewa';
-  if (normalized.includes('EPAY')) return 'ePay';
   if (normalized.includes('KHALTI')) return 'Khalti';
+  if (normalized.includes('EPAY')) return 'ePay';
   if (normalized === 'CASH') return 'Cash';
   if (methodName) return String(methodName).trim();
   return raw.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
@@ -607,9 +611,9 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     invoiceType: resolvedInvoiceType,
     paymentMode: resolvedPaymentMode,
     customer: customerName,
-    UserName: order.customer?.customerUniqueId || radiusUsername,
+    UserName: radiusUsername || order.customer?.customerUniqueId,
     date: order.orderDate,
-    remarks: `Invoice of ${order.customer?.customerUniqueId || radiusUsername} - ${order.invoiceId || order.id}${packageLabel ? ` (${packageLabel})` : ''}`,
+    remarks: `Invoice of ${radiusUsername || order.customer?.customerUniqueId} - ${order.invoiceId || order.id}${packageLabel ? ` (${packageLabel})` : ''}`,
     subTotal,
     taxableAmount,
     discount: effectiveDiscount > 0 ? effectiveDiscount : null,

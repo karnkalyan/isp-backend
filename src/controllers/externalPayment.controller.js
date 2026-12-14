@@ -7,6 +7,7 @@ const { atPlanBoundary, getDeductibleRenewalBase } = require('../utils/dateHelpe
 const { applyDynamicDropWireCharges } = require('../utils/dropWireHelper');
 const { resolveGatewayDueContext, markUnpaidCreditOrdersPaid } = require('../utils/unpaidInvoiceHelper');
 const { getAllowedPlanIdsForCustomer, fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
+const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
 
 async function syncExternalPaymentAccounting(prisma, ispId, orderId) {
   try {
@@ -1012,6 +1013,12 @@ const processPayment = async (req, res) => {
         });
       }
       if (!newOrder) {
+        const allocated = await allocateNextBranchInvoiceNumber(tx, {
+          ispId,
+          customerId: customer.id,
+          branchId: customer.branchId,
+          subBranchId: customer.subBranchId
+        });
         newOrder = await tx.customerOrderManagement.create({
           data: {
             customer: { connect: { id: customer.id } },
@@ -1024,6 +1031,8 @@ const processPayment = async (req, res) => {
             isActive: true,
             isDeleted: false,
             isPaid: true,
+            ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+            ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
             paymentId: `EXTERNAL_${paymentMode}`,
             paymentMethodId: billingMethod?.id || null,
             items: {
@@ -1518,6 +1527,12 @@ async function resyncSingleFailedRecord(req, failedRecord) {
     await tx.customerServiceConnection.updateMany({ where: { customerId: customer.id }, data: { status: 'active' } });
     await tx.connectionUser.updateMany({ where: { customerId: customer.id, isDeleted: false }, data: { isActive: true } });
 
+    const allocated = await allocateNextBranchInvoiceNumber(tx, {
+      ispId: failedRecord.ispId,
+      customerId: customer.id,
+      branchId: customer.branchId,
+      subBranchId: customer.subBranchId
+    });
     const newOrder = await tx.customerOrderManagement.create({
       data: {
         customer: { connect: { id: customer.id } },
@@ -1530,6 +1545,8 @@ async function resyncSingleFailedRecord(req, failedRecord) {
         isActive: true,
         isDeleted: false,
         isPaid: true,
+        ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+        ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
         paymentId: `EXTERNAL_${paymentMode}`,
         paymentMethodId: billingMethod?.id || null,
         items: {

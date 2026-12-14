@@ -1,6 +1,7 @@
 const { NepalPayQrClient } = require('../services/nepalpay.service');
 const { syncCustomerRadius: radiusSync } = require('../utils/customerRadiusHelper');
 const { calculateExpiryWithGraceDeduction } = require('../utils/dateHelper');
+const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
 
 // Table nepalpay_qr_transactions is managed declaratively via prisma/schema.prisma (NepalPayQrTransaction)
 
@@ -128,13 +129,19 @@ async function finalizeNepalPayTransaction(prisma, txnRow, { paymentRef = null, 
       }
 
       const fiscalYearId = await resolveFiscalYearId(prisma, ispId);
+      const allocated = await allocateNextBranchInvoiceNumber(prisma, {
+        ispId,
+        customerId,
+        fiscalYearId
+      });
       const planTitle = pkgPrice.packagePlanDetails?.planName || pkgPrice.packageName || 'Internet Package';
       const order = await prisma.customerOrderManagement.create({
         data: {
           customerId,
           subscriptionId: activeSubId,
           package: pkgPrice.id,
-          fiscalYearId: fiscalYearId || undefined,
+          fiscalYearId: allocated.fiscalYearId || fiscalYearId || undefined,
+          ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
           totalAmount: amount,
           isPaid: true,
           isActive: true,

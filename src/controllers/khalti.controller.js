@@ -6,6 +6,7 @@ const { SERVICE_CODES } = require('../lib/serviceConstants');
 const { applyDynamicDropWireCharges } = require('../utils/dropWireHelper');
 const { resolveGatewayDueContext, markUnpaidCreditOrdersPaid } = require('../utils/unpaidInvoiceHelper');
 const { getAllowedPlanIdsForCustomer, fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
+const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
 
 async function getKhaltiConfig(prisma, ispId) {
   let secretKey = process.env.KHALTI_SECRET_KEY || '';
@@ -414,6 +415,12 @@ async function completeKhaltiPayment(req, res, next) {
         if (settledOrder) return settledOrder;
       }
 
+      const allocated = await allocateNextBranchInvoiceNumber(tx, {
+        ispId: req.ispId,
+        customerId: customer.id,
+        branchId: customer.branchId,
+        subBranchId: customer.subBranchId
+      });
       return tx.customerOrderManagement.create({
         data: {
           customerId: customer.id,
@@ -425,6 +432,8 @@ async function completeKhaltiPayment(req, res, next) {
           totalAmount: paidNpr,
           isPaid: true,
           isActive: true,
+          ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+          ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
           paymentId: `KHALTI-${pidx}`,
           paymentMethodId: khaltiMethod?.id || null,
           updatedAt: new Date(),

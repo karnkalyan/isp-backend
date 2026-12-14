@@ -13,6 +13,7 @@ const getDriver = require('../drivers');
 const { syncOrderToAccounting } = require('../services/accountingInvoice.service');
 const { atPlanBoundary, getDeductibleRenewalBase } = require('../utils/dateHelper');
 const { syncCustomerRadius: radiusSync } = require('../utils/customerRadiusHelper');
+const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
 
 async function releaseSoftDeletedConnectionUsername(prismaClient, username, excludeId = null) {
   const deletedHolder = await prismaClient.connectionUser.findFirst({
@@ -1759,6 +1760,15 @@ async function createCustomer(req, res, next) {
           }
         }
 
+        const allocated = !parsedIsFree
+          ? await allocateNextBranchInvoiceNumber(tx, {
+              ispId: req.ispId,
+              customerId: createdCustomer.id,
+              branchId: createdCustomer.branchId,
+              subBranchId: createdCustomer.subBranchId
+            })
+          : { invoiceId: null, fiscalYearId: null };
+
         order = await tx.customerOrderManagement.create({
           data: {
             customer: { connect: { id: createdCustomer.id } },
@@ -1771,6 +1781,8 @@ async function createCustomer(req, res, next) {
             isActive: true,
             isDeleted: false,
             isPaid: false,
+            ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+            ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
             items: {
               create: initialItems
             }
@@ -5220,6 +5232,15 @@ const subscribePackage = async (req, res, next) => {
         data: { isActive: true }
       });
 
+      const allocated = totalAmount > 0
+        ? await allocateNextBranchInvoiceNumber(tx, {
+            ispId: req.ispId,
+            customerId: customer.id,
+            branchId: customer.branchId,
+            subBranchId: customer.subBranchId
+          })
+        : { invoiceId: null, fiscalYearId: null };
+
       const order = await tx.customerOrderManagement.create({
         data: {
           customer: { connect: { id: customer.id } },
@@ -5232,6 +5253,8 @@ const subscribePackage = async (req, res, next) => {
           isActive: true,
           isDeleted: false,
           isPaid: true,
+          ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+          ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
           items: {
             create: orderItemsData.map(it => ({
               itemName: it.itemName,

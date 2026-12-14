@@ -8,6 +8,7 @@ const { atPlanBoundary, getDeductibleRenewalBase } = require('../utils/dateHelpe
 const { applyDynamicDropWireCharges } = require('../utils/dropWireHelper');
 const { resolveGatewayDueContext, markUnpaidCreditOrdersPaid } = require('../utils/unpaidInvoiceHelper');
 const { getAllowedPlanIdsForCustomer, fetchPlanPackagesForCustomer } = require('../utils/gatewayPackagesHelper');
+const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
 
 async function syncEsewaAccounting(prisma, ispId, orderId) {
   try {
@@ -1302,6 +1303,12 @@ const processPayment = async (req, res, next) => {
       });
 
       // D. Create Order Management Record
+      const allocated = await allocateNextBranchInvoiceNumber(tx, {
+        ispId,
+        customerId: customer.id,
+        branchId: customer.branchId,
+        subBranchId: customer.subBranchId
+      });
       const newOrder = await tx.customerOrderManagement.create({
         data: {
           customer: { connect: { id: customer.id } },
@@ -1314,6 +1321,8 @@ const processPayment = async (req, res, next) => {
           isActive: true,
           isDeleted: false,
           isPaid: true,
+          ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+          ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
           paymentId: 'ESEWA_TOKEN',
           paymentMethodId: esewaPaymentMethod?.id || null,
           items: {
@@ -1560,6 +1569,12 @@ const confirmPayment = async (req, res) => {
       });
 
       // Create Order Management Record
+      const allocated = await allocateNextBranchInvoiceNumber(tx, {
+        ispId,
+        customerId: customer.id,
+        branchId: customer.branchId,
+        subBranchId: customer.subBranchId
+      });
       return await tx.customerOrderManagement.create({
         data: {
           customerId: customer.id,
@@ -1570,6 +1585,8 @@ const confirmPayment = async (req, res) => {
           totalAmount: Number(amount),
           orderDate: new Date(),
           isPaid: true,
+          ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+          ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
           paymentId: 'ESEWA_TOKEN',
           paymentMethodId: esewaPaymentMethod?.id || null,
           transactionCode: transaction_code,
@@ -1880,11 +1897,19 @@ const completeEpayRenewal = async (req, res, next) => {
       const esewaPaymentMethod = await tx.billingPaymentMethod.findFirst({
         where: { ispId: req.ispId, code: 'ESEWA', isEnabled: true }
       });
+      const allocated = await allocateNextBranchInvoiceNumber(tx, {
+        ispId: req.ispId,
+        customerId,
+        branchId: payment.customer?.branchId,
+        subBranchId: payment.customer?.subBranchId
+      });
       const createdOrder = await tx.customerOrderManagement.create({
         data: {
           customerId, subscriptionId: newSubscription.id, package: pkg.id,
           orderDate: new Date(), packageStart: planStart, packageEnd: planEnd,
           totalAmount: payment.amount, isPaid: true, isActive: true,
+          ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
+          ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
           paymentId: 'ESEWA_EPAY',
           paymentMethodId: esewaPaymentMethod?.id || null,
           items: { create: renewalItems }
