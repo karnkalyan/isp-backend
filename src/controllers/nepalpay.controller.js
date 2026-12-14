@@ -1,8 +1,21 @@
 const NepalPayQrClient = require('../services/nepalpay.service');
-const { radiusSync } = require('../utils/radiusSync');
-const { calculateExpiryWithGraceDeduction } = require('../utils/expiryHelper');
+const { syncCustomerRadius: radiusSync } = require('../utils/customerRadiusHelper');
+const { computeExpiryFromBase } = require('../utils/dateHelper');
 const { allocateNextBranchInvoiceNumber } = require('../utils/invoiceNumberHelper');
 const { roundMoney } = require('../utils/walletHelper');
+
+function calculateExpiryWithGraceDeduction(baseStart, duration, graceDaysBalance, now = new Date()) {
+  let endDate = computeExpiryFromBase(baseStart, duration || '1 Month');
+  const graceDays = Number(graceDaysBalance || 0);
+  if (graceDays > 0) {
+    const deductedMs = graceDays * 24 * 60 * 60 * 1000;
+    const candidate = new Date(endDate.getTime() - deductedMs);
+    if (candidate > now) {
+      endDate = candidate;
+    }
+  }
+  return { newEndDate: endDate, deductedGraceDays: graceDays };
+}
 
 let nepalPaySchemaEnsured = false;
 
