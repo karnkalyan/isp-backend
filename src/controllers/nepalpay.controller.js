@@ -345,16 +345,12 @@ async function getNepalPayStatus(req, res) {
 
     let showInBranch = false;
     let branchInfo = null;
-    if (!isCustomer) {
-      if (req.user?.branchId) {
-        branchInfo = await prisma.branch.findUnique({
-          where: { id: Number(req.user.branchId) },
-          select: { id: true, name: true, isReseller: true, showNepalPayQr: true }
-        }).catch(() => null);
-        showInBranch = isGlobal ? true : Boolean(branchInfo?.showNepalPayQr);
-      } else if (isGlobal) {
-        showInBranch = true;
-      }
+    if (!isCustomer && req.user?.branchId) {
+      branchInfo = await prisma.branch.findUnique({
+        where: { id: Number(req.user.branchId) },
+        select: { id: true, name: true, isReseller: true, showNepalPayQr: true }
+      }).catch(() => null);
+      showInBranch = Boolean(branchInfo?.showNepalPayQr);
     }
 
     return res.json({
@@ -409,19 +405,18 @@ async function generateDynamicQr(req, res) {
         ? Number(bodyBranchId)
         : (req.user?.branchId ? Number(req.user.branchId) : null);
 
-      if (targetBranchId) {
-        const branch = await prisma.branch.findFirst({
-          where: { id: targetBranchId, ispId, isDeleted: false },
-          select: { id: true, name: true, showNepalPayQr: true }
-        });
-        if (!branch) {
-          return res.status(404).json({ success: false, error: 'Branch not found.' });
-        }
-        if (!isGlobal && !branch.showNepalPayQr) {
-          return res.status(403).json({ success: false, error: 'NEPALPAY QR is not enabled for this branch.' });
-        }
-      } else if (!isGlobal) {
-        return res.status(403).json({ success: false, error: 'Branch context is required for wallet top-up.' });
+      if (!targetBranchId) {
+        return res.status(403).json({ success: false, error: 'Branch, organization, or reseller context is required for wallet top-up.' });
+      }
+      const branch = await prisma.branch.findFirst({
+        where: { id: targetBranchId, ispId, isDeleted: false },
+        select: { id: true, name: true, showNepalPayQr: true }
+      });
+      if (!branch) {
+        return res.status(404).json({ success: false, error: 'Branch not found.' });
+      }
+      if (!branch.showNepalPayQr) {
+        return res.status(403).json({ success: false, error: 'NEPALPAY QR Top-Up is not enabled for this organization/branch/reseller.' });
       }
 
       const billNumber = (bodyBillNumber || `WT-${targetBranchId || 'ISP'}-${Date.now()}`).slice(0, 25);
