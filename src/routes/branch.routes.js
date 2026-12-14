@@ -60,6 +60,7 @@ module.exports = (prisma) => {
     router.put('/:id/plans', checkPermission('branches_update'), updateBranchPlans);
     router.get('/:id', checkPermission('branches_read'), getBranchById);
     router.put('/:id', checkPermission('branches_update'), updateBranch);
+    router.patch('/:id', checkPermission('branches_update'), updateBranch);
     router.delete('/:id', checkPermission('branches_delete'), deleteBranch);
 
     return router;

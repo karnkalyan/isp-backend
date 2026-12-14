@@ -610,7 +610,8 @@ async function getTickets(req, res, next) {
             });
         }
 
-        const roleName = String(req.user?.role || '').trim().toLowerCase();
+        const roleName = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+        const deptName = String(req.user?.department?.name || '').trim().toLowerCase();
         const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
         const isGlobalRole =
             [
@@ -626,28 +627,31 @@ async function getTickets(req, res, next) {
             ].includes(roleName) ||
             roleName.startsWith('global ') ||
             roleName.startsWith('global_');
+        const isFieldStaff = roleName.includes('field staff') || roleName.includes('field_staff');
+        const isSupportUser = deptName.includes('support') || roleName.includes('support');
+        const isTechnicalUser = !isGlobalRole && !isSupportUser && (deptName.includes('tech') || roleName.includes('tech'));
         const isAdminOrSupport =
             isGlobalRole ||
-            roleName === 'branch admin' ||
-            roleName === 'sub branch admin' ||
-            roleName.includes('manager') ||
-            roleName.includes('support') ||
-            (userPerms.includes('tickets_read') && !roleName.includes('field'));
+            (!isTechnicalUser && !isFieldStaff && (
+                roleName === 'branch admin' ||
+                roleName === 'sub branch admin' ||
+                roleName.includes('manager') ||
+                isSupportUser ||
+                userPerms.includes('tickets_read')
+            ));
 
         if (!isAdminOrSupport) {
             const userId = req.user?.id;
             let categories = [];
 
-            if (roleName.includes('field')) {
+            if (isFieldStaff || isTechnicalUser) {
                 where.AND.push({ assignedToId: userId });
-            } else if (roleName.includes('tech')) {
-                categories = ['technical', 'connectivity'];
             } else if (roleName.includes('marketing') || roleName.includes('sales')) {
                 categories = ['billing', 'account'];
             }
 
-            if (roleName.includes('field')) {
-                // Field staff only see tickets explicitly assigned to them.
+            if (isFieldStaff || isTechnicalUser) {
+                // Field staff and technical users only see tickets explicitly assigned to them.
             } else if (categories === null) {
                 where.AND.push({
                     OR: [

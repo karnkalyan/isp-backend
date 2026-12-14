@@ -152,6 +152,88 @@ function getMaxAllowedDiscountPercent(req) {
     return 0;
 }
 
+async function validateBranchDiscountLimits(prisma, req, customerId, discountAmount, baseAmount) {
+    const roleMaxPct = getMaxAllowedDiscountPercent(req);
+    if (roleMaxPct <= 0) {
+        return {
+            ok: false,
+            status: 403,
+            body: { error: 'Your role does not have permission to apply discounts.' }
+        };
+    }
+
+    const orderCustomer = await prisma.customer.findUnique({
+        where: { id: customerId },
+        include: {
+            branch: true,
+            subBranch: { include: { parent: true } }
+        }
+    });
+    const branchChain = [orderCustomer?.subBranch, orderCustomer?.branch, orderCustomer?.subBranch?.parent].filter(Boolean);
+    const pctLimitBranch = branchChain.find(b => b.commissionLimitEnabled);
+    const thresholdBranch = branchChain.find(b => b.discountThresholdEnabled);
+
+    const effectiveDiscountPct = baseAmount > 0 ? Math.round((discountAmount / baseAmount) * 10000) / 100 : 0;
+
+    if (pctLimitBranch && String(pctLimitBranch.commissionType || 'PERCENTAGE').toUpperCase() === 'PERCENTAGE') {
+        const branchMaxPct = Math.max(0, Number(pctLimitBranch.commissionValue || 0));
+        const cappedMaxPct = Math.min(roleMaxPct, branchMaxPct);
+        if (baseAmount > 0 && effectiveDiscountPct > cappedMaxPct) {
+            return {
+                ok: false,
+                status: 403,
+                body: {
+                    error: branchMaxPct < roleMaxPct
+                        ? `Discount of ${effectiveDiscountPct}% exceeds branch "${pctLimitBranch.name}" limit (${branchMaxPct}%).`
+                        : `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(roleMaxPct)}%). Please request a role with higher discount permission.`,
+                    exceedsLimit: true,
+                    limitValue: cappedMaxPct,
+                    requestedValue: effectiveDiscountPct
+                }
+            };
+        }
+    } else if (pctLimitBranch && String(pctLimitBranch.commissionType || '').toUpperCase() === 'STATIC') {
+        const branchMaxNpr = Math.max(0, Number(pctLimitBranch.commissionValue || 0));
+        if (discountAmount > branchMaxNpr) {
+            return {
+                ok: false,
+                status: 400,
+                body: {
+                    error: `Discount of ${discountAmount} NPR exceeds branch "${pctLimitBranch.name}" limit of ${branchMaxNpr} NPR.`,
+                    exceedsLimit: true,
+                    limitValue: branchMaxNpr,
+                    requestedValue: discountAmount
+                }
+            };
+        }
+    }
+
+    if (baseAmount > 0 && effectiveDiscountPct > roleMaxPct) {
+        return {
+            ok: false,
+            status: 403,
+            body: {
+                error: `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(roleMaxPct)}%). Please request a role with higher discount permission.`
+            }
+        };
+    }
+
+    if (thresholdBranch && discountAmount > Number(thresholdBranch.discountThresholdValue || 0)) {
+        return {
+            ok: false,
+            status: 400,
+            body: {
+                error: `Discount exceeds branch limit of ${thresholdBranch.discountThresholdValue} NPR. Please request admin approval.`,
+                exceedsLimit: true,
+                limitValue: thresholdBranch.discountThresholdValue,
+                requestedValue: discountAmount
+            }
+        };
+    }
+
+    return { ok: true };
+}
+
 /**
  * Extend or set subscription expiration date
  */
@@ -1018,36 +1100,12 @@ async function addAdjustmentItem(req, res, next) {
         }
 
         if (parsedPrice < 0) {
-            const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
-            if (maxAllowedDiscountPct <= 0) {
-                return res.status(403).json({
-                    error: 'Your role does not have permission to apply discounts.'
-                });
-            }
             const positiveBase = (order.items || [])
                 .filter(it => !isTaxLineItem(it.itemName) && Number(it.itemPrice || 0) > 0)
                 .reduce((sum, it) => sum + Number(it.itemPrice || 0), 0);
-            if (positiveBase > 0) {
-                const effectivePct = Math.round((Math.abs(parsedPrice) / positiveBase) * 10000) / 100;
-                if (effectivePct > maxAllowedDiscountPct) {
-                    return res.status(403).json({
-                        error: `Discount of ${effectivePct}% exceeds your role's allowed limit (${Math.floor(maxAllowedDiscountPct)}%). Please request a role with higher discount permission.`
-                    });
-                }
-            }
-
-            const orderCustomer = await prisma.customer.findUnique({
-                where: { id: order.customerId },
-                include: { branch: true }
-            });
-            const branch = orderCustomer?.branch;
-            if (branch && branch.discountThresholdEnabled && Math.abs(parsedPrice) > branch.discountThresholdValue) {
-                return res.status(400).json({ 
-                    error: `Discount exceeds branch limit of ${branch.discountThresholdValue} NPR. Please request admin approval.`,
-                    exceedsLimit: true,
-                    limitValue: branch.discountThresholdValue,
-                    requestedValue: Math.abs(parsedPrice)
-                });
+            const limitCheck = await validateBranchDiscountLimits(prisma, req, order.customerId, Math.abs(parsedPrice), positiveBase);
+            if (!limitCheck.ok) {
+                return res.status(limitCheck.status).json(limitCheck.body);
             }
         }
 
@@ -1798,18 +1856,13 @@ async function updateAdjustmentItem(req, res, next) {
         }
 
         if (parsedPrice < 0) {
-            const orderCustomer = await prisma.customer.findUnique({
-                where: { id: detail.order.customerId },
-                include: { branch: true }
-            });
-            const branch = orderCustomer?.branch;
-            if (branch && branch.discountThresholdEnabled && Math.abs(parsedPrice) > branch.discountThresholdValue) {
-                return res.status(400).json({
-                    error: `Discount exceeds branch limit of ${branch.discountThresholdValue} NPR. Please request admin approval.`,
-                    exceedsLimit: true,
-                    limitValue: branch.discountThresholdValue,
-                    requestedValue: Math.abs(parsedPrice)
-                });
+            const siblingItems = await prisma.orderDetail.findMany({ where: { orderId: detail.orderId } });
+            const positiveBase = siblingItems
+                .filter(it => !isTaxLineItem(it.itemName) && Number(it.itemPrice || 0) > 0)
+                .reduce((sum, it) => sum + Number(it.itemPrice || 0), 0);
+            const limitCheck = await validateBranchDiscountLimits(prisma, req, detail.order.customerId, Math.abs(parsedPrice), positiveBase);
+            if (!limitCheck.ok) {
+                return res.status(limitCheck.status).json(limitCheck.body);
             }
         }
 
@@ -1892,29 +1945,9 @@ async function applyDiscount(req, res, next) {
             return res.status(400).json({ error: 'Calculated discount must be greater than 0' });
         }
 
-        const effectiveDiscountPct = baseAmount > 0 ? Math.round((discountAmount / baseAmount) * 10000) / 100 : 0;
-        const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
-        if (maxAllowedDiscountPct <= 0 || effectiveDiscountPct > maxAllowedDiscountPct) {
-            return res.status(403).json({
-                error:
-                    maxAllowedDiscountPct <= 0
-                        ? 'Your role does not have permission to apply discounts.'
-                        : `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(maxAllowedDiscountPct)}%). Please request a role with higher discount permission.`
-            });
-        }
-
-        const orderCustomer = await prisma.customer.findUnique({
-            where: { id: order.customerId },
-            include: { branch: true }
-        });
-        const branch = orderCustomer?.branch;
-        if (branch && branch.discountThresholdEnabled && discountAmount > branch.discountThresholdValue) {
-            return res.status(400).json({ 
-                error: `Discount exceeds branch limit of ${branch.discountThresholdValue} NPR. Please request admin approval.`,
-                exceedsLimit: true,
-                limitValue: branch.discountThresholdValue,
-                requestedValue: discountAmount
-            });
+        const limitCheck = await validateBranchDiscountLimits(prisma, req, order.customerId, discountAmount, baseAmount);
+        if (!limitCheck.ok) {
+            return res.status(limitCheck.status).json(limitCheck.body);
         }
 
         const updatedOrder = await prisma.$transaction(async (tx) => {
