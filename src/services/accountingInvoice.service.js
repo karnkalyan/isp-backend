@@ -915,7 +915,7 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
       const { deactivationDate, ...restPayload } = basePayload;
       payload = {
         ...restPayload,
-        date: convertToNepaliDate(order.orderDate) || basePayload.date,
+        date: dateOnly(order.orderDate) || basePayload.date,
         deActivationDate: deactivationDate,
         salesinvoiceId: /^\d+$/.test(targetAccountingId) ? Number(targetAccountingId) : targetAccountingId
       };
