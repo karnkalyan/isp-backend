@@ -1,9 +1,6 @@
 const axios = require('axios');
 const crypto = require('crypto');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const { execFileSync } = require('child_process');
+const forge = require('node-forge');
 const prisma = require('../../prisma/client.js');
 const NEPALPAY_QR_CODE = 'NEPALPAY_QR';
 
@@ -52,31 +49,19 @@ function normalizePemKey(rawPem) {
 function extractPrivateKeyFromPfx(pfxBase64, pfxPassword) {
   if (!pfxBase64) return '';
   const cleanB64 = String(pfxBase64).replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
-  const tmpFile = path.join(os.tmpdir(), `npi-${crypto.randomUUID()}.pfx`);
-  try {
-    fs.writeFileSync(tmpFile, Buffer.from(cleanB64, 'base64'));
-    const output = execFileSync(
-      'openssl',
-      [
-        'pkcs12',
-        '-in',
-        tmpFile,
-        '-nocerts',
-        '-nodes',
-        '-passin',
-        `pass:${pfxPassword || ''}`
-      ],
-      { encoding: 'utf8', timeout: 5000 }
-    );
-    const match = output.match(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----/);
-    return match ? match[0] : '';
-  } finally {
-    try {
-      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-    } catch {
-      // ignore temp cleanup failure
-    }
+  const pfxDer = forge.util.decode64(cleanB64);
+  const pfxAsn1 = forge.asn1.fromDer(pfxDer);
+  const p12 = forge.pkcs12.pkcs12FromAsn1(pfxAsn1, false, String(pfxPassword || ''));
+
+  const keyBags = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[forge.pki.oids.pkcs8ShroudedKeyBag]
+    || p12.getBags({ bagType: forge.pki.oids.keyBag })[forge.pki.oids.keyBag]
+    || [];
+
+  const bagWithKey = keyBags.find((b) => b && b.key);
+  if (!bagWithKey || !bagWithKey.key) {
+    throw new Error('No private key found inside NEPALPAY QR PFX certificate.');
   }
+  return forge.pki.privateKeyToPem(bagWithKey.key);
 }
 
 class NepalPayQrClient {
