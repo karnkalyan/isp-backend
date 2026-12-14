@@ -3261,8 +3261,9 @@ async function listInvoices(req, res, next) {
     const prisma = req.prisma;
     try {
         const branchFilter = await getBranchFilter(req);
-        const { search, status, page = 1, limit = 10 } = req.query;
-        const skip = (Number(page) - 1) * Number(limit);
+        const { search, status, startDate, endDate, page = 1, limit = 10 } = req.query;
+        const parsedLimit = Math.min(Math.max(Number(limit) || 10, 1), 5000);
+        const skip = (Math.max(Number(page) || 1, 1) - 1) * parsedLimit;
 
         const where = {
             isDeleted: false,
@@ -3273,6 +3274,29 @@ async function listInvoices(req, res, next) {
         };
 
         const andConditions = [];
+        if (startDate || endDate) {
+            const orderDateFilter = {};
+            if (startDate && String(startDate).trim()) {
+                const start = new Date(`${String(startDate).trim()}T00:00:00.000Z`);
+                if (!Number.isNaN(start.getTime())) {
+                    // Adjust from UTC midnight to Nepal local day start (-05:45) if date-only string provided
+                    orderDateFilter.gte = /^\d{4}-\d{2}-\d{2}$/.test(String(startDate).trim())
+                        ? new Date(start.getTime() - (5 * 60 + 45) * 60 * 1000)
+                        : start;
+                }
+            }
+            if (endDate && String(endDate).trim()) {
+                const end = new Date(`${String(endDate).trim()}T23:59:59.999Z`);
+                if (!Number.isNaN(end.getTime())) {
+                    orderDateFilter.lte = /^\d{4}-\d{2}-\d{2}$/.test(String(endDate).trim())
+                        ? new Date(end.getTime() - (5 * 60 + 45) * 60 * 1000)
+                        : end;
+                }
+            }
+            if (Object.keys(orderDateFilter).length > 0) {
+                andConditions.push({ orderDate: orderDateFilter });
+            }
+        }
         if (status === 'paid') {
             where.isPaid = true;
             where.isActive = true;
@@ -3385,7 +3409,7 @@ async function listInvoices(req, res, next) {
                 },
                 orderBy: { orderDate: 'desc' },
                 skip,
-                take: Number(limit)
+                take: parsedLimit
             }),
             prisma.customerOrderManagement.count({ where })
         ]);
