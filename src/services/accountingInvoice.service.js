@@ -141,7 +141,7 @@ function cleanAccountingItemLabel(rawName = '') {
     .trim();
 }
 
-async function buildAccountingItems(prisma, ispId, order, service = null) {
+async function buildAccountingItems(prisma, ispId, order, service = null, { bypassCatalogCache = false } = {}) {
   const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
   const tscRate = number(tscSetting?.value || 10) / 100;
 
@@ -266,9 +266,10 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
         return (refKey && cRef === refKey) || (nameKey && cName === nameKey);
       });
       if (matchedPkgCharge) {
+        const hasDeviceDashPrefix = /^(?:drop\s*wire|ont|router|set\s*top\s*box|stb)\s*-/i.test(String(it.itemName || ''));
         return {
           ...matchedPkgCharge,
-          name: it.itemName || matchedPkgCharge.name,
+          name: hasDeviceDashPrefix ? (it.itemName || matchedPkgCharge.name) : (matchedPkgCharge.name || it.itemName),
           amount: Number(it.itemPrice || 0),
           _fromOrderItem: true
         };
@@ -331,7 +332,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
     try {
       const cacheKey = String(ispId);
       const cached = global.__nepurixItemsCache?.get(cacheKey);
-      if (cached && (Date.now() - cached.ts) < 5 * 60 * 1000) {
+      if (!bypassCatalogCache && cached && (Date.now() - cached.ts) < 5 * 60 * 1000) {
         nepurixItems = cached.items;
       } else {
         nepurixItems = await service.client.item.list().catch(() => []);
@@ -422,8 +423,8 @@ async function buildAccountingItems(prisma, ispId, order, service = null) {
       }
 
       if (match) {
-        if (match.Name) finalName = match.Name;
-        // Prioritize logical OR combining so demo sandbox mismatch flags do not disable taxes
+        // Prioritize logical OR combining so demo sandbox mismatch flags do not disable taxes,
+        // while preserving the local/updated item name rather than reverting to stale Nepurix catalog names.
         if (match.IsTaxable !== undefined) finalIsTaxable = match.IsTaxable === true || finalIsTaxable;
         if (match.IsExcisable !== undefined) finalIsTscApplicable = match.IsExcisable === true || finalIsTscApplicable;
         console.log(`[ACCOUNTING ITEM] "${finalName}" Nepurix match: IsTaxable=${match.IsTaxable}, IsExcisable=${match.IsExcisable} => final: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
@@ -725,7 +726,7 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
     const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
     await ensureFinanceSchemaOnce(prisma);
 
-    const itemsToUse = await buildAccountingItems(prisma, ispId, order, service);
+    const itemsToUse = await buildAccountingItems(prisma, ispId, order, service, { bypassCatalogCache: true });
     const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
     const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
     const tscPct = number(tscSetting?.value || 10);
@@ -904,7 +905,7 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
   let payload = null;
   let apiResult = null;
   try {
-    const itemsToUse = await buildAccountingItems(prisma, ispId, order, service);
+    const itemsToUse = await buildAccountingItems(prisma, ispId, order, service, { bypassCatalogCache: true });
     const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
     const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
     const tscPct = number(tscSetting?.value || 10);
