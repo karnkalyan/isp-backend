@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const prisma = require('../../prisma/client.js');
-const { SERVICE_CODES } = require('../constants/serviceCodes');
+const NEPALPAY_QR_CODE = 'NEPALPAY_QR';
 
 function sanitizeAscii(value, maxLen) {
   return String(value || '')
@@ -114,7 +114,7 @@ class NepalPayQrClient {
         ispId: Number(ispId),
         isActive: true,
         isDeleted: false,
-        service: { code: SERVICE_CODES.NEPALPAY_QR }
+        service: { code: NEPALPAY_QR_CODE }
       },
       include: { service: true }
     });
@@ -130,7 +130,7 @@ class NepalPayQrClient {
         ispId: Number(ispId),
         isActive: true,
         isDeleted: false,
-        service: { code: SERVICE_CODES.NEPALPAY_QR }
+        service: { code: NEPALPAY_QR_CODE }
       },
       include: { service: true }
     });
