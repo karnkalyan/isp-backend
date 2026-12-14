@@ -69,7 +69,16 @@ class NepalPayQrClient {
     this.serviceRecord = serviceRecord;
     this.baseUrl = (serviceRecord?.baseUrl || '').replace(/\/+$/, '');
     this.config = serviceRecord?.config || {};
-    const creds = this.config.defaultCredentials || this.config.credentials || this.config;
+    const creds = {
+      ...(this.config.defaultCredentials || this.config.credentials || this.config)
+    };
+    if (Array.isArray(serviceRecord?.credentials)) {
+      for (const c of serviceRecord.credentials) {
+        if (c?.key && c?.value !== undefined && c?.value !== null && String(c.value) !== '') {
+          creds[c.key] = c.value;
+        }
+      }
+    }
 
     this.merchantId = creds.merchant_id || creds.merchantId || '';
     this.merchantName = creds.merchant_name || creds.merchantName || '';
@@ -101,7 +110,10 @@ class NepalPayQrClient {
         isDeleted: false,
         service: { code: NEPALPAY_QR_CODE }
       },
-      include: { service: true }
+      include: {
+        service: true,
+        credentials: { where: { isActive: true, isDeleted: false } }
+      }
     });
     if (!serviceRecord) {
       throw new Error('NEPALPAY QR service is not enabled for this ISP.');
@@ -117,7 +129,10 @@ class NepalPayQrClient {
         isDeleted: false,
         service: { code: NEPALPAY_QR_CODE }
       },
-      include: { service: true }
+      include: {
+        service: true,
+        credentials: { where: { isActive: true, isDeleted: false } }
+      }
     });
     if (!serviceRecord) {
       return { enabled: false, configured: false };
@@ -306,13 +321,22 @@ class NepalPayQrClient {
     const url = `${this.baseUrl}${this.generateQrPath}`;
     const basicAuth = Buffer.from(`${this.username}:${this.password}`).toString('base64');
 
-    const response = await axios.post(url, requestBody, {
-      timeout: Number(this.config.timeout || 15000),
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Basic ${basicAuth}`
-      }
-    });
+    let response;
+    try {
+      response = await axios.post(url, requestBody, {
+        timeout: Number(this.config.timeout || 15000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Basic ${basicAuth}`
+        }
+      });
+    } catch (httpErr) {
+      const status = httpErr?.response?.status;
+      const errBody = httpErr?.response?.data;
+      const code = errBody?.responseCode || '';
+      const msg = errBody?.responseMessage || errBody?.message || httpErr.message;
+      throw new Error(`NCHL Gateway QR error${status ? ` (${status})` : ''}: ${code ? `${code} - ` : ''}${msg}`);
+    }
 
     const resData = response.data || {};
     const ok =
