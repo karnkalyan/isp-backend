@@ -6,6 +6,7 @@ const {
   generateDynamicQr,
   checkQrPaymentStatus,
   confirmPaymentWebhook,
+  nchlPaymentCallback,
   markQrPaymentPaid,
   listTransactions
 } = require('../controllers/nepalpay.controller');
@@ -18,8 +19,9 @@ module.exports = (prisma) => {
     next();
   });
 
-  // NCHL NEPALPAY QR Payment Confirmation webhook
+  // NCHL NEPALPAY QR Payment Confirmation & Payment Posting Callback webhooks
   router.post('/confirm-payment', confirmPaymentWebhook);
+  router.post('/payment/callback', nchlPaymentCallback);
 
   // Authenticated customer & staff endpoints
   router.get('/status', isAuthenticated(prisma), getNepalPayStatus);

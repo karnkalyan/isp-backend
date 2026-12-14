@@ -43,6 +43,7 @@ model Branch {
   allowTrialToActive       Boolean @default(true)
   walletBalance            Float   @default(0)
   isReseller               Boolean @default(false)
+  showNepalPayQr           Boolean @default(false)
   accountingFinTag         String?
   accountingFinTagCategory String?
   smsEnabled               Boolean @default(true)
@@ -2854,9 +2855,12 @@ model CustomerNotificationLog {
 model NepalPayQrTransaction {
   id               Int       @id @default(autoincrement())
   ispId            Int
-  customerId       Int
+  customerId       Int?
   orderId          Int?
   packagePriceId   Int?
+  purpose          String    @default("CUSTOMER_PAYMENT") @db.VarChar(32)
+  targetBranchId   Int?
+  walletCredited   Boolean   @default(false)
   traceId          String    @unique(map: "uniq_nepalpay_traceId") @db.VarChar(80)
   billNumber       String    @db.VarChar(80)
   amount           Decimal   @db.Decimal(12, 2)

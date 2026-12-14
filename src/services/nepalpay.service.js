@@ -1,352 +1,390 @@
 const axios = require('axios');
 const crypto = require('crypto');
-const QRCode = require('qrcode');
-const prisma = require('../../prisma/client');
-const { SERVICE_CODES } = require('../lib/serviceConstants');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { prisma } = require('../lib/prisma');
+const { SERVICE_CODES } = require('../constants/serviceCodes');
 
-/**
- * Compute ISO/IEC 13239 CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF)
- * as required by EMVCo / NEPALPAY QR tag 63.
- */
-function crc16Ccitt(str) {
-    let crc = 0xFFFF;
-    for (let i = 0; i < str.length; i++) {
-        crc ^= (str.charCodeAt(i) & 0xFF) << 8;
-        for (let bit = 0; bit < 8; bit++) {
-            if ((crc & 0x8000) !== 0) {
-                crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
-            } else {
-                crc = (crc << 1) & 0xFFFF;
-            }
-        }
-    }
-    return crc.toString(16).toUpperCase().padStart(4, '0');
+function sanitizeAscii(value, maxLen) {
+  return String(value || '')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .trim()
+    .slice(0, maxLen);
 }
 
-function tlv(tag, value) {
-    const str = String(value ?? '');
-    if (!str) return '';
-    const len = String(str.length).padStart(2, '0');
-    return `${tag}${len}${str}`;
+function formatTlv(tag, value) {
+  const str = String(value || '');
+  const len = Buffer.byteLength(str, 'utf8').toString().padStart(2, '0');
+  return `${tag}${len}${str}`;
+}
+
+function crc16Ccitt(payload) {
+  let crc = 0xffff;
+  for (let i = 0; i < payload.length; i++) {
+    crc ^= payload.charCodeAt(i) << 8;
+    for (let j = 0; j < 8; j++) {
+      if (crc & 0x8000) {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      } else {
+        crc = (crc << 1) & 0xffff;
+      }
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+
+function formatLocalIsoDateTime(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function normalizePemKey(rawPem) {
+  if (!rawPem) return '';
+  let pem = String(rawPem).trim().replace(/\\n/g, '\n');
+  if (!pem.includes('BEGIN ')) {
+    pem = `-----BEGIN PRIVATE KEY-----\n${pem}\n-----END PRIVATE KEY-----`;
+  }
+  return pem;
+}
+
+function extractPrivateKeyFromPfx(pfxBase64, pfxPassword) {
+  if (!pfxBase64) return '';
+  const cleanB64 = String(pfxBase64).replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+  const tmpFile = path.join(os.tmpdir(), `npi-${crypto.randomUUID()}.pfx`);
+  try {
+    fs.writeFileSync(tmpFile, Buffer.from(cleanB64, 'base64'));
+    const output = execFileSync(
+      'openssl',
+      [
+        'pkcs12',
+        '-in',
+        tmpFile,
+        '-nocerts',
+        '-nodes',
+        '-passin',
+        `pass:${pfxPassword || ''}`
+      ],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    const match = output.match(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----/);
+    return match ? match[0] : '';
+  } finally {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore temp cleanup failure
+    }
+  }
 }
 
 class NepalPayQrClient {
-    #config;
+  constructor(serviceRecord) {
+    this.serviceRecord = serviceRecord;
+    this.baseUrl = (serviceRecord?.baseUrl || '').replace(/\/+$/, '');
+    this.config = serviceRecord?.config || {};
+    const creds = this.config.defaultCredentials || this.config.credentials || this.config;
 
-    constructor(config) {
-        this.#config = config;
+    this.merchantId = creds.merchant_id || creds.merchantId || '';
+    this.merchantName = creds.merchant_name || creds.merchantName || '';
+    this.merchantCategoryCode = String(creds.merchant_category_code || creds.merchantCategoryCode || '4814');
+    this.merchantCountry = creds.merchant_country || creds.merchantCountry || 'NP';
+    this.merchantCity = creds.merchant_city || creds.merchantCity || 'Kathmandu';
+    this.merchantPostalCode = String(creds.merchant_postal_code || creds.merchantPostalCode || '44600');
+    this.merchantLanguage = creds.merchant_language || creds.merchantLanguage || 'en';
+    this.terminalId = creds.terminal_id || creds.terminalId || 'TERM01';
+    this.acquirerId = creds.acquirer_id || creds.acquirerId || '';
+    this.userId = creds.user_id || creds.userId || creds.username || '';
+    this.username = creds.username || '';
+    this.password = creds.password || '';
+    this.privateKeyPem = creds.private_key_pem || creds.privateKeyPem || '';
+    this.pfxBase64 = creds.pfx_base64 || creds.pfxBase64 || '';
+    this.pfxPassword = creds.pfx_password || creds.pfxPassword || '';
+    this.apiKey = creds.api_key || creds.apiKey || '';
+    this.callbackUsername = creds.callback_username || creds.callbackUsername || this.username || '';
+    this.callbackPassword = creds.callback_password || creds.callbackPassword || this.password || '';
+    this.generateQrPath = creds.generate_qr_path || creds.generateQrPath || '/qr/generateQR/gateway';
+    this.statusCheckPath = creds.status_check_path || creds.statusCheckPath || '';
+  }
+
+  static async create(ispId) {
+    const serviceRecord = await prisma.iSPService.findFirst({
+      where: {
+        ispId: Number(ispId),
+        isActive: true,
+        isDeleted: false,
+        service: { code: SERVICE_CODES.NEPALPAY_QR }
+      },
+      include: { service: true }
+    });
+    if (!serviceRecord) {
+      throw new Error('NEPALPAY QR service is not enabled for this ISP.');
+    }
+    return new NepalPayQrClient(serviceRecord);
+  }
+
+  static async getServiceStatus(ispId) {
+    const serviceRecord = await prisma.iSPService.findFirst({
+      where: {
+        ispId: Number(ispId),
+        isActive: true,
+        isDeleted: false,
+        service: { code: SERVICE_CODES.NEPALPAY_QR }
+      },
+      include: { service: true }
+    });
+    if (!serviceRecord) {
+      return { enabled: false, configured: false };
+    }
+    const client = new NepalPayQrClient(serviceRecord);
+    return {
+      enabled: true,
+      configured: Boolean(
+        client.baseUrl &&
+        client.merchantId &&
+        client.merchantName &&
+        client.username &&
+        client.password &&
+        (client.privateKeyPem || client.pfxBase64)
+      )
+    };
+  }
+
+  resolvePrivateKeyPem() {
+    if (this.privateKeyPem) {
+      return normalizePemKey(this.privateKeyPem);
+    }
+    if (this.pfxBase64) {
+      return extractPrivateKeyFromPfx(this.pfxBase64, this.pfxPassword);
+    }
+    return '';
+  }
+
+  /**
+   * Gateway_QR.pdf Token Generation:
+   * acquirerId+","+merchantId+","+merchantCategoryCode+","+transactionCurrency+","+transactionAmount+","+billNumber+","+userId
+   * Signed with SHA256withRSA and base64-encoded.
+   */
+  signGatewayToken({ transactionCurrency, transactionAmount, billNumber }) {
+    const pem = this.resolvePrivateKeyPem();
+    if (!pem) {
+      throw new Error('NEPALPAY QR RSA private key (private_key_pem or pfx_base64) is not configured.');
+    }
+    const rawString = [
+      this.acquirerId,
+      this.merchantId,
+      this.merchantCategoryCode,
+      String(transactionCurrency),
+      String(transactionAmount),
+      String(billNumber),
+      this.userId
+    ].join(',');
+
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(rawString, 'utf8');
+    signer.end();
+    return signer.sign(pem, 'base64');
+  }
+
+  /**
+   * Legacy / generic payload signer kept for backwards compatibility
+   */
+  signPayload(payloadString) {
+    const pem = this.resolvePrivateKeyPem();
+    if (!pem) return '';
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(payloadString);
+    signer.end();
+    return signer.sign(pem, 'base64');
+  }
+
+  /**
+   * Verify NCHL Payment Posting Callback HTTP Basic Auth and HMAC-SHA256 signature.
+   * Gateway_QR.pdf Section 1.2.1:
+   * Signature Algorithm: HMAC-SHA256
+   * Signature String: txnId + billNumber
+   */
+  verifyCallbackAuthAndSignature(headers = {}, body = {}) {
+    if (this.callbackUsername || this.callbackPassword) {
+      const authHeader = String(headers.authorization || headers.Authorization || '');
+      if (!authHeader.startsWith('Basic ')) {
+        return { ok: false, reason: 'Missing Basic Authorization header.' };
+      }
+      const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
+      const sepIdx = decoded.indexOf(':');
+      const user = sepIdx >= 0 ? decoded.slice(0, sepIdx) : decoded;
+      const pass = sepIdx >= 0 ? decoded.slice(sepIdx + 1) : '';
+      if (user !== this.callbackUsername || pass !== this.callbackPassword) {
+        return { ok: false, reason: 'Invalid Basic Auth credentials.' };
+      }
     }
 
-    static async create(ispId) {
-        if (!ispId) {
-            throw new Error('ISP ID is required to create a NEPALPAY QR client.');
-        }
+    if (this.apiKey) {
+      const providedSig = String(body.signature || '').trim();
+      if (!providedSig) {
+        return { ok: false, reason: 'Missing callback signature.' };
+      }
+      const txnId = String(body.txnId || '');
+      const billNumber = String(body.billNumber || '');
+      const sigData = `${txnId}${billNumber}`;
+      const expectedHex = crypto.createHmac('sha256', this.apiKey).update(sigData, 'utf8').digest('hex');
+      const expectedB64 = crypto.createHmac('sha256', this.apiKey).update(sigData, 'utf8').digest('base64');
 
-        const service = await prisma.iSPService.findFirst({
-            where: {
-                ispId: Number(ispId),
-                service: { code: SERVICE_CODES.NEPALPAY_QR },
-                isActive: true,
-                isEnabled: true,
-                isDeleted: false
-            },
-            include: {
-                service: true,
-                credentials: {
-                    where: { isActive: true, isDeleted: false },
-                    orderBy: { createdAt: 'desc' }
-                }
-            }
-        });
+      const matchesHex =
+        providedSig.length === expectedHex.length &&
+        crypto.timingSafeEqual(Buffer.from(providedSig.toLowerCase()), Buffer.from(expectedHex.toLowerCase()));
+      const matchesB64 =
+        providedSig.length === expectedB64.length &&
+        crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedB64));
 
-        if (!service) {
-            throw new Error(`NEPALPAY QR service is not configured or enabled for ISP ID: ${ispId}`);
-        }
-
-        const credentials = {};
-        service.credentials.forEach((cred) => {
-            credentials[cred.key] = cred.value;
-        });
-
-        if (!credentials.merchant_id || !credentials.merchant_name) {
-            throw new Error('Missing NEPALPAY QR credentials. Required: merchant_id, merchant_name');
-        }
-
-        return new NepalPayQrClient({
-            ispId: Number(ispId),
-            baseUrl: String(service.baseUrl || credentials.base_url || '').replace(/\/+$/, ''),
-            merchantId: String(credentials.merchant_id).trim(),
-            merchantName: String(credentials.merchant_name).trim(),
-            merchantCategoryCode: String(credentials.merchant_category_code || '4814').trim(),
-            merchantCity: String(credentials.merchant_city || 'Kathmandu').trim(),
-            merchantPostalCode: String(credentials.merchant_postal_code || '44600').trim(),
-            terminalId: String(credentials.terminal_id || 'TERM01').trim(),
-            acquirerId: String(credentials.acquirer_id || '').trim(),
-            username: String(credentials.username || '').trim(),
-            password: String(credentials.password || '').trim(),
-            privateKeyPem: String(credentials.private_key_pem || '').trim(),
-            generateQrPath: String(credentials.generate_qr_path || '/nQR/v1/merchant-qr').trim(),
-            statusCheckPath: String(credentials.status_check_path || '/nQR/v1/check-txn-status').trim(),
-        });
+      if (!matchesHex && !matchesB64) {
+        return { ok: false, reason: 'Invalid HMAC-SHA256 callback signature.' };
+      }
     }
 
-    static async getServiceStatus(ispId) {
-        try {
-            const service = await prisma.iSPService.findFirst({
-                where: {
-                    ispId: Number(ispId),
-                    service: { code: SERVICE_CODES.NEPALPAY_QR },
-                    isDeleted: false
-                },
-                include: {
-                    service: true,
-                    credentials: {
-                        where: { isActive: true, isDeleted: false }
-                    }
-                }
-            });
+    return { ok: true };
+  }
 
-            if (!service) {
-                return { enabled: false, configured: false, message: 'Service not configured' };
-            }
+  buildEmvCoDynamicQr({ amount, billNumber, traceId, purpose }) {
+    const formattedAmount = Number(amount || 0).toFixed(2);
+    const merchantInfo = formatTlv('00', 'NP.NCHL.MERCHANT') + formatTlv('01', this.merchantId);
+    const additionalData =
+      formatTlv('01', sanitizeAscii(billNumber, 25)) +
+      formatTlv('05', sanitizeAscii(traceId, 25)) +
+      formatTlv('07', sanitizeAscii(this.terminalId, 25)) +
+      (purpose ? formatTlv('08', sanitizeAscii(purpose, 25)) : '');
 
-            const creds = {};
-            service.credentials.forEach((c) => { creds[c.key] = c.value; });
-            const configured = Boolean(creds.merchant_id && creds.merchant_name);
+    const payloadWithoutCrc =
+      formatTlv('00', '01') +
+      formatTlv('01', '12') +
+      formatTlv('29', merchantInfo) +
+      formatTlv('52', sanitizeAscii(this.merchantCategoryCode, 4)) +
+      formatTlv('53', '524') +
+      formatTlv('54', formattedAmount) +
+      formatTlv('58', sanitizeAscii(this.merchantCountry || 'NP', 2)) +
+      formatTlv('59', sanitizeAscii(this.merchantName, 25)) +
+      formatTlv('60', sanitizeAscii(this.merchantCity || 'Kathmandu', 15)) +
+      formatTlv('62', additionalData) +
+      '6304';
 
-            return {
-                enabled: Boolean(service.isActive && service.isEnabled),
-                configured,
-                isActive: service.isActive,
-                isEnabled: service.isEnabled,
-                hasValidCredentials: configured,
-                serviceName: service.service?.name || 'NEPALPAY QR',
-                merchantName: creds.merchant_name || null,
-                lastUpdated: service.updatedAt
-            };
-        } catch (error) {
-            return { enabled: false, configured: false, error: error.message };
-        }
+    const crc = crc16Ccitt(payloadWithoutCrc);
+    return `${payloadWithoutCrc}${crc}`;
+  }
+
+  async generateDynamicQr({ amount, billNumber, referenceLabel, purpose, expiresInMinutes = 15 }) {
+    if (!this.baseUrl) {
+      throw new Error('NEPALPAY QR Base URL is not configured.');
+    }
+    if (!this.merchantId || !this.merchantName) {
+      throw new Error('NEPALPAY QR merchant_id and merchant_name are required.');
+    }
+    if (!this.username || !this.password) {
+      throw new Error('NEPALPAY QR Basic Auth username and password are required.');
     }
 
-    getMerchantSummary() {
-        return {
-            merchantId: this.#config.merchantId,
-            merchantName: this.#config.merchantName,
-            terminalId: this.#config.terminalId,
-            hasApiCredentials: Boolean(this.#config.baseUrl && this.#config.username && this.#config.password)
-        };
+    const numericAmount = Number(Number(amount || 0).toFixed(2));
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      throw new Error('Transaction amount must be greater than 0.');
     }
 
-    signPayload(payloadString) {
-        if (!this.#config.privateKeyPem) return null;
-        try {
-            const signer = crypto.createSign('RSA-SHA256');
-            signer.update(payloadString);
-            signer.end();
-            return signer.sign(this.#config.privateKeyPem, 'base64');
-        } catch (err) {
-            console.warn('[NEPALPAY_QR] RSA sign skipped:', err.message);
-            return null;
-        }
+    const cleanBill = sanitizeAscii(billNumber || `NP${Date.now()}`, 25);
+    const cleanRef = sanitizeAscii(referenceLabel || cleanBill, 25);
+    const transactionCurrency = 524;
+    const amountStr = numericAmount.toFixed(2);
+    const expDate = new Date(Date.now() + expiresInMinutes * 60 * 1000);
+    const qrExpirationDate = formatLocalIsoDateTime(expDate);
+
+    const token = this.signGatewayToken({
+      transactionCurrency,
+      transactionAmount: amountStr,
+      billNumber: cleanBill
+    });
+
+    const requestBody = {
+      billNumber: cleanBill,
+      referenceLabel: cleanRef,
+      qrExpirationDate,
+      merchantId: this.merchantId,
+      merchantName: sanitizeAscii(this.merchantName, 25),
+      merchantCategoryCode: this.merchantCategoryCode,
+      merchantCountry: this.merchantCountry,
+      merchantCity: this.merchantCity,
+      merchantPostalCode: this.merchantPostalCode,
+      merchantLanguage: this.merchantLanguage,
+      transactionCurrency,
+      transactionAmount: numericAmount,
+      ...(purpose ? { purposeOfTransaction: sanitizeAscii(purpose, 50) } : {}),
+      token
+    };
+
+    const url = `${this.baseUrl}${this.generateQrPath}`;
+    const basicAuth = Buffer.from(`${this.username}:${this.password}`).toString('base64');
+
+    const response = await axios.post(url, requestBody, {
+      timeout: Number(this.config.timeout || 15000),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Basic ${basicAuth}`
+      }
+    });
+
+    const resData = response.data || {};
+    const ok =
+      String(resData.responseCode || '') === '000' ||
+      String(resData.responseStatus || '').toUpperCase() === 'SUCCESS';
+
+    if (!ok || !resData.data?.qrString) {
+      const msg = resData.responseMessage || resData.message || 'NCHL Gateway QR generation failed.';
+      throw new Error(`${msg}${resData.responseCode ? ` (${resData.responseCode})` : ''}`);
     }
 
-    /**
-     * Build EMVCo / NEPALPAY Dynamic QR payload (Point of Initiation = 12).
-     */
-    buildEmvCoDynamicQr({ amount, billNumber, traceId, description }) {
-        const formattedAmount = Number(amount).toFixed(2);
-        const merchantInfo = [
-            tlv('00', 'np.com.nchl.nepalpay'),
-            tlv('01', this.#config.merchantId),
-            this.#config.terminalId ? tlv('02', this.#config.terminalId) : '',
-            this.#config.acquirerId ? tlv('03', this.#config.acquirerId) : ''
-        ].join('');
+    return {
+      qrString: resData.data.qrString,
+      validationTraceId: resData.data.validationTraceId || cleanRef,
+      billNumber: cleanBill,
+      referenceLabel: cleanRef,
+      qrExpirationDate,
+      rawResponse: resData
+    };
+  }
 
-        const additionalData = [
-            tlv('01', String(billNumber || traceId).slice(0, 25)),
-            tlv('05', String(traceId).slice(0, 25)),
-            this.#config.terminalId ? tlv('07', this.#config.terminalId.slice(0, 25)) : '',
-            description ? tlv('08', String(description).slice(0, 25)) : ''
-        ].join('');
-
-        const payloadWithoutCrc = [
-            tlv('00', '01'),                                            // Payload Format Indicator
-            tlv('01', '12'),                                            // 12 = Dynamic QR
-            tlv('26', merchantInfo),                                    // NEPALPAY Merchant Account Info
-            tlv('52', this.#config.merchantCategoryCode.slice(0, 4)),   // MCC
-            tlv('53', '524'),                                           // Currency NPR (ISO 4217 = 524)
-            tlv('54', formattedAmount),                                 // Transaction Amount
-            tlv('58', 'NP'),                                            // Country Code
-            tlv('59', this.#config.merchantName.slice(0, 25)),          // Merchant Name
-            tlv('60', this.#config.merchantCity.slice(0, 15)),          // Merchant City
-            this.#config.merchantPostalCode ? tlv('61', this.#config.merchantPostalCode.slice(0, 10)) : '',
-            tlv('62', additionalData),                                  // Additional Data (Bill / Trace ID)
-            '6304'                                                      // CRC Tag + Length
-        ].join('');
-
-        const crc = crc16Ccitt(payloadWithoutCrc);
-        return `${payloadWithoutCrc}${crc}`;
+  async checkTransactionStatus(traceId, billNumber) {
+    if (!this.baseUrl || !this.statusCheckPath) {
+      return null;
     }
 
-    async _getBasicAuthHeader() {
-        const token = Buffer.from(`${this.#config.username}:${this.#config.password}`).toString('base64');
-        return `Basic ${token}`;
-    }
+    const url = `${this.baseUrl}${this.statusCheckPath}`;
+    const basicAuth = Buffer.from(`${this.username}:${this.password}`).toString('base64');
 
-    async testConnection() {
-        try {
-            const sampleQr = this.buildEmvCoDynamicQr({
-                amount: 10,
-                billNumber: 'TEST-1001',
-                traceId: `TEST-${Date.now()}`,
-                description: 'Connection Test'
-            });
-            const qrImageDataUrl = await QRCode.toDataURL(sampleQr, { width: 240, margin: 1 });
-            return {
-                connected: true,
-                message: 'NEPALPAY Dynamic QR configuration is valid',
-                data: {
-                    merchantId: this.#config.merchantId,
-                    merchantName: this.#config.merchantName,
-                    apiConfigured: Boolean(this.#config.baseUrl && this.#config.username && this.#config.password),
-                    sampleQrLength: sampleQr.length,
-                    hasQrImage: Boolean(qrImageDataUrl)
-                }
-            };
-        } catch (error) {
-            return {
-                connected: false,
-                message: error.message
-            };
-        }
-    }
+    const payload = {
+      merchantId: this.merchantId,
+      validationTraceId: traceId,
+      billNumber
+    };
 
-    /**
-     * Generate a Dynamic QR via NCHL API when configured, or EMVCo Dynamic QR payload + PNG DataURL.
-     */
-    async generateDynamicQr({ amount, billNumber, traceId, description }) {
-        const numericAmount = Math.round(Number(amount || 0) * 100) / 100;
-        if (!numericAmount || numericAmount <= 0) {
-            throw new Error('Valid positive amount is required to generate NEPALPAY Dynamic QR.');
-        }
+    const response = await axios.post(url, payload, {
+      timeout: Number(this.config.timeout || 15000),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Basic ${basicAuth}`
+      }
+    });
 
-        let qrString = null;
-        let qrImageBase64 = null;
-        let validationTraceId = traceId;
-        let source = 'EMVCO_LOCAL';
+    const data = response.data || {};
+    const statusStr = String(data.responseStatus || data.status || data.data?.status || '').toUpperCase();
+    const codeStr = String(data.responseCode || '');
+    const isPaid =
+      ['SUCCESS', 'COMPLETED', 'PAID', 'SETTLED'].includes(statusStr) &&
+      (!codeStr || codeStr === '000' || codeStr === '0');
 
-        if (this.#config.baseUrl && this.#config.username && this.#config.password) {
-            try {
-                const endpoint = `${this.#config.baseUrl}${this.#config.generateQrPath.startsWith('/') ? '' : '/'}${this.#config.generateQrPath}`;
-                const payload = {
-                    merchantId: this.#config.merchantId,
-                    merchantName: this.#config.merchantName,
-                    merchantCategoryCode: this.#config.merchantCategoryCode,
-                    merchantCity: this.#config.merchantCity,
-                    merchantPostalCode: this.#config.merchantPostalCode,
-                    terminalId: this.#config.terminalId,
-                    acquirerId: this.#config.acquirerId || undefined,
-                    amount: numericAmount.toFixed(2),
-                    currency: 'NPR',
-                    pointOfInitialization: 12,
-                    merchantBillNo: billNumber,
-                    merchantTxnRef: traceId,
-                    narration: description || `Payment ${billNumber}`
-                };
-                const sigInput = `${billNumber},${this.#config.merchantId},${this.#config.merchantName},${traceId},${numericAmount.toFixed(2)}`;
-                const signature = this.signPayload(sigInput);
-                if (signature) payload.signature = signature;
-
-                const response = await axios.post(endpoint, payload, {
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Authorization: await this._getBasicAuthHeader()
-                    },
-                    timeout: 15000
-                });
-
-                const respData = response.data?.data || response.data || {};
-                if (respData.qrString || respData.qr_string || respData.qrCode) {
-                    qrString = respData.qrString || respData.qr_string || respData.qrCode;
-                    source = 'NCHL_API';
-                }
-                if (respData.qrImage || respData.qrImageBase64) {
-                    const rawImg = respData.qrImage || respData.qrImageBase64;
-                    qrImageBase64 = rawImg.startsWith('data:image') ? rawImg : `data:image/png;base64,${rawImg}`;
-                }
-                if (respData.validationTraceId || respData.traceId || respData.request_id) {
-                    validationTraceId = String(respData.validationTraceId || respData.traceId || respData.request_id);
-                }
-            } catch (apiErr) {
-                console.warn('[NEPALPAY_QR] Remote NCHL API call failed, using EMVCo dynamic QR fallback:', apiErr.message);
-            }
-        }
-
-        if (!qrString) {
-            qrString = this.buildEmvCoDynamicQr({
-                amount: numericAmount,
-                billNumber,
-                traceId: validationTraceId,
-                description
-            });
-        }
-
-        const qrImageDataUrl = qrImageBase64 || await QRCode.toDataURL(qrString, {
-            width: 320,
-            margin: 2,
-            errorCorrectionLevel: 'M'
-        });
-
-        return {
-            traceId: validationTraceId,
-            billNumber,
-            amount: numericAmount,
-            currency: 'NPR',
-            merchantId: this.#config.merchantId,
-            merchantName: this.#config.merchantName,
-            qrString,
-            qrImageDataUrl,
-            source
-        };
-    }
-
-    async checkTransactionStatus({ traceId, billNumber }) {
-        if (!this.#config.baseUrl || !this.#config.username || !this.#config.password) {
-            return { checkedRemote: false, status: 'PENDING' };
-        }
-
-        try {
-            const endpoint = `${this.#config.baseUrl}${this.#config.statusCheckPath.startsWith('/') ? '' : '/'}${this.#config.statusCheckPath}`;
-            const response = await axios.post(
-                endpoint,
-                {
-                    merchant_id: this.#config.merchantId,
-                    request_id: traceId,
-                    merchantBillNo: billNumber,
-                    username: this.#config.username
-                },
-                {
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Authorization: await this._getBasicAuthHeader()
-                    },
-                    timeout: 10000
-                }
-            );
-            const data = response.data?.data || response.data || {};
-            const rawStatus = String(data.status || data.txnStatus || data.creditStatus || '').toUpperCase();
-            const isPaid = ['SUCCESS', 'COMPLETED', 'PAID', 'APPROVED'].includes(rawStatus);
-            return {
-                checkedRemote: true,
-                status: isPaid ? 'SUCCESS' : (rawStatus || 'PENDING'),
-                paymentRef: data.paymentRef || data.transactionId || data.txnId || null,
-                raw: data
-            };
-        } catch (err) {
-            return { checkedRemote: false, status: 'PENDING', error: err.message };
-        }
-    }
+    return {
+      paid: isPaid,
+      status: statusStr || 'PENDING',
+      paymentRef: data.data?.txnId || data.txnId || data.transactionId || traceId,
+      rawResponse: data
+    };
+  }
 }
 
-module.exports = { NepalPayQrClient };
+module.exports = NepalPayQrClient;
