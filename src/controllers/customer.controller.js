@@ -1782,7 +1782,7 @@ async function createCustomer(req, res, next) {
             isDeleted: false,
             isPaid: false,
             ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
-            ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
+            ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
             items: {
               create: initialItems
             }
@@ -5254,7 +5254,7 @@ const subscribePackage = async (req, res, next) => {
           isDeleted: false,
           isPaid: true,
           ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
-          ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
+          ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
           items: {
             create: orderItemsData.map(it => ({
               itemName: it.itemName,

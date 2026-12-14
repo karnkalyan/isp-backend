@@ -1322,7 +1322,7 @@ const processPayment = async (req, res, next) => {
           isDeleted: false,
           isPaid: true,
           ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
-          ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
+          ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
           paymentId: 'ESEWA_TOKEN',
           paymentMethodId: esewaPaymentMethod?.id || null,
           items: {

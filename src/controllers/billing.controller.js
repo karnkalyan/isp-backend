@@ -3176,7 +3176,7 @@ async function generateManualInvoice(req, res, next) {
                     isPaid: false,
                     isActive: true,
                     ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
-                    ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
+                    ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
                     items: {
                         create: items.map(i => ({
                             itemName: i.itemName,

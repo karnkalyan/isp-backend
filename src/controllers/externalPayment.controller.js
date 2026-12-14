@@ -1032,7 +1032,7 @@ const processPayment = async (req, res) => {
             isDeleted: false,
             isPaid: true,
             ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
-            ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
+            ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
             paymentId: `EXTERNAL_${paymentMode}`,
             paymentMethodId: billingMethod?.id || null,
             items: {
@@ -1546,7 +1546,7 @@ async function resyncSingleFailedRecord(req, failedRecord) {
         isDeleted: false,
         isPaid: true,
         ...(allocated.invoiceId ? { invoiceId: allocated.invoiceId } : {}),
-        ...(allocated.fiscalYearId ? { fiscalYear: { connect: { id: allocated.fiscalYearId } } } : {}),
+        ...(allocated.fiscalYearId ? { fiscalYearId: allocated.fiscalYearId } : {}),
         paymentId: `EXTERNAL_${paymentMode}`,
         paymentMethodId: billingMethod?.id || null,
         items: {
