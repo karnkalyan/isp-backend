@@ -1304,7 +1304,7 @@ const processPayment = async (req, res, next) => {
 
       // D. Create Order Management Record
       const allocated = await allocateNextBranchInvoiceNumber(tx, {
-        ispId,
+        ispId: req.ispId || customer.ispId,
         customerId: customer.id,
         branchId: customer.branchId,
         subBranchId: customer.subBranchId
@@ -1570,7 +1570,7 @@ const confirmPayment = async (req, res) => {
 
       // Create Order Management Record
       const allocated = await allocateNextBranchInvoiceNumber(tx, {
-        ispId,
+        ispId: req.ispId || customer.ispId,
         customerId: customer.id,
         branchId: customer.branchId,
         subBranchId: customer.subBranchId

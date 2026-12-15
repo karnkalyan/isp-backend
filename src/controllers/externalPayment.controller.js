@@ -1014,7 +1014,7 @@ const processPayment = async (req, res) => {
       }
       if (!newOrder) {
         const allocated = await allocateNextBranchInvoiceNumber(tx, {
-          ispId,
+          ispId: req.ispId || customer.ispId,
           customerId: customer.id,
           branchId: customer.branchId,
           subBranchId: customer.subBranchId
