@@ -33,8 +33,10 @@ function crc16Ccitt(payload) {
 }
 
 function formatLocalIsoDateTime(date = new Date()) {
+  // Always format in Nepal Time (UTC+05:45) since Docker runs in UTC and NCHL expects local NPT without offset
+  const npt = new Date(date.getTime() + (5 * 60 + 45) * 60 * 1000);
   const pad = (n) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return `${npt.getUTCFullYear()}-${pad(npt.getUTCMonth() + 1)}-${pad(npt.getUTCDate())}T${pad(npt.getUTCHours())}:${pad(npt.getUTCMinutes())}:${pad(npt.getUTCSeconds())}`;
 }
 
 function normalizePemKey(rawPem) {
