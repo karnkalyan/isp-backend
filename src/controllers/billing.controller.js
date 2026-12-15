@@ -148,21 +148,12 @@ function getMaxAllowedDiscountPercent(req) {
     if (perms.includes('finance_discount_up_to_60')) return 60;
     if (perms.includes('finance_discount_up_to_50')) return 50;
     if (perms.includes('finance_enable_discount_in_invoice')) {
-        return 49.99;
+        return 50;
     }
     return 0;
 }
 
 async function validateBranchDiscountLimits(prisma, req, customerId, discountAmount, baseAmount) {
-    const roleMaxPct = getMaxAllowedDiscountPercent(req);
-    if (roleMaxPct <= 0) {
-        return {
-            ok: false,
-            status: 403,
-            body: { error: 'Your role does not have permission to apply discounts.' }
-        };
-    }
-
     const orderCustomer = await prisma.customer.findUnique({
         where: { id: customerId },
         include: {
@@ -176,47 +167,54 @@ async function validateBranchDiscountLimits(prisma, req, customerId, discountAmo
 
     const effectiveDiscountPct = baseAmount > 0 ? Math.round((discountAmount / baseAmount) * 10000) / 100 : 0;
 
-    if (pctLimitBranch && String(pctLimitBranch.commissionType || 'PERCENTAGE').toUpperCase() === 'PERCENTAGE') {
-        const branchMaxPct = Math.max(0, Number(pctLimitBranch.commissionValue || 0));
-        const cappedMaxPct = Math.min(roleMaxPct, branchMaxPct);
-        if (baseAmount > 0 && effectiveDiscountPct > cappedMaxPct) {
+    if (pctLimitBranch) {
+        if (String(pctLimitBranch.commissionType || 'PERCENTAGE').toUpperCase() === 'PERCENTAGE') {
+            const branchMaxPct = Math.max(0, Number(pctLimitBranch.commissionValue || 0));
+            if (baseAmount > 0 && effectiveDiscountPct > branchMaxPct) {
+                return {
+                    ok: false,
+                    status: 403,
+                    body: {
+                        error: `Discount of ${effectiveDiscountPct}% exceeds branch "${pctLimitBranch.name}" limit (${branchMaxPct}%).`,
+                        exceedsLimit: true,
+                        limitValue: branchMaxPct,
+                        requestedValue: effectiveDiscountPct
+                    }
+                };
+            }
+        } else {
+            const branchMaxNpr = Math.max(0, Number(pctLimitBranch.commissionValue || 0));
+            if (discountAmount > branchMaxNpr) {
+                return {
+                    ok: false,
+                    status: 400,
+                    body: {
+                        error: `Discount of ${discountAmount} NPR exceeds branch "${pctLimitBranch.name}" limit of ${branchMaxNpr} NPR.`,
+                        exceedsLimit: true,
+                        limitValue: branchMaxNpr,
+                        requestedValue: discountAmount
+                    }
+                };
+            }
+        }
+    } else {
+        const roleMaxPct = getMaxAllowedDiscountPercent(req);
+        if (roleMaxPct <= 0) {
+            return {
+                ok: false,
+                status: 403,
+                body: { error: 'Your role does not have permission to apply discounts.' }
+            };
+        }
+        if (baseAmount > 0 && effectiveDiscountPct > roleMaxPct) {
             return {
                 ok: false,
                 status: 403,
                 body: {
-                    error: branchMaxPct < roleMaxPct
-                        ? `Discount of ${effectiveDiscountPct}% exceeds branch "${pctLimitBranch.name}" limit (${branchMaxPct}%).`
-                        : `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(roleMaxPct)}%). Please request a role with higher discount permission.`,
-                    exceedsLimit: true,
-                    limitValue: cappedMaxPct,
-                    requestedValue: effectiveDiscountPct
+                    error: `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(roleMaxPct)}%). Please request a role with higher discount permission.`
                 }
             };
         }
-    } else if (pctLimitBranch && String(pctLimitBranch.commissionType || '').toUpperCase() === 'STATIC') {
-        const branchMaxNpr = Math.max(0, Number(pctLimitBranch.commissionValue || 0));
-        if (discountAmount > branchMaxNpr) {
-            return {
-                ok: false,
-                status: 400,
-                body: {
-                    error: `Discount of ${discountAmount} NPR exceeds branch "${pctLimitBranch.name}" limit of ${branchMaxNpr} NPR.`,
-                    exceedsLimit: true,
-                    limitValue: branchMaxNpr,
-                    requestedValue: discountAmount
-                }
-            };
-        }
-    }
-
-    if (baseAmount > 0 && effectiveDiscountPct > roleMaxPct) {
-        return {
-            ok: false,
-            status: 403,
-            body: {
-                error: `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(roleMaxPct)}%). Please request a role with higher discount permission.`
-            }
-        };
     }
 
     if (thresholdBranch && discountAmount > Number(thresholdBranch.discountThresholdValue || 0)) {
@@ -2813,17 +2811,11 @@ async function renewSubscription(req, res, next) {
             }
         }
 
-        // Enforce role discount cap permissions (50% - 90% and 100% special permission)
+        // Enforce branch discount cap first (if set on branch), otherwise role discount cap
         if (!customer.isFree && discountAmount > 0) {
-            const effectiveDiscountPct = baseAmount > 0 ? Math.round((discountAmount / baseAmount) * 10000) / 100 : 0;
-            const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
-            if (maxAllowedDiscountPct <= 0 || (baseAmount > 0 && effectiveDiscountPct > maxAllowedDiscountPct)) {
-                return res.status(403).json({
-                    error:
-                        maxAllowedDiscountPct <= 0
-                            ? 'Your role does not have permission to apply discounts.'
-                            : `Discount of ${effectiveDiscountPct}% exceeds your role's allowed limit (${Math.floor(maxAllowedDiscountPct)}%). Please ask an administrator to grant higher discount permission.`
-                });
+            const limitCheck = await validateBranchDiscountLimits(prisma, req, customer.id, discountAmount, baseAmount);
+            if (!limitCheck.ok) {
+                return res.status(limitCheck.status).json(limitCheck.body);
             }
         }
 

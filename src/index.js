@@ -331,10 +331,26 @@ server.listen(PORT, '0.0.0.0', () => {
     });
 
     const { runCustomerLifecycle } = require('./services/customerLifecycle.service');
+    const { runScheduledNotificationEvents } = require('./services/notificationEvents.service');
     // Do NOT trigger notification events (auto SMS/Email) immediately on server restart
     runCustomerLifecycle(prisma, { skipNotifications: true }).catch(error => console.error('[CUSTOMER LIFECYCLE]', error.message));
     const lifecycleTimer = setInterval(() => runCustomerLifecycle(prisma).catch(error => console.error('[CUSTOMER LIFECYCLE]', error.message)), 6 * 60 * 60 * 1000);
     lifecycleTimer.unref();
+
+    // Run scheduled SMS/Email events every 30 minutes (dedupKey prevents duplicate sends, and 120s startup cooldown protects restarts)
+    const notifTimer = setInterval(async () => {
+        try {
+            const isps = await prisma.iSP.findMany({ select: { id: true } });
+            for (const isp of isps) {
+                await runScheduledNotificationEvents(prisma, isp.id).catch(err =>
+                    console.error(`[NOTIFICATION EVENTS] ISP ${isp.id}:`, err.message)
+                );
+            }
+        } catch (err) {
+            console.error('[NOTIFICATION EVENTS] Timer error:', err.message);
+        }
+    }, 30 * 60 * 1000);
+    notifTimer.unref();
 
     const { startAutoRadiusPasswordPoller } = require('./services/radiusAutoPassword.service');
     startAutoRadiusPasswordPoller(prisma, 15000);

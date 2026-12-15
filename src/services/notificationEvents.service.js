@@ -73,6 +73,17 @@ const DEFAULT_RULES = [
     emailSubject: 'Grace Period Applied to Your Account',
     emailTemplate: 'Dear {{customerName}},\n\nA grace period has been applied. Your service is active until {{expiryDate}}.',
     isActive: false
+  },
+  {
+    name: 'Ticket Created',
+    eventKey: 'ticket_creation',
+    daysOffset: 0,
+    sendSms: false,
+    sendEmail: false,
+    smsTemplate: 'Dear {{customerName}}, support ticket {{ticketNumber}} has been created for your account. Our team will contact you shortly.',
+    emailSubject: 'Support Ticket {{ticketNumber}} Created',
+    emailTemplate: 'Dear {{customerName}},\n\nSupport ticket {{ticketNumber}} has been created for your account.',
+    isActive: false
   }
 ];
 
@@ -82,25 +93,47 @@ async function ensureNotificationEventSchema() {
 
 async function seedDefaultRulesIfEmpty(prisma, ispId) {
   const numericIspId = Number(ispId);
-  const existingCount = await prisma.notificationEventRule.count({
-    where: { ispId: numericIspId }
+  const existing = await prisma.notificationEventRule.findMany({
+    where: { ispId: numericIspId },
+    select: { eventKey: true }
   });
-  if (existingCount > 0) return;
+  if (existing.length === 0) {
+    await prisma.notificationEventRule.createMany({
+      data: DEFAULT_RULES.map((r) => ({
+        ispId: numericIspId,
+        name: r.name,
+        eventKey: r.eventKey,
+        daysOffset: r.daysOffset,
+        sendSms: Boolean(r.sendSms),
+        sendEmail: Boolean(r.sendEmail),
+        smsTemplate: r.smsTemplate,
+        emailSubject: r.emailSubject,
+        emailTemplate: r.emailTemplate,
+        isActive: Boolean(r.isActive)
+      }))
+    });
+    return;
+  }
 
-  await prisma.notificationEventRule.createMany({
-    data: DEFAULT_RULES.map((r) => ({
-      ispId: numericIspId,
-      name: r.name,
-      eventKey: r.eventKey,
-      daysOffset: r.daysOffset,
-      sendSms: Boolean(r.sendSms),
-      sendEmail: Boolean(r.sendEmail),
-      smsTemplate: r.smsTemplate,
-      emailSubject: r.emailSubject,
-      emailTemplate: r.emailTemplate,
-      isActive: Boolean(r.isActive)
-    }))
-  });
+  // Ensure newer default event keys (like ticket_creation) appear in existing ISPs (disabled by default)
+  const existingKeys = new Set(existing.map((r) => r.eventKey));
+  const missingDefaults = DEFAULT_RULES.filter((r) => r.eventKey === 'ticket_creation' && !existingKeys.has(r.eventKey));
+  if (missingDefaults.length > 0) {
+    await prisma.notificationEventRule.createMany({
+      data: missingDefaults.map((r) => ({
+        ispId: numericIspId,
+        name: r.name,
+        eventKey: r.eventKey,
+        daysOffset: r.daysOffset,
+        sendSms: Boolean(r.sendSms),
+        sendEmail: Boolean(r.sendEmail),
+        smsTemplate: r.smsTemplate,
+        emailSubject: r.emailSubject,
+        emailTemplate: r.emailTemplate,
+        isActive: Boolean(r.isActive)
+      }))
+    });
+  }
 }
 
 function renderVars(template, vars = {}) {
@@ -278,17 +311,18 @@ async function runScheduledNotificationEvents(prisma, ispId, options = {}) {
 
   const summary = { rulesEvaluated: rules.length, smsSent: 0, emailSent: 0, skipped: 0 };
   const now = new Date();
+  const NPT_OFFSET_MS = (5 * 60 + 45) * 60 * 1000;
+  const nptNow = new Date(now.getTime() + NPT_OFFSET_MS);
 
   for (const rule of rules) {
     const offset = Number(rule.daysOffset || 0);
-    const targetDay = new Date(now);
-    if (rule.eventKey === 'before_expiry') targetDay.setDate(targetDay.getDate() + offset);
-    else if (rule.eventKey === 'after_expiry') targetDay.setDate(targetDay.getDate() - offset);
+    const nptTarget = new Date(nptNow);
+    if (rule.eventKey === 'before_expiry') nptTarget.setUTCDate(nptTarget.getUTCDate() + offset);
+    else if (rule.eventKey === 'after_expiry') nptTarget.setUTCDate(nptTarget.getUTCDate() - offset);
 
-    const startOfDay = new Date(targetDay);
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date(targetDay);
-    endOfDay.setHours(23, 59, 59, 999);
+    // Nepal local day bounds converted back to UTC for querying planEnd
+    const startOfDay = new Date(Date.UTC(nptTarget.getUTCFullYear(), nptTarget.getUTCMonth(), nptTarget.getUTCDate(), 0, 0, 0, 0) - NPT_OFFSET_MS);
+    const endOfDay = new Date(Date.UTC(nptTarget.getUTCFullYear(), nptTarget.getUTCMonth(), nptTarget.getUTCDate(), 23, 59, 59, 999) - NPT_OFFSET_MS);
 
     const subs = await prisma.customerSubscription.findMany({
       where: {

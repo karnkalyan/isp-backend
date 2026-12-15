@@ -58,6 +58,16 @@ const smsHelper = {
                 phone: data?.phoneNumber || data?.phone || data?.mobile || null
             });
             const prisma = require('../../prisma/client');
+            if (eventType === 'ticket_creation') {
+                const ticketRule = await prisma.notificationEventRule.findFirst({
+                    where: { ispId: Number(ispId), eventKey: 'ticket_creation' },
+                    select: { isActive: true, sendSms: true }
+                }).catch(() => null);
+                if (!ticketRule || !ticketRule.isActive || !ticketRule.sendSms) {
+                    console.log('[smsHelper] ticket_creation SMS skipped (disabled in NotificationEventRule)', { ispId });
+                    return;
+                }
+            }
             const { renderTemplate } = require('./templateHelper');
             const {
                 resolveRecipientBranchId,
