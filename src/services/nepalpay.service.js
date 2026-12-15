@@ -96,6 +96,7 @@ class NepalPayQrClient {
     this.pfxBase64 = creds.pfx_base64 || creds.pfxBase64 || '';
     this.pfxPassword = creds.pfx_password || creds.pfxPassword || '';
     this.apiKey = creds.api_key || creds.apiKey || '';
+    this.callbackSecretKey = creds.callback_secret_key || creds.callbackSecretKey || this.apiKey || '';
     this.callbackUsername = creds.callback_username || creds.callbackUsername || this.username || '';
     this.callbackPassword = creds.callback_password || creds.callbackPassword || this.password || '';
     this.generateQrPath = creds.generate_qr_path || creds.generateQrPath || '/qr/generateQR/gateway';
@@ -220,7 +221,8 @@ class NepalPayQrClient {
       }
     }
 
-    if (this.apiKey) {
+    const secretKeys = [...new Set([this.callbackSecretKey, this.apiKey].filter(Boolean))];
+    if (secretKeys.length > 0) {
       const providedSig = String(body.signature || '').trim();
       if (!providedSig) {
         return { ok: false, reason: 'Missing callback signature.' };
@@ -228,17 +230,19 @@ class NepalPayQrClient {
       const txnId = String(body.txnId || '');
       const billNumber = String(body.billNumber || '');
       const sigData = `${txnId}${billNumber}`;
-      const expectedHex = crypto.createHmac('sha256', this.apiKey).update(sigData, 'utf8').digest('hex');
-      const expectedB64 = crypto.createHmac('sha256', this.apiKey).update(sigData, 'utf8').digest('base64');
+      const matched = secretKeys.some((key) => {
+        const expectedHex = crypto.createHmac('sha256', key).update(sigData, 'utf8').digest('hex');
+        const expectedB64 = crypto.createHmac('sha256', key).update(sigData, 'utf8').digest('base64');
+        const matchesHex =
+          providedSig.length === expectedHex.length &&
+          crypto.timingSafeEqual(Buffer.from(providedSig.toLowerCase()), Buffer.from(expectedHex.toLowerCase()));
+        const matchesB64 =
+          providedSig.length === expectedB64.length &&
+          crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedB64));
+        return matchesHex || matchesB64;
+      });
 
-      const matchesHex =
-        providedSig.length === expectedHex.length &&
-        crypto.timingSafeEqual(Buffer.from(providedSig.toLowerCase()), Buffer.from(expectedHex.toLowerCase()));
-      const matchesB64 =
-        providedSig.length === expectedB64.length &&
-        crypto.timingSafeEqual(Buffer.from(providedSig), Buffer.from(expectedB64));
-
-      if (!matchesHex && !matchesB64) {
+      if (!matched) {
         return { ok: false, reason: 'Invalid HMAC-SHA256 callback signature.' };
       }
     }
