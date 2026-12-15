@@ -295,13 +295,13 @@ class NepalPayQrClient {
     const cleanBill = sanitizeAscii(billNumber || `NP${Date.now()}`, 25);
     const cleanRef = sanitizeAscii(referenceLabel || cleanBill, 25);
     const transactionCurrency = 524;
-    const amountStr = numericAmount.toFixed(2);
     const expDate = new Date(Date.now() + expiresInMinutes * 60 * 1000);
     const qrExpirationDate = formatLocalIsoDateTime(expDate);
 
+    // Must match the exact stringified JSON number NCHL parses (e.g. 1000 -> "1000", 11.5 -> "11.5")
     const token = this.signGatewayToken({
       transactionCurrency,
-      transactionAmount: amountStr,
+      transactionAmount: String(numericAmount),
       billNumber: cleanBill
     });
 
@@ -398,6 +398,20 @@ class NepalPayQrClient {
       rawResponse: data
     };
   }
+  async testConnection() {
+    const pem = this.resolvePrivateKeyPem();
+    if (!this.baseUrl || !this.merchantId || !this.username || !this.password || !pem) {
+      return {
+        connected: false,
+        message: 'NEPALPAY QR configuration is incomplete (baseUrl, merchant_id, username, password, or private key/PFX missing).'
+      };
+    }
+    return {
+      connected: true,
+      message: 'NEPALPAY QR credentials & certificate loaded successfully.'
+    };
+  }
 }
 
 module.exports = NepalPayQrClient;
+module.exports.NepalPayQrClient = NepalPayQrClient;
