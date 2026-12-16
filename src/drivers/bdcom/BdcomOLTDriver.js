@@ -94,18 +94,42 @@ class BdcomOLTDriver {
     }
 
     async _fetchBoardState(send, serviceBoardType) {
-        const infoCmd = serviceBoardType === 'gpon'
-            ? 'show gpon onu-information'
-            : `show ${serviceBoardType} onu-information detail`;
+        const infoCmd = `show ${serviceBoardType} onu-information`;
         const rawInfo = await send(infoCmd, 2500);
         const rawActive = await send(`show ${serviceBoardType} active-onu`, 2500);
         const rawInactive = await send(`show ${serviceBoardType} inactive-onu`, 2500);
 
-        return {
-            onuList: this.parseOntTable(rawInfo),
-            activeMap: this.parseActiveOnu(rawActive),
-            inactiveMap: this.parseInactiveOnu(rawInactive)
-        };
+        const onuList = this.parseOntTable(rawInfo);
+        const activeMap = this.parseActiveOnu(rawActive);
+        const inactiveMap = this.parseInactiveOnu(rawInactive);
+
+        if (onuList.length === 0 && (Object.keys(activeMap).length > 0 || Object.keys(inactiveMap).length > 0)) {
+            const seen = new Set();
+            for (const entry of [...Object.values(activeMap), ...Object.values(inactiveMap)]) {
+                const full_name = String(entry.full_name || '').toUpperCase();
+                if (!full_name || seen.has(full_name)) continue;
+                seen.add(full_name);
+                const [interfaceName, ontIdStr] = full_name.split(':');
+                onuList.push({
+                    fsp: this._convertInterfaceToFSP(interfaceName),
+                    interface: interfaceName,
+                    full_name,
+                    ont_id: parseInt(ontIdStr, 10),
+                    sn: entry.mac_address || entry.sn || null,
+                    mac_address: entry.mac_address || null,
+                    vendor_id: null,
+                    model_id: null,
+                    loid: null,
+                    description: null,
+                    bind_type: 'static',
+                    bind_details: this.parseBindType('static'),
+                    status: entry.status || 'unknown',
+                    dereg_reason: entry.last_dereg_reason || null
+                });
+            }
+        }
+
+        return { onuList, activeMap, inactiveMap };
     }
 
     async _fetchInterfaceOptical(send, intf) {
@@ -540,24 +564,29 @@ class BdcomOLTDriver {
 
             if (!/^EPON\d+\/\d+:\d+/i.test(line)) continue;
 
-            const match = line.match(
-                /^(EPON\d+\/\d+:\d+)\s+(\S+)\s+(\S+)\s+([0-9a-fA-F.]+)\s+(\S+)\s+(.+?)\s+(static\(\w+\)|dynamic\(\w+\)|static|dynamic|\S+)\s+(\S+)\s+(\S+.*)$/i
+            const match8 = line.match(
+                /^(EPON\d+\/\d+:\d+)\s+(\S+)\s+(\S+)\s+([0-9a-fA-F.]+)\s+(.+?)\s+(static\(\w+\)|dynamic\(\w+\)|static|dynamic)\s+(auto-configured|authenticated|lost|deregistered|offline|online|\S+)\s+(\S+.*)$/i
             );
+            const match9 = !match8 ? line.match(
+                /^(EPON\d+\/\d+:\d+)\s+(\S+)\s+(\S+)\s+([0-9a-fA-F.]+)\s+(\S+)\s+(.+?)\s+(static\(\w+\)|dynamic\(\w+\)|static|dynamic|\S+)\s+(\S+)\s+(\S+.*)$/i
+            ) : null;
 
-            if (!match) {
+            if (!match8 && !match9) {
                 console.log('Skipping unparsable ONU row:', line);
                 continue;
             }
 
-            const full_name = match[1].toUpperCase();
-            const vendor_id = match[2];
-            const model_id = match[3];
-            const mac_address = match[4].toLowerCase();
-            const loid = match[5] === 'N/A' ? null : match[5];
-            const description = match[6] === 'N/A' ? null : match[6];
-            const bind_type = match[7];
-            const status = match[8];
-            const dereg_reason = match[9] === 'N/A' ? null : match[9];
+            const full_name = (match8 || match9)[1].toUpperCase();
+            const vendor_id = (match8 || match9)[2];
+            const model_id = (match8 || match9)[3];
+            const mac_address = (match8 || match9)[4].toLowerCase();
+            const loid = match9 ? (match9[5] === 'N/A' ? null : match9[5]) : null;
+            const rawDesc = match8 ? match8[5] : match9[6];
+            const description = rawDesc.trim() === 'N/A' ? null : rawDesc.trim();
+            const bind_type = match8 ? match8[6] : match9[7];
+            const status = match8 ? match8[7] : match9[8];
+            const rawDereg = match8 ? match8[8] : match9[9];
+            const dereg_reason = rawDereg.trim() === 'N/A' ? null : rawDereg.trim();
 
             const [interfaceName, ontIdStr] = full_name.split(':');
 
@@ -627,7 +656,7 @@ class BdcomOLTDriver {
             if (!/^EPON\d+\/\d+:\d+/i.test(line)) continue;
 
             const match = line.match(
-                /^(EPON\d+\/\d+:\d+)\s+([0-9a-fA-F.]+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+(\S+)$/i
+                /^(EPON\d+\/\d+:\d+)\s+([0-9a-fA-F.]+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d{4}[.-]\d{2}[.-]\d{2}[.\s]+\d{2}:\d{2}:\d{2}|N\/A)\s+(\d{4}[.-]\d{2}[.-]\d{2}[.\s]+\d{2}:\d{2}:\d{2}|N\/A)\s+(\S+)\s+(\S+)$/i
             );
 
             if (!match) {
@@ -693,7 +722,7 @@ class BdcomOLTDriver {
             if (!/^EPON\d+\/\d+:\d+/i.test(line)) continue;
 
             const match = line.match(
-                /^(EPON\d+\/\d+:\d+)\s+([0-9a-fA-F.]+)\s+(\S+)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+(\S+)$/i
+                /^(EPON\d+\/\d+:\d+)\s+([0-9a-fA-F.]+)\s+(\S+)\s+(\d{4}[.-]\d{2}[.-]\d{2}[.\s]+\d{2}:\d{2}:\d{2}|N\/A)\s+(\d{4}[.-]\d{2}[.-]\d{2}[.\s]+\d{2}:\d{2}:\d{2}|N\/A)\s+(\S+)\s+(\S+)$/i
             );
 
             if (!match) {
