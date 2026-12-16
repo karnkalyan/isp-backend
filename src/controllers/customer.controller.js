@@ -3071,7 +3071,11 @@ async function listCustomers(req, res, next) {
     const isLightQuery = String(light || '').toLowerCase() === 'true';
     const shouldSkipSessions = String(skipSessions || '').toLowerCase() === 'true';
 
-    const branchFilter = await getBranchFilter(req);
+    const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+    const canSearchAllBranches = userPerms.includes('search_all_branches');
+    const branchFilter = (canSearchAllBranches && search && !req.selectedBranchId)
+      ? null
+      : await getBranchFilter(req);
     const branchScopeClause = branchFilter?.branchId
       ? { OR: [{ branchId: branchFilter.branchId }, { subBranchId: branchFilter.branchId }] }
       : (branchFilter ? branchFilter : null);

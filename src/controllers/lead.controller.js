@@ -2,7 +2,7 @@
 const csv = require('csv-parser');
 const stream = require('stream');
 const { logAudit } = require('../utils/auditLogger');
-const { getAllSubBranchIds } = require('../utils/branchHelper');
+const { getAllSubBranchIds, getBranchFilter } = require('../utils/branchHelper');
 
 async function createLead(req, res, next) {
   try {
@@ -193,14 +193,30 @@ const getAllLeads = async (req, res, next) => {
       // see all leads across all branches!
     } else if (isBranchStaff) {
       // Branch-level roles (Branch Admin, Branch Support, Branch Technical, Branch Marketing)
-      // see all leads for their branch and its sub-branches
-      const branchIdToFilter = req.branchId || req.selectedBranchId || req.user.branchId;
-      if (branchIdToFilter) {
-        const allowedBranchIds = await getAllSubBranchIds(req.prisma, Number(branchIdToFilter));
-        where.OR = [
-          { branchId: { in: allowedBranchIds } },
-          { subBranchId: { in: allowedBranchIds } }
-        ];
+      // see only leads for their branch and its sub-branches (unless search_all_branches special permission is granted)
+      const userPerms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+      const canSearchAllBranches = userPerms.includes('search_all_branches');
+      if (!(canSearchAllBranches && search && !req.selectedBranchId)) {
+        const branchFilter = await getBranchFilter(req);
+        if (branchFilter?.branchId) {
+          where.AND = where.AND || [];
+          where.AND.push({
+            OR: [
+              { branchId: branchFilter.branchId },
+              { subBranchId: branchFilter.branchId }
+            ]
+          });
+        } else if (req.selectedBranchId || req.user?.branchId) {
+          const branchIdToFilter = req.selectedBranchId || req.user.branchId;
+          const allowedBranchIds = await getAllSubBranchIds(req.prisma, Number(branchIdToFilter));
+          where.AND = where.AND || [];
+          where.AND.push({
+            OR: [
+              { branchId: { in: allowedBranchIds } },
+              { subBranchId: { in: allowedBranchIds } }
+            ]
+          });
+        }
       }
     }
 

@@ -1235,9 +1235,21 @@ async function getCollectionsReport(req, res, next) {
 
         // Resolve logged-in user's accessible branch IDs (null = global)
         let allowedBranchIds = null;
-        if (req.branchId) {
+        if (req.selectedBranchId) {
+            const seed = new Set([Number(req.selectedBranchId)]);
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const b of allBranches) {
+                    if (b.parentId && seed.has(b.parentId) && !seed.has(b.id)) {
+                        seed.add(b.id);
+                        changed = true;
+                    }
+                }
+            }
+            allowedBranchIds = seed;
+        } else if (req.branchId) {
             const seed = new Set([Number(req.branchId)]);
-            if (req.selectedBranchId) seed.add(Number(req.selectedBranchId));
             if (Array.isArray(req.user?.userBranches)) {
                 req.user.userBranches.forEach(ub => {
                     if (ub?.branchId) seed.add(Number(ub.branchId));
@@ -1824,9 +1836,21 @@ async function getInvoicesReport(req, res, next) {
         }
 
         let allowedBranchIds = null;
-        if (req.branchId) {
+        if (req.selectedBranchId) {
+            const seed = new Set([Number(req.selectedBranchId)]);
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const b of allBranches) {
+                    if (b.parentId && seed.has(b.parentId) && !seed.has(b.id)) {
+                        seed.add(b.id);
+                        changed = true;
+                    }
+                }
+            }
+            allowedBranchIds = seed;
+        } else if (req.branchId) {
             const seed = new Set([Number(req.branchId)]);
-            if (req.selectedBranchId) seed.add(Number(req.selectedBranchId));
             if (Array.isArray(req.user?.userBranches)) {
                 req.user.userBranches.forEach(ub => {
                     if (ub?.branchId) seed.add(Number(ub.branchId));
