@@ -352,6 +352,12 @@ server.listen(PORT, '0.0.0.0', () => {
     }, 30 * 60 * 1000);
     notifTimer.unref();
 
+    const { runOltSnmpAutoSync } = require('./services/oltSnmpAutoSync.service');
+    const oltSnmpTimer = setInterval(() => {
+        runOltSnmpAutoSync(prisma).catch(err => console.error('[OLT SNMP AUTO-SYNC] Timer error:', err.message));
+    }, 5 * 60 * 1000);
+    oltSnmpTimer.unref();
+
     const { startAutoRadiusPasswordPoller } = require('./services/radiusAutoPassword.service');
     startAutoRadiusPasswordPoller(prisma, 15000);
 });
