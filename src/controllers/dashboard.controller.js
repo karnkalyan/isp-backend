@@ -1,4 +1,4 @@
-const { getBranchFilter } = require('../utils/branchHelper');
+const { getBranchFilter, getBranchCustomerFilter } = require('../utils/branchHelper');
 const { RadiusClient } = require('../services/radiusClient');
 
 function numeric(value) {
@@ -37,7 +37,7 @@ async function getDashboardSummary(req, res, next) {
         const nextMonth = new Date(now);
         nextMonth.setMonth(nextMonth.getMonth() + 1);
 
-        const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
+        const customerWhere = { ispId, isDeleted: false, ...(await getBranchCustomerFilter(req) || {}) };
         const [totalCustomers, activeCustomers, totalLeads, openTickets, pendingInvoices, paidRevenue, expiringThisWeek, expiringThisMonth, expiredUsers] = await Promise.all([
             req.prisma.customer.count({ where: customerWhere }),
             req.prisma.customer.count({ where: { ...customerWhere, status: 'active' } }),
@@ -438,7 +438,7 @@ async function getOperationsDashboard(req, res, next) {
         const sevenDaysAgo = new Date(todayStart);
         sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6);
 
-        const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
+        const customerWhere = { ispId, isDeleted: false, ...(await getBranchCustomerFilter(req) || {}) };
 
         const [branches, customers, ordersInRange, paymentMethods, openTickets, radiusInfo] = await Promise.all([
             req.prisma.branch.findMany({
@@ -848,7 +848,7 @@ async function getCustomerDashboard(req, res, next) {
         const branchFilter = await getBranchFilter(req);
         const now = new Date();
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-        const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
+        const customerWhere = { ispId, isDeleted: false, ...(await getBranchCustomerFilter(req) || {}) };
 
         const [branches, customers, radiusInfo] = await Promise.all([
             req.prisma.branch.findMany({
@@ -1100,7 +1100,7 @@ async function getExpiringDashboard(req, res, next) {
             customEnd.setHours(23, 59, 59, 999);
         }
 
-        const customerWhere = { ispId, isDeleted: false, ...(branchFilter || {}) };
+        const customerWhere = { ispId, isDeleted: false, ...(await getBranchCustomerFilter(req) || {}) };
 
         const [branches, customers, radiusInfo] = await Promise.all([
             req.prisma.branch.findMany({

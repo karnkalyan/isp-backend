@@ -565,7 +565,7 @@ async function createTicket(req, res, next) {
 async function getTickets(req, res, next) {
     try {
         const ispId = req.ispId;
-        const { page = 1, limit = 20, status, priority, search, customerId, branchId: queryBranchId } = req.query;
+        const { page = 1, limit = 20, status, priority, search, customerId, branchId: queryBranchId, organizationId, createdById, assignedToId } = req.query;
 
         const branchFilter = await getBranchFilter(req);
         const allowedBranchIds = extractAllowedBranchIds(branchFilter);
@@ -584,6 +584,39 @@ async function getTickets(req, res, next) {
             ...(priority ? { priority } : {}),
             ...(customerId ? { customerId: parseInt(customerId) } : {}),
         };
+        if (organizationId && String(organizationId).toLowerCase() !== 'all') {
+            const orgIdNum = parseInt(organizationId, 10);
+            if (!isNaN(orgIdNum)) {
+                const childBranches = await req.prisma.branch.findMany({
+                    where: { ispId, parentId: orgIdNum, isDeleted: false },
+                    select: { id: true }
+                });
+                const orgIds = [orgIdNum, ...childBranches.map(b => b.id)];
+                const orgCond = orgIds.length === 1 ? orgIds[0] : { in: orgIds };
+                where.AND.push({
+                    OR: [
+                        { branchId: orgCond },
+                        { customer: { branchId: orgCond } },
+                        { customer: { subBranchId: orgCond } },
+                        { lead: { branchId: orgCond } },
+                        { lead: { subBranchId: orgCond } },
+                        { createdBy: { branchId: orgCond } }
+                    ]
+                });
+            }
+        }
+        if (createdById && String(createdById).toLowerCase() !== 'all') {
+            const cId = parseInt(createdById, 10);
+            if (!isNaN(cId)) where.AND.push({ createdById: cId });
+        }
+        if (assignedToId && String(assignedToId).toLowerCase() !== 'all') {
+            if (String(assignedToId).toLowerCase() === 'unassigned') {
+                where.AND.push({ assignedToId: null });
+            } else {
+                const aId = parseInt(assignedToId, 10);
+                if (!isNaN(aId)) where.AND.push({ assignedToId: aId });
+            }
+        }
         if (effectiveBranchCondition) {
             where.AND.push({
                 OR: [

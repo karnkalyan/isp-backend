@@ -157,11 +157,11 @@ async function validateBranchDiscountLimits(prisma, req, customerId, discountAmo
     const orderCustomer = await prisma.customer.findUnique({
         where: { id: customerId },
         include: {
-            branch: true,
+            branch: { include: { parent: true } },
             subBranch: { include: { parent: true } }
         }
     });
-    const branchChain = [orderCustomer?.subBranch, orderCustomer?.branch, orderCustomer?.subBranch?.parent].filter(Boolean);
+    const branchChain = [orderCustomer?.subBranch, orderCustomer?.branch, orderCustomer?.subBranch?.parent, orderCustomer?.branch?.parent].filter(Boolean);
     const pctLimitBranch = branchChain.find(b => b.commissionLimitEnabled);
     const thresholdBranch = branchChain.find(b => b.discountThresholdEnabled);
 
@@ -3131,25 +3131,15 @@ async function generateManualInvoice(req, res, next) {
 
         const hasNegativeItem = items.some(i => Number(i?.itemPrice || 0) < 0);
         if (hasNegativeItem) {
-            const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
-            if (maxAllowedDiscountPct <= 0) {
-                return res.status(403).json({
-                    error: 'Your role does not have permission to apply discounts.'
-                });
-            }
             const positiveBase = items
                 .filter(i => Number(i?.itemPrice || 0) > 0)
                 .reduce((sum, i) => sum + Number(i.itemPrice || 0), 0);
             const totalNeg = items
                 .filter(i => Number(i?.itemPrice || 0) < 0)
                 .reduce((sum, i) => sum + Math.abs(Number(i.itemPrice || 0)), 0);
-            if (positiveBase > 0) {
-                const effectivePct = Math.round((totalNeg / positiveBase) * 10000) / 100;
-                if (effectivePct > maxAllowedDiscountPct) {
-                    return res.status(403).json({
-                        error: `Discount of ${effectivePct}% exceeds your role's allowed limit (${Math.floor(maxAllowedDiscountPct)}%).`
-                    });
-                }
+            const limitCheck = await validateBranchDiscountLimits(prisma, req, customer.id, totalNeg, positiveBase);
+            if (!limitCheck.ok) {
+                return res.status(limitCheck.status).json(limitCheck.body);
             }
         }
 

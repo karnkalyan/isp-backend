@@ -2480,13 +2480,21 @@ async function getRealtimeNetworkStatus(prisma, customer) {
                 ? Math.max(0, Math.floor((Date.now() - new Date(targetSession.acctstarttime).getTime()) / 1000))
                 : 0;
 
+          const disconnectTime = !isRadiusOnline
+            ? (targetSession?.acctstoptime && targetSession.acctstoptime !== '0000-00-00 00:00:00'
+                ? targetSession.acctstoptime
+                : (closedInfo?.stopTime || null))
+            : null;
+
           radiusAccountingData = {
             status: isRadiusOnline ? 'online' : 'offline',
             sessionDownload: targetSession ? (Number(targetSession.acctoutputoctets || targetSession.outputOctets || 0) + Number(targetSession.acctoutputoctets64 || 0)) : 0,
             sessionUpload: targetSession ? (Number(targetSession.acctinputoctets || targetSession.inputOctets || 0) + Number(targetSession.acctinputoctets64 || 0)) : 0,
             nasIp: targetSession ? (targetSession.nasipaddress || targetSession.nasIpAddress || 'N/A') : 'N/A',
             framedIp: targetSession ? (targetSession.framedipaddress || targetSession.framedIpAddress || 'N/A') : 'N/A',
-            onlineDuration: computedDuration
+            onlineDuration: computedDuration,
+            disconnectTime,
+            lastSessionStart: targetSession?.acctstarttime || null
           };
         }
       } else {
@@ -3149,6 +3157,10 @@ async function listCustomers(req, res, next) {
         { lead: { email: { contains: q } } },
         { lead: { phoneNumber: { contains: q } } },
         { lead: { secondaryContactNumber: { contains: q } } },
+        { lead: { address: { contains: q } } },
+        { lead: { street: { contains: q } } },
+        { lead: { district: { contains: q } } },
+        { lead: { province: { contains: q } } },
         { portalUser: { email: { contains: q } } },
         { connectionUsers: { some: { username: { contains: q }, isDeleted: false } } },
         { customerUniqueId: { contains: q } },
@@ -3544,7 +3556,7 @@ async function listCustomers(req, res, next) {
       isLightQuery ? Promise.resolve(0) : req.prisma.customer.count({ where }),
       isLightQuery ? Promise.resolve([]) : req.prisma.customer.groupBy({
         by: ['status'],
-        where: { isDeleted: false, ispId: req.ispId, ...(branchScopeClause || {}) },
+        where,
         _count: { _all: true }
       }).catch(() => [])
     ]);
@@ -3733,11 +3745,7 @@ async function listCustomers(req, res, next) {
       const connRows = await req.prisma.connectionUser.findMany({
         where: {
           isDeleted: false,
-          customer: {
-            isDeleted: false,
-            ispId: req.ispId,
-            ...(branchScopeClause || {})
-          }
+          customer: where
         },
         select: { customerId: true, username: true }
       }).catch(() => []);
@@ -3750,7 +3758,18 @@ async function listCustomers(req, res, next) {
       }
       matchedCustomerOnline = matchedCustomerIds.size;
     }
-    const scopedOnlineCount = matchedCustomerOnline || (branchFilter ? 0 : activeUsernameSet.size);
+    const hasFilterQuery = Boolean(
+      (search && String(search).trim()) ||
+      (area && String(area).trim()) ||
+      (status && status !== 'all') ||
+      (onlineStatus && onlineStatus !== 'all') ||
+      (expiryFilter && expiryFilter !== 'all') ||
+      (packageId && packageId !== 'all') ||
+      (planId && planId !== 'all') ||
+      (queryBranchId && queryBranchId !== 'all') ||
+      (organizationId && organizationId !== 'all')
+    );
+    const scopedOnlineCount = matchedCustomerOnline || (branchFilter || hasFilterQuery ? 0 : activeUsernameSet.size);
 
     return res.json({
       data: transformed,
@@ -6610,7 +6629,7 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       const simultaneousUseCheck = findRadcheckAttr('Simultaneous-Use');
 
       const normalizedBoundMac = macBinding?.value ? findMacAddress(String(macBinding.value)) : null;
-      const boundMac = normalizedBoundMac === 'N/A' ? null : normalizedBoundMac;
+      let boundMac = normalizedBoundMac === 'N/A' ? null : normalizedBoundMac;
       const groups = (Array.isArray(radUserGroups) ? radUserGroups : [])
         .map((g) => g?.groupname || g?.groupName)
         .filter(Boolean);
@@ -6632,6 +6651,40 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       // Sort and keep latest 20 auth records so both Access-Accept and Access-Reject history appear
       const sortedPostAuth = [...(Array.isArray(postAuth) ? postAuth : [])].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
       const filteredPostAuth = sortedPostAuth.slice(0, 20);
+
+      // Auto-lock first PPPoE MAC into radcheck (Calling-Station-Id) when no MAC is bound yet
+      if (!boundMac) {
+        const firstRadAcctMac = (Array.isArray(radAcct) ? radAcct : [])
+          .map(s => findMacAddress(s?.callingstationid || s?.callingStationId, eui64ToMac(s?.framedinterfaceid || s?.framedInterfaceId)))
+          .find(m => m && m !== 'N/A');
+        const firstPostAuthMac = sortedPostAuth
+          .map(p => findMacAddress(p?.callingstationid || p?.callingStationId, p?.mac))
+          .find(m => m && m !== 'N/A');
+        const firstPppMac = firstRadAcctMac || firstPostAuthMac || null;
+        if (firstPppMac) {
+          try {
+            await client.createRadcheck({
+              username,
+              attribute: 'Calling-Station-Id',
+              op: '==',
+              value: firstPppMac
+            });
+            boundMac = firstPppMac;
+            await prisma.auditLog.create({
+              data: {
+                ispId: customer.ispId,
+                userId: req.user?.id || null,
+                action: 'AUTO_LOCK_PPPOE_MAC',
+                entity: 'Customer',
+                entityId: String(customer.id),
+                details: JSON.stringify({ username, boundMac: firstPppMac })
+              }
+            }).catch(() => {});
+          } catch (autoLockErr) {
+            console.warn('[RADIUS] Failed to auto-lock first PPPoE MAC:', autoLockErr?.message || autoLockErr);
+          }
+        }
+      }
 
       // Sort radacct newest-first to resolve secondary valid MAC if matched session has a numeric VLAN ID (e.g. "208")
       const sortedRadAcct = [...(Array.isArray(radAcct) ? radAcct : [])].sort((a, b) => {
@@ -6760,16 +6813,43 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
           reason = rawReason || 'Unknown reply';
         }
 
+        const hitMac = findMacAddress(
+          log.callingstationid || log.callingStationId,
+          log.mac,
+          matchedSession?.callingstationid || matchedSession?.callingStationId,
+          eui64ToMac(matchedSession?.framedinterfaceid || matchedSession?.framedInterfaceId)
+        );
+        const isMacMismatch = Boolean(boundMac && hitMac !== 'N/A' && hitMac.toLowerCase() !== boundMac.toLowerCase());
+        if (isMacMismatch && !/mac/i.test(reason)) {
+          reason = `${reason ? `${reason} — ` : ''}MAC mismatch (Attempted: ${hitMac}, Locked: ${boundMac})`;
+        }
+
+        const matchedStopTime = matchedSession?.acctstoptime ?? matchedSession?.acctStopTime ?? null;
+        const disconnectTime = matchedStopTime && matchedStopTime !== '0000-00-00 00:00:00' ? matchedStopTime : null;
+        const downloadBytes = matchedSession
+          ? (Number(matchedSession.acctoutputoctets || matchedSession.outputOctets || 0) + Number(matchedSession.acctoutputoctets64 || 0))
+          : 0;
+        const uploadBytes = matchedSession
+          ? (Number(matchedSession.acctinputoctets || matchedSession.inputOctets || 0) + Number(matchedSession.acctinputoctets64 || 0))
+          : 0;
+        const sessionDuration = matchedSession ? Number(matchedSession.acctsessiontime || matchedSession.sessionTime || 0) : 0;
+
         return {
           id: log.id,
           date: log.authdate,
           username: log.username,
           password: normalizedReply === 'Access-Reject' ? (log.pass || 'N/A') : '••••••••',
           mac,
+          hitMac: hitMac !== 'N/A' ? hitMac : null,
+          macMismatch: isMacMismatch,
           calledId,
           framedIp,
           nasIp,
           nasPort,
+          disconnectTime,
+          downloadBytes,
+          uploadBytes,
+          sessionDuration,
           reply: normalizedReply,
           reason,
           boundMac,
@@ -6777,6 +6857,25 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
           simultaneousUse: simultaneousUseCheck?.value || null
         };
       });
+
+      const mismatchedHit = enriched.find(item => item.macMismatch && item.hitMac);
+      if (mismatchedHit) {
+        prisma.auditLog.create({
+          data: {
+            ispId: customer.ispId,
+            userId: req.user?.id || null,
+            action: 'RADIUS_MAC_MISMATCH',
+            entity: 'Customer',
+            entityId: String(customer.id),
+            details: JSON.stringify({
+              username,
+              lockedMac: boundMac,
+              attemptedMac: mismatchedHit.hitMac,
+              authDate: mismatchedHit.date
+            })
+          }
+        }).catch(() => {});
+      }
 
       allLogs.push(...enriched);
 
@@ -6790,17 +6889,27 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
             (Array.isArray(liveSessionsList) && liveSessionsList.length > 0 && !matchedLive && (Date.now() - Math.max(getSessionStartMs(session), getSessionLatestActivityMs(session)) > 2 * 60 * 1000))
           );
           const stopLabel = isClosed ? ` (${new Date(stopTime).toLocaleString()})` : '';
+          const sessionMac = findMacAddress(
+            session.callingstationid || session.callingStationId,
+            eui64ToMac(session.framedinterfaceid || session.framedInterfaceId),
+            latestValidRadacctMac,
+            deviceMac
+          );
+          const isAcctMacMismatch = Boolean(boundMac && sessionMac !== 'N/A' && sessionMac.toLowerCase() !== boundMac.toLowerCase());
+          const downloadBytes = Number(session.acctoutputoctets || session.outputOctets || 0) + Number(session.acctoutputoctets64 || 0);
+          const uploadBytes = Number(session.acctinputoctets || session.inputOctets || 0) + Number(session.acctinputoctets64 || 0);
+          const sessionDuration = Number(session.acctsessiontime || session.sessionTime || 0);
           return {
             id: session.radacctid || session.id || `acct-${username}-${session.acctsessionid || Math.random()}`,
-            date: session.acctstoptime || session.acctstarttime || session.acctupdatetime || null,
+            date: session.acctstarttime || session.acctstoptime || session.acctupdatetime || null,
+            disconnectTime: isClosed ? stopTime : null,
+            downloadBytes,
+            uploadBytes,
+            sessionDuration,
             username,
             password: 'N/A',
-            mac: findMacAddress(
-              session.callingstationid || session.callingStationId,
-              eui64ToMac(session.framedinterfaceid || session.framedInterfaceId),
-              latestValidRadacctMac,
-              deviceMac
-            ),
+            mac: sessionMac,
+            macMismatch: isAcctMacMismatch,
             calledId: session.calledstationid || 'N/A',
             framedIp: session.framedipaddress || 'N/A',
             nasIp: session.nasipaddress || 'N/A',

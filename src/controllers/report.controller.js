@@ -700,20 +700,41 @@ async function getOverviewReport(req, res, next) {
     }
 }
 
+function isSuperAdminRole(req) {
+    const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    return ['administrator', 'admin', 'isp_admin', 'isp admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
+}
+
 async function exportRows(req, res, title, filename, reportData, headers) {
     const isp = await getIspInfo(req);
     const format = req.query.format;
+    let safeHeaders = headers;
+    let safeData = reportData;
+    if (format && format !== 'json' && !isSuperAdminRole(req)) {
+        safeHeaders = Object.fromEntries(
+            Object.entries(headers || {}).filter(([k]) => !['phone', 'phoneNumber', 'mobile', 'primaryMobile'].includes(k))
+        );
+        safeData = (reportData || []).map(row => {
+            if (!row || typeof row !== 'object') return row;
+            const copy = { ...row };
+            delete copy.phone;
+            delete copy.phoneNumber;
+            delete copy.mobile;
+            delete copy.primaryMobile;
+            return copy;
+        });
+    }
     if (format === 'csv') {
-        const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
+        const csv = convertToCSV(withIspRows(safeData, safeHeaders, isp), safeHeaders);
         res.setHeader('Content-Type', 'text/csv');
         res.setHeader('Content-Disposition', `attachment; filename="${filename}.csv"`);
         return res.send(csv);
     }
     if (format === 'excel' || format === 'xlsx') {
-        return await sendExcelResponse(res, filename, withIspRows(reportData, headers, isp), headers);
+        return await sendExcelResponse(res, filename, withIspRows(safeData, safeHeaders, isp), safeHeaders);
     }
     if (format === 'pdf') {
-        return sendPDFResponse(res, title, reportData, headers, isp);
+        return sendPDFResponse(res, title, safeData, safeHeaders, isp);
     }
     return res.json({ isp, data: reportData });
 }
@@ -1098,7 +1119,7 @@ async function getExternalPaymentsReport(req, res, next) {
             include: {
                 customer: {
                     include: {
-                        lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true } }
+                        lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true, address: true, street: true, district: true } }
                     }
                 }
             }
@@ -1119,6 +1140,7 @@ async function getExternalPaymentsReport(req, res, next) {
                 customerUniqueId: r.customerUniqueId || '',
                 customerName,
                 phone: lead?.phoneNumber || '',
+                address: [lead?.address, lead?.street, lead?.district].filter(Boolean).join(', ') || '',
                 paymentMode: r.paymentMode || '',
                 packageDuration: r.packageDuration || '',
                 amount: Number(r.amount || 0).toFixed(2),
@@ -1139,6 +1161,7 @@ async function getExternalPaymentsReport(req, res, next) {
             customerUniqueId: 'Customer ID',
             customerName: 'Customer Name',
             phone: 'Phone',
+            address: 'Address',
             paymentMode: 'Payment Mode',
             packageDuration: 'Duration',
             amount: 'Amount (NPR)',
@@ -1283,7 +1306,10 @@ async function getCollectionsReport(req, res, next) {
                                     middleName: true,
                                     lastName: true,
                                     phoneNumber: true,
-                                    email: true
+                                    email: true,
+                                    address: true,
+                                    street: true,
+                                    district: true
                                 }
                             },
                             connectionUsers: {
@@ -1295,7 +1321,7 @@ async function getCollectionsReport(req, res, next) {
                     }
                 },
                 orderBy: [{ [dateCol]: 'desc' }, { id: 'desc' }],
-                take: 10000
+                ...(exportFormat === 'json' ? { take: 10000 } : {})
             }),
             prisma.packagePlan.findMany({
                 where: { ispId, isDeleted: false },
@@ -1378,6 +1404,7 @@ async function getCollectionsReport(req, res, next) {
                 : (cust?.customerUniqueId || `Customer #${o.customerId}`);
             const username = cust?.connectionUsers?.[0]?.username || cust?.customerUniqueId || '';
             const phone = lead?.phoneNumber || '';
+            const address = [lead?.address, lead?.street, lead?.district].filter(Boolean).join(', ') || '';
 
             const items = Array.isArray(o.items) ? o.items : [];
             const discountAmount = round2(
@@ -1423,6 +1450,7 @@ async function getCollectionsReport(req, res, next) {
                 customerName,
                 username,
                 phone,
+                address,
                 organizationId: orgObj?.id || null,
                 organizationName: orgObj?.name || (subObj ? 'Organization' : 'Company Direct'),
                 subBranchId: subObj?.id || null,
@@ -1538,6 +1566,7 @@ async function getCollectionsReport(req, res, next) {
                 customerName: r.customerName,
                 username: r.username,
                 phone: r.phone,
+                address: r.address || '',
                 orgBranch: r.orgBranchLabel,
                 invoiceNo: r.receiptNo,
                 planName: r.planName,
@@ -1560,6 +1589,7 @@ async function getCollectionsReport(req, res, next) {
                 customerName: 'Customer',
                 username: 'Username',
                 phone: 'Primary Mobile',
+                address: 'Address',
                 orgBranch: 'Organization / Branch',
                 invoiceNo: 'Invoice / Receipt #',
                 planName: 'Plan',
@@ -1860,7 +1890,10 @@ async function getInvoicesReport(req, res, next) {
                                     middleName: true,
                                     lastName: true,
                                     phoneNumber: true,
-                                    email: true
+                                    email: true,
+                                    address: true,
+                                    street: true,
+                                    district: true
                                 }
                             },
                             connectionUsers: {
@@ -1872,7 +1905,7 @@ async function getInvoicesReport(req, res, next) {
                     }
                 },
                 orderBy: [{ [dateCol]: 'desc' }, { id: 'desc' }],
-                take: 15000
+                ...(exportFormat === 'json' ? { take: 15000 } : {})
             }),
             prisma.packagePlan.findMany({
                 where: { ispId, isDeleted: false },
@@ -1939,6 +1972,7 @@ async function getInvoicesReport(req, res, next) {
                 : (cust?.customerUniqueId || `Customer #${o.customerId}`);
             const username = cust?.connectionUsers?.[0]?.username || cust?.customerUniqueId || '';
             const phone = lead?.phoneNumber || '';
+            const address = [lead?.address, lead?.street, lead?.district].filter(Boolean).join(', ') || '';
 
             const items = Array.isArray(o.items) ? o.items : [];
             const discountAmount = round2(
@@ -1987,6 +2021,7 @@ async function getInvoicesReport(req, res, next) {
                 customerName,
                 username,
                 phone,
+                address,
                 organizationId: orgObj?.id || null,
                 organizationName: orgObj?.name || 'Company Direct',
                 branchId: branchObj?.id || null,
@@ -2082,6 +2117,7 @@ async function getInvoicesReport(req, res, next) {
                 customerCode: r.customerUniqueId,
                 username: r.username,
                 phone: r.phone,
+                address: r.address || '',
                 packageName: r.packageLabel,
                 discount: r.discountAmount.toFixed(2),
                 amount: r.totalAmount.toFixed(2),
@@ -2104,6 +2140,7 @@ async function getInvoicesReport(req, res, next) {
                 customerCode: '',
                 username: '',
                 phone: '',
+                address: '',
                 packageName: '',
                 discount: round2(totalDisc).toFixed(2),
                 amount: round2(totalBilled).toFixed(2),
@@ -2126,6 +2163,7 @@ async function getInvoicesReport(req, res, next) {
                 customerCode: 'Customer ID',
                 username: 'Username',
                 phone: 'Phone',
+                address: 'Address',
                 packageName: 'Plan / Package',
                 discount: 'Discount (NPR)',
                 amount: 'Amount (NPR)',

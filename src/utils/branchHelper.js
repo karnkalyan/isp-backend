@@ -110,8 +110,20 @@ async function getResellerBranchContext(prisma, branchId) {
     return { isReseller, resellerRootBranchId };
 }
 
+async function getBranchCustomerFilter(req) {
+    const branchFilter = await getBranchFilter(req, 'branchId');
+    if (!branchFilter || !branchFilter.branchId) return branchFilter;
+    return {
+        OR: [
+            { branchId: branchFilter.branchId },
+            { subBranchId: branchFilter.branchId }
+        ]
+    };
+}
+
 module.exports = {
     getAllSubBranchIds,
     getBranchFilter,
+    getBranchCustomerFilter,
     getResellerBranchContext
 };
