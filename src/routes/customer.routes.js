@@ -33,6 +33,8 @@ const {
   changePortalPassword,
   changeConnectionUserPassword,
   reprovisionRadius,
+  syncCustomerRadiusExpiry,
+  restoreCustomer,
   reprovisionNettv,
   syncNettv,
   reprovisionAccount,
@@ -149,6 +151,7 @@ module.exports = (prisma) => {
   router.put('/:id/radius/bind-mac', checkPermission('customer_mac_reset'), bindCustomerRadiusMac);
   router.put('/:id', checkAnyPermission(['customer_edit_profile', 'customer_update', 'customer_change_branch']), updateCustomer);
   router.delete('/:id', checkPermission('customer_delete'), deleteCustomer);
+  router.post('/:id/restore', checkPermission('customer_restore'), restoreCustomer);
   // Action endpoints
   router.put('/:id/username', checkPermission('customer_change_username'), changeUsername);
   router.put('/:id/portal-password', checkAnyPermission(['customer_change_radius_password', 'customer_edit_profile']), changePortalPassword);
@@ -156,6 +159,7 @@ module.exports = (prisma) => {
   router.put('/:id/package', checkPermission('sub_quick_package_change'), changePackage);
   router.put('/:id/mac', checkPermission('customer_mac_reset'), resetMac);
   router.post('/:id/reprovision/radius', checkPermission('customer_reprovision_radius'), reprovisionRadius);
+  router.post('/:id/radius/sync-expiry', checkPermission('customer_sync_radius_expiry'), syncCustomerRadiusExpiry);
   router.post('/:id/reprovision/nettv', checkPermission('customer_reprovision_nettv'), reprovisionNettv);
   router.post('/:id/sync/nettv', checkPermission('customer_reprovision_nettv'), syncNettv);
   router.post('/:id/reprovision/account', checkPermission('customer_reprovision_account'), reprovisionAccount);

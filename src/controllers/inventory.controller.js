@@ -170,7 +170,12 @@ async function listInventoryItems(req, res, next) {
             } else if (statusFilter === 'unassigned') {
                 where.AND = [
                     ...(where.AND || []),
-                    { customerId: null, userId: null, assignedRoleId: null, status: { in: ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'RETURNED'] } }
+                    { customerId: null, userId: null, assignedRoleId: null, status: { in: ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'RETURNED', 'REFURBISHED'] } }
+                ];
+            } else if (['FAULTY', 'DAMAGED', 'REFURBISHED'].includes(statusFilter)) {
+                where.AND = [
+                    ...(where.AND || []),
+                    { status: statusFilter }
                 ];
             }
         }
@@ -490,6 +495,9 @@ async function updateInventoryItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
+        }
 
         const data = {
             ...(type !== undefined && { type: normalizeInventoryType(type) || item.type }),
@@ -559,6 +567,9 @@ async function deleteInventoryItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
+        }
 
         const linkedCustomerDevices = item.serialNumber || item.macAddress
             ? await req.prisma.CustomerDevice.findMany({
@@ -622,6 +633,9 @@ async function transferItem(req, res, next) {
 
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
+        }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
         const reqQty = qty ? Number(qty) : 1;
@@ -736,6 +750,9 @@ async function returnItem(req, res, next) {
 
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
+        }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
         const fromStatus = item.status;
@@ -1012,6 +1029,9 @@ async function assignInventoryItem(req, res, next) {
 
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
+        }
+        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+            return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
         const reqQty = qty ? Number(qty) : 1;

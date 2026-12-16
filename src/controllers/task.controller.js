@@ -49,11 +49,11 @@ async function listTasks(req, res, next) {
         const { status, priority, assignedToId, customerId, ticketId, branchId } = req.query;
         const ispId = req.ispId;
 
-        const roleName = String(req.user.role || '').toLowerCase();
+        const roleName = String(typeof req.user.role === 'string' ? req.user.role : req.user.role?.name || '').toLowerCase();
         const isFieldStaff = roleName.includes('field staff');
-        const isAdmin = roleName === 'administrator' || roleName === 'admin' || roleName.includes('global admin');
+        const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleName);
 
-        const queryBranchId = req.branchId || (branchId ? Number(branchId) : null);
+        const queryBranchId = req.branchId || req.selectedBranchId || (branchId ? Number(branchId) : null);
 
         const where = {
             ispId,
@@ -363,9 +363,10 @@ async function updateTask(req, res, next) {
         if (!task || task.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Task not found' });
         }
+        const ispId = req.ispId || task.ispId;
 
-        const roleName = String(req.user.role || '').toLowerCase();
-        const isAdmin = roleName === 'administrator' || roleName === 'admin' || roleName.includes('global admin') || roleName.includes('branch admin');
+        const roleName = String(typeof req.user.role === 'string' ? req.user.role : req.user.role?.name || '').toLowerCase();
+        const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleName) || roleName.includes('branch admin');
 
         // Enforce that only the assigned user can change status to Start/Resume, Pause, or Complete (unless they are admin)
         if (status && status !== task.status && !isAdmin) {

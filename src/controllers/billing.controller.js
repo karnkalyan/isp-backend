@@ -1612,10 +1612,13 @@ async function getCancelInvoicePreview(req, res, next) {
         const totalDays = Math.max(1, Math.round((endMs - startMs) / 86400000));
         const usedDays = Math.min(totalDays, Math.max(0, Math.floor((Date.now() - startMs) / 86400000)));
 
-        const suggestedDeduction = originalDeducted > 0
-            ? roundMoney((originalDeducted / totalDays) * usedDays)
+        const baseForProration = originalDeducted > 0 ? originalDeducted : roundMoney(order.totalAmount || 0);
+        const suggestedDeduction = (usedDays > 0 && baseForProration > 0)
+            ? roundMoney((baseForProration / totalDays) * usedDays)
             : 0;
-        const suggestedRefund = Math.max(0, roundMoney(originalDeducted - suggestedDeduction));
+        const suggestedRefund = originalDeducted > 0
+            ? Math.max(0, roundMoney(originalDeducted - suggestedDeduction))
+            : Math.max(0, roundMoney(Number(order.totalAmount || 0) - suggestedDeduction));
 
         const [newerActiveOrders, prevActiveOrder] = await Promise.all([
             prisma.customerOrderManagement.findMany({
@@ -1673,6 +1676,7 @@ async function getCancelInvoicePreview(req, res, next) {
             usedDays,
             totalDays,
             suggestedDeduction,
+            orderTotal: roundMoney(order.totalAmount || 0),
             suggestedRefund,
             nextActiveOrder
         });

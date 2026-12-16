@@ -300,9 +300,9 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'package_plans_delete', menuName: 'package_plans', legacy: ['nav_settings_package', 'settings_update'] },
   { name: 'nav_settings_import', menuName: 'sidebar_system', legacy: ['settings_read'] },
   { name: 'nav_reports', menuName: 'sidebar_system', legacy: ['reports_read'], apiDeps: ['reports_read'] },
-  { name: 'nav_reports_invoices', menuName: 'sidebar_system', legacy: ['nav_reports', 'reports_read'] },
-  { name: 'nav_reports_collection', menuName: 'sidebar_system', legacy: ['nav_reports', 'reports_read'] },
-  { name: 'nav_reports_general', menuName: 'sidebar_system', legacy: ['nav_reports', 'reports_read'] },
+  { name: 'nav_reports_invoices', menuName: 'sidebar_system', legacy: [] },
+  { name: 'nav_reports_collection', menuName: 'sidebar_system', legacy: [] },
+  { name: 'nav_reports_general', menuName: 'sidebar_system', legacy: [] },
   { name: 'nav_system_audit_logs', menuName: 'sidebar_system', legacy: ['audit_log_read'], apiDeps: ['audit_log_read'] },
   { name: 'communication_messaging', menuName: 'sidebar_communications', legacy: [] },
   { name: 'communication_webmail', menuName: 'sidebar_communications', legacy: [] },
@@ -350,6 +350,8 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'customer_mobile_export', menuName: 'special_customer', legacy: ['customer_read'] },
   { name: 'customer_convert_lead', menuName: 'special_customer', legacy: ['lead_update'] },
   { name: 'search_all_branches', menuName: 'special_customer', legacy: [] },
+  { name: 'customer_sync_radius_expiry', menuName: 'special_customer', legacy: [] },
+  { name: 'customer_restore', menuName: 'special_customer', legacy: [] },
 
   // Special Permissions - Customer Technical & Subscription
   { name: 'customer_lock_mac1', menuName: 'special_technical', legacy: ['customer_update'] },

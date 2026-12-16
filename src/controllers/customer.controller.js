@@ -1978,6 +1978,26 @@ async function createCustomer(req, res, next) {
       } catch (err) {
         console.error('Failed to send customer creation SMS:', err.message);
       }
+
+      try {
+        const { triggerEventByKey } = require('../services/notificationEvents.service');
+        await triggerEventByKey(prisma, req.ispId, 'new_customer', {
+          customerId: createdCustomer.id,
+          branchId: createdCustomer.branchId || lead?.branchId || null,
+          subBranchId: createdCustomer.subBranchId || lead?.subBranchId || null,
+          phone: lead.phoneNumber,
+          email: lead.email || null,
+          vars: {
+            customerName,
+            customerId: createdCustomer.customerUniqueId || String(createdCustomer.id),
+            username: createdCustomer.connectionUsers?.[0]?.username || '',
+            planName: customerTemplateData?.packageName || '',
+            expiryDate: subscription?.planEnd ? new Date(subscription.planEnd).toISOString().slice(0, 10) : ''
+          }
+        });
+      } catch (eventErr) {
+        console.warn('Failed to trigger new_customer notification event:', eventErr?.message || eventErr);
+      }
     }
 
     const response = {
@@ -3083,11 +3103,15 @@ async function listCustomers(req, res, next) {
     if (branchScopeClause) {
       andConditions.push(branchScopeClause);
     }
+    const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    const isAdminForDeleted = ['administrator', 'admin', 'isp_admin', 'isp admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
+    const canViewDeleted = isAdminForDeleted || userPerms.includes('customer_restore');
+    const isDeletedFilter = String(status || '').toLowerCase() === 'deleted' && canViewDeleted;
     const where = {
-      isDeleted: false,
+      isDeleted: isDeletedFilter ? true : false,
       ispId: req.ispId
     };
-    if (status && status !== 'all') where.status = status;
+    if (status && status !== 'all' && !isDeletedFilter) where.status = status;
     if (onboardStatus && onboardStatus !== 'all') where.onboardStatus = onboardStatus;
 
     // Extra filters for SMS campaign targeting / Customer Management
@@ -8637,6 +8661,120 @@ async function deleteCustomerNote(req, res, next) {
   }
 }
 
+async function syncCustomerRadiusExpiry(req, res, next) {
+  const prisma = req.prisma;
+  const customerId = Number(req.params.id);
+  if (isNaN(customerId)) return res.status(400).json({ error: 'Invalid customer ID' });
+
+  try {
+    const customer = await prisma.customer.findFirst({
+      where: { id: customerId, isDeleted: false, ispId: req.ispId },
+      include: {
+        connectionUsers: { where: { isDeleted: false } },
+        customerSubscriptions: {
+          orderBy: [{ isActive: 'desc' }, { planEnd: 'desc' }, { id: 'desc' }],
+          take: 1
+        }
+      }
+    });
+    if (!customer) return res.status(404).json({ error: 'Customer not found' });
+
+    const subscription = customer.customerSubscriptions?.[0];
+    if (!subscription?.planEnd) {
+      return res.status(400).json({ error: 'Customer has no subscription expiration date to sync.' });
+    }
+    if (!customer.connectionUsers || customer.connectionUsers.length === 0) {
+      return res.status(400).json({ error: 'No active connection user found for this customer.' });
+    }
+
+    const expiryDate = formatRadiusExpiration(subscription.planEnd);
+    const client = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
+
+    for (const cu of customer.connectionUsers) {
+      const checks = await client.getRadcheckByUsername(cu.username).catch(() => []);
+      const existingExp = (Array.isArray(checks) ? checks : []).find(
+        (c) => String(c?.attribute || '').trim().toLowerCase() === 'expiration'
+      );
+      if (existingExp?.id) {
+        await client.updateRadcheck(existingExp.id, { value: expiryDate, op: ':=' });
+      } else {
+        await client.createRadcheck({
+          username: cu.username,
+          attribute: 'Expiration',
+          op: ':=',
+          value: expiryDate
+        });
+      }
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        ispId: req.ispId,
+        userId: req.user?.id || null,
+        action: 'SYNC_RADIUS_EXPIRATION',
+        entity: 'Customer',
+        entityId: String(customerId),
+        details: JSON.stringify({
+          usernames: customer.connectionUsers.map(u => u.username),
+          planEnd: subscription.planEnd,
+          radiusExpiration: expiryDate
+        })
+      }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: `RADIUS expiration synced to ${expiryDate}`,
+      expiryDate,
+      planEnd: subscription.planEnd
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function restoreCustomer(req, res, next) {
+  const prisma = req.prisma;
+  const customerId = Number(req.params.id);
+  if (isNaN(customerId)) return res.status(400).json({ error: 'Invalid customer ID' });
+
+  try {
+    const customer = await prisma.customer.findFirst({
+      where: { id: customerId, ispId: req.ispId, isDeleted: true }
+    });
+    if (!customer) return res.status(404).json({ error: 'Deleted customer not found' });
+
+    await prisma.$transaction(async (tx) => {
+      await tx.customer.update({
+        where: { id: customerId },
+        data: {
+          isDeleted: false,
+          status: customer.status === 'deleted' ? 'inactive' : (customer.status || 'inactive')
+        }
+      });
+      await tx.connectionUser.updateMany({
+        where: { customerId, isDeleted: true },
+        data: { isDeleted: false }
+      });
+    });
+
+    await prisma.auditLog.create({
+      data: {
+        ispId: req.ispId,
+        userId: req.user?.id || null,
+        action: 'RESTORE_CUSTOMER',
+        entity: 'Customer',
+        entityId: String(customerId),
+        details: JSON.stringify({ customerUniqueId: customer.customerUniqueId })
+      }
+    }).catch(() => {});
+
+    return res.json({ success: true, message: 'Customer restored successfully' });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   findCustomerForAuthenticatedUser,
   createCustomer,
@@ -8671,6 +8809,8 @@ module.exports = {
   changePortalPassword,
   changeConnectionUserPassword,
   reprovisionRadius,
+  syncCustomerRadiusExpiry,
+  restoreCustomer,
   reprovisionNettv,
   syncNettv,
   reprovisionAccount,

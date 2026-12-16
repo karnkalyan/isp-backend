@@ -84,6 +84,17 @@ const DEFAULT_RULES = [
     emailSubject: 'Support Ticket {{ticketNumber}} Created',
     emailTemplate: 'Dear {{customerName}},\n\nSupport ticket {{ticketNumber}} has been created for your account.',
     isActive: false
+  },
+  {
+    name: '1 Day Before Trial Expiry',
+    eventKey: 'trial_before_expiry',
+    daysOffset: 1,
+    sendSms: true,
+    sendEmail: false,
+    smsTemplate: 'Dear {{customerName}}, your trial internet package expires on {{expiryDate}} (in {{daysRemaining}} day). Please subscribe to continue uninterrupted service.',
+    emailSubject: 'Your Internet Trial Expires Soon',
+    emailTemplate: 'Dear {{customerName}},\n\nYour trial internet service expires on {{expiryDate}}. Please activate a package to continue.',
+    isActive: true
   }
 ];
 
@@ -115,9 +126,9 @@ async function seedDefaultRulesIfEmpty(prisma, ispId) {
     return;
   }
 
-  // Ensure newer default event keys (like ticket_creation) appear in existing ISPs (disabled by default)
+  // Ensure newer default event keys (like ticket_creation, trial_before_expiry) appear in existing ISPs
   const existingKeys = new Set(existing.map((r) => r.eventKey));
-  const missingDefaults = DEFAULT_RULES.filter((r) => r.eventKey === 'ticket_creation' && !existingKeys.has(r.eventKey));
+  const missingDefaults = DEFAULT_RULES.filter((r) => ['ticket_creation', 'trial_before_expiry'].includes(r.eventKey) && !existingKeys.has(r.eventKey));
   if (missingDefaults.length > 0) {
     await prisma.notificationEventRule.createMany({
       data: missingDefaults.map((r) => ({
@@ -305,7 +316,7 @@ async function runScheduledNotificationEvents(prisma, ispId, options = {}) {
     where: {
       ispId: Number(ispId),
       isActive: true,
-      eventKey: { in: ['before_expiry', 'on_expiry', 'after_expiry'] }
+      eventKey: { in: ['before_expiry', 'on_expiry', 'after_expiry', 'trial_before_expiry'] }
     }
   });
 
@@ -317,7 +328,7 @@ async function runScheduledNotificationEvents(prisma, ispId, options = {}) {
   for (const rule of rules) {
     const offset = Number(rule.daysOffset || 0);
     const nptTarget = new Date(nptNow);
-    if (rule.eventKey === 'before_expiry') nptTarget.setUTCDate(nptTarget.getUTCDate() + offset);
+    if (rule.eventKey === 'before_expiry' || rule.eventKey === 'trial_before_expiry') nptTarget.setUTCDate(nptTarget.getUTCDate() + offset);
     else if (rule.eventKey === 'after_expiry') nptTarget.setUTCDate(nptTarget.getUTCDate() - offset);
 
     // Nepal local day bounds converted back to UTC for querying planEnd
@@ -343,6 +354,9 @@ async function runScheduledNotificationEvents(prisma, ispId, options = {}) {
     for (const sub of subs) {
       const cust = sub.customer;
       if (!cust) continue;
+      const isTrialAccount = Boolean(sub.isTrial) || String(cust.status || '').toLowerCase() === 'trial';
+      if (rule.eventKey === 'trial_before_expiry' && !isTrialAccount) continue;
+      if (rule.eventKey !== 'trial_before_expiry' && isTrialAccount) continue;
       const customerName = cust.lead
         ? `${cust.lead.firstName || ''} ${cust.lead.lastName || ''}`.trim()
         : (cust.customerUniqueId || `Customer #${cust.id}`);
@@ -403,9 +417,59 @@ async function runScheduledNotificationEvents(prisma, ispId, options = {}) {
   return summary;
 }
 
+async function triggerEventByKey(prisma, ispId, eventKey, { customerId, branchId = null, subBranchId = null, phone = null, email = null, vars = {}, dedupKey = null } = {}) {
+  if (!ispId || !customerId || !eventKey) return { sent: false, reason: 'INVALID_ARGS' };
+  await seedDefaultRulesIfEmpty(prisma, ispId);
+  const flags = await getNotificationChannelFlags(prisma, ispId);
+  if (!flags.smsAllowed && !flags.emailAllowed) return { sent: false, reason: 'NOTIFICATIONS_DISABLED' };
+
+  const rules = await prisma.notificationEventRule.findMany({
+    where: { ispId: Number(ispId), isActive: true, eventKey: String(eventKey) }
+  });
+  let smsSent = 0;
+  let emailSent = 0;
+  for (const rule of rules) {
+    if (rule.sendSms && rule.smsTemplate && phone) {
+      const r = await sendAndLogNotification(prisma, {
+        ispId,
+        customerId,
+        branchId,
+        subBranchId,
+        ruleId: rule.id,
+        eventKey,
+        channel: 'SMS',
+        recipient: phone,
+        message: renderVars(rule.smsTemplate, vars),
+        vars,
+        dedupKey: dedupKey || `${eventKey}:rule-${rule.id}:${customerId}`
+      });
+      if (r.sent) smsSent++;
+    }
+    if (rule.sendEmail && rule.emailTemplate && email) {
+      const r = await sendAndLogNotification(prisma, {
+        ispId,
+        customerId,
+        branchId,
+        subBranchId,
+        ruleId: rule.id,
+        eventKey,
+        channel: 'EMAIL',
+        recipient: email,
+        subject: renderVars(rule.emailSubject || rule.name, vars),
+        message: renderVars(rule.emailTemplate, vars),
+        vars,
+        dedupKey: dedupKey || `${eventKey}:rule-${rule.id}:${customerId}`
+      });
+      if (r.sent) emailSent++;
+    }
+  }
+  return { sent: smsSent > 0 || emailSent > 0, smsSent, emailSent };
+}
+
 module.exports = {
   ensureNotificationEventSchema,
   seedDefaultRulesIfEmpty,
   sendAndLogNotification,
-  runScheduledNotificationEvents
+  runScheduledNotificationEvents,
+  triggerEventByKey
 };

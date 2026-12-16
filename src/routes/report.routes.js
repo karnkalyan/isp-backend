@@ -6,9 +6,9 @@ const checkAnyPermission = require('../middlewares/checkAnyPermission');
 
 module.exports = (prisma) => {
     const auth = isAuthenticated(prisma);
-    const canGeneral = checkAnyPermission(['nav_reports_general', 'nav_reports', 'reports_read']);
-    const canCollection = checkAnyPermission(['nav_reports_collection', 'nav_reports', 'reports_read']);
-    const canInvoices = checkAnyPermission(['nav_reports_invoices', 'nav_reports', 'reports_read']);
+    const canGeneral = checkAnyPermission(['nav_reports_general']);
+    const canCollection = checkAnyPermission(['nav_reports_collection']);
+    const canInvoices = checkAnyPermission(['nav_reports_invoices']);
 
     router.get('/tasks', auth, canGeneral, reportController.getTasksReport);
     router.get('/tickets', auth, canGeneral, reportController.getTicketsReport);
