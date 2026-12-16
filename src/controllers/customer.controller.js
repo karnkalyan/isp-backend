@@ -1045,7 +1045,7 @@ async function createCustomer(req, res, next) {
     if (requirements.customerDocumentsRequired && uploadedFileCount === 0) {
       return res.status(400).json({ success: false, error: 'Customer documents are required by system settings.' });
     }
-    if (!resellerCtx.isReseller) {
+    if (!resellerCtx.isReseller || resellerCtx.resellerRequireHardware) {
       const hasOntItem = parsedDevices.some(device =>
         ['ONU', 'ONT'].includes(String(device.deviceType || device.type || '').toUpperCase()) &&
         (Boolean(device.inventoryItemId) || Boolean(String(device.serialNumber || device.ponSerial || '').trim()))
@@ -1715,7 +1715,8 @@ async function createCustomer(req, res, next) {
             } else if (cType === 'ONT' || /\bont\b/i.test(baseOtcName)) {
               matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ONT');
             } else if (cType === 'ROUTER' || /router/i.test(baseOtcName)) {
-              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ROUTER');
+              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ROUTER')
+                || parsedDevices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || d.type || '').toUpperCase()));
             } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName)) {
               matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'STB');
             }

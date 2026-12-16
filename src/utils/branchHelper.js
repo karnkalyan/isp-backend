@@ -85,29 +85,43 @@ async function getBranchFilter(req, fieldName = 'branchId') {
 }
 
 async function getResellerBranchContext(prisma, branchId) {
-    if (!branchId || !prisma) return { isReseller: false, resellerRootBranchId: null };
+    if (!branchId || !prisma) {
+        return { isReseller: false, resellerRootBranchId: null, resellerRequireHardware: false, resellerSyncToAccounting: false };
+    }
     let currentId = Number(branchId);
-    if (isNaN(currentId) || currentId <= 0) return { isReseller: false, resellerRootBranchId: null };
+    if (isNaN(currentId) || currentId <= 0) {
+        return { isReseller: false, resellerRootBranchId: null, resellerRequireHardware: false, resellerSyncToAccounting: false };
+    }
 
     let isReseller = false;
     let resellerRootBranchId = null;
+    let resellerRequireHardware = false;
+    let resellerSyncToAccounting = false;
     const visited = new Set();
 
     while (currentId && !visited.has(currentId)) {
         visited.add(currentId);
         const branch = await prisma.branch.findUnique({
             where: { id: currentId },
-            select: { id: true, parentId: true, isReseller: true }
+            select: {
+                id: true,
+                parentId: true,
+                isReseller: true,
+                resellerRequireHardware: true,
+                resellerSyncToAccounting: true
+            }
         }).catch(() => null);
         if (!branch) break;
         if (branch.isReseller === true) {
             isReseller = true;
             resellerRootBranchId = branch.id;
+            if (branch.resellerRequireHardware === true) resellerRequireHardware = true;
+            if (branch.resellerSyncToAccounting === true) resellerSyncToAccounting = true;
         }
         currentId = branch.parentId || null;
     }
 
-    return { isReseller, resellerRootBranchId };
+    return { isReseller, resellerRootBranchId, resellerRequireHardware, resellerSyncToAccounting };
 }
 
 async function getBranchCustomerFilter(req) {

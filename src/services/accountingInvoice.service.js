@@ -19,6 +19,20 @@ function resolveCustomerReseller(customer) {
   return nodes.some(node => node.isReseller === true);
 }
 
+function resolveCustomerResellerAccountingSync(customer) {
+  const nodes = [
+    customer?.subBranch,
+    customer?.subBranch?.parent,
+    customer?.subBranch?.parent?.parent,
+    customer?.branch,
+    customer?.branch?.parent,
+    customer?.branch?.parent?.parent
+  ].filter(Boolean);
+  const resellerNodes = nodes.filter(node => node.isReseller === true);
+  if (resellerNodes.length === 0) return true;
+  return resellerNodes.some(node => node.resellerSyncToAccounting === true);
+}
+
 function formatBasePaymentMode(value, methodName = null) {
   const raw = String(methodName || value || '').trim();
   const normalized = raw.toUpperCase();
@@ -117,7 +131,7 @@ async function detectOrderIsRenewal(prisma, order) {
     Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
     Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
     Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
-      Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
+    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
   );
   if (matchesRenewPricing) return true;
   if (!order.customerId || !order.id) return false;
@@ -300,7 +314,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
 
     const internetCharge = catalogCharges.find(c => c.name.toUpperCase().includes('INTERNET')) || { id: 10001, name: 'INTERNET', referenceId: 'INT-INT', code: 'INT', isTaxable: true, isTscApplicable: true, amount: 0 };
     const supportCharge = catalogCharges.find(c => c.name.toUpperCase().includes('SUPPORT') || c.name.toUpperCase().includes('MAINTENANCE')) || { id: 10002, name: 'SUPPORT & MAINTENANCE', referenceId: 'INT-SM', code: 'SM', isTaxable: true, isTscApplicable: false, amount: 0 };
-    
+
     charges.push(internetCharge);
     charges.push(supportCharge);
 
@@ -349,16 +363,16 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     const customVal = charge._fromOrderItem
       ? Number(charge.amount || 0)
       : (resolvedCustomPrices[cleanChargeName] !== undefined
-          ? resolvedCustomPrices[cleanChargeName]
-          : customPrices[String(charge.id)]);
+        ? resolvedCustomPrices[cleanChargeName]
+        : customPrices[String(charge.id)]);
 
     let finalName = cleanAccountingItemLabel(charge.name || 'Package Item') || 'Package Item';
     let hasSelectedInventoryName = false;
     const devices = Array.isArray(order.customer?.devices) ? order.customer.devices : [];
     const cType = String(charge.itemType || '').toUpperCase();
 
-    // Extract selected item if order item was formatted like "Drop Wire - <Selected Item> (25m x 25)"
-    const dashMatch = finalName.match(/^(?:drop\s*wire|ont|router|set\s*top\s*box|stb)\s*-\s*(.+)$/i);
+    // Extract selected item if order item was formatted like "Drop Wire - <Selected Item> (25m x 25)" or "Douplex Router - <Selected Item>"
+    const dashMatch = finalName.match(/^(?:drop\s*wire|ont|douplex\s*router|duplex\s*router|router|set\s*top\s*box|stb)\s*-\s*(.+)$/i);
     if (dashMatch && dashMatch[1]?.trim()) {
       finalName = cleanAccountingItemLabel(dashMatch[1].trim());
       hasSelectedInventoryName = true;
@@ -377,7 +391,8 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
         hasSelectedInventoryName = true;
       }
     } else if (cType === 'ROUTER' || /router/i.test(charge.name || '')) {
-      const rDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
+      const rDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER')
+        || devices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()));
       if (rDev?.accountingItemName) {
         finalName = cleanAccountingItemLabel(rDev.accountingItemName);
         hasSelectedInventoryName = true;
@@ -389,7 +404,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
         hasSelectedInventoryName = true;
       }
     }
-    
+
     // Tax rules from database OneTimeCharge record (guarantee Internet=TSC+VAT and Support=VAT even if imported duplicate has 0)
     const isInternetLine = /internet/i.test(finalName) || String(charge.referenceId || '').toUpperCase() === 'INT-INT';
     const isSupportLine = /support/i.test(finalName) || String(charge.referenceId || '').toUpperCase() === 'INT-SM';
@@ -417,8 +432,8 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
           const chargeRef = String(charge.referenceId || '').toUpperCase().trim();
 
           return (chargeCode && niCode === chargeCode) ||
-                 (chargeRef && niRef === chargeRef) ||
-                 (cleanedChargeName && niName === cleanedChargeName);
+            (chargeRef && niRef === chargeRef) ||
+            (cleanedChargeName && niName === cleanedChargeName);
         });
       }
 
@@ -601,11 +616,11 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   const resolvedPaymentMode = isReseller && !isCreditInvoice
     ? 'Reseller'
     : formatPaymentModeLabel({
-        value: order.paymentId,
-        methodName: order.paymentMethod?.name,
-        isCredit: isCreditInvoice,
-        isReseller: false
-      });
+      value: order.paymentId,
+      methodName: order.paymentMethod?.name,
+      isCredit: isCreditInvoice,
+      isReseller: false
+    });
   const finalNetAmount = netSubTotal <= 0 ? 0 : round(order.totalAmount !== undefined && order.totalAmount !== null ? order.totalAmount : calculatedNet);
 
   const payload = {
@@ -643,11 +658,11 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAll
   const resolvedPaymentMode = isReseller && !isCreditInvoice
     ? 'Reseller'
     : formatPaymentModeLabel({
-        value: order.paymentId,
-        methodName: order.paymentMethod?.name,
-        isCredit: isCreditInvoice,
-        isReseller: false
-      });
+      value: order.paymentId,
+      methodName: order.paymentMethod?.name,
+      isCredit: isCreditInvoice,
+      isReseller: false
+    });
 
   const itemsToUse = (rawItemsToUse || []).filter(item => {
     const ref = String(item?.referenceId || '').trim().toUpperCase();
@@ -685,6 +700,12 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
   const isCreditOrder = String(order?.paymentId || '').trim().toUpperCase().includes('CREDIT');
   if (!order || (!order.isPaid && !isCreditOrder) || !order.items.length) return null;
   if (order.accountingInvoiceId) return { provider: order.accountingProvider, id: order.accountingInvoiceId, url: order.accountingInvoiceUrl };
+
+  // Respect Reseller Accounting Sync toggle (default false for resellers)
+  if (!resolveCustomerResellerAccountingSync(order.customer)) {
+    console.log(`[ACCOUNTING SYNC] Skipped order #${order.id} (resellerSyncToAccounting=false)`);
+    return { skipped: true, reason: 'Accounting sync is disabled for this Reseller branch' };
+  }
 
   // Respect System Setting: syncFirstInvoiceToAccounting (default true)
   const firstInvSetting = await prisma.iSPSettings.findFirst({
@@ -733,25 +754,25 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
     payload = service.code === SERVICE_CODES.NEPURIX
       ? await buildNepurixPayload(prisma, ispId, order, itemsToUse, service)
       : buildTshulPayload(order, itemsToUse, tscPct, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
-    
+
     console.log(`[ACCOUNTING SYNC] Creating invoice on ${service.code} with payload:`, JSON.stringify(payload));
     const result = await service.client.sales.create(payload);
     apiResult = result ?? null;
-    
+
     if (result && result.Error) {
       console.error(`[ACCOUNTING SYNC ERROR] ${service.code} API error:`, result.Error);
       throw new Error(`Nepurix API Error: ${result.Error}`);
     }
-    
+
     const data = result?.Data || result?.data || result || {};
     const id = data.Id ?? data.id ?? data.ReferenceId ?? data.referenceId;
     const url = safeUrl(data.InvoicePrintUrl ?? data.invoicePrintUrl ?? data.PrintUrl ?? null);
-    
+
     if (!id) {
       console.error(`[ACCOUNTING SYNC ERROR] No invoice ID returned from ${service.code}. Response:`, JSON.stringify(result));
       throw new Error(result?.Message || 'Accounting service did not return a sales invoice ID');
     }
-    
+
     console.log(`[ACCOUNTING SYNC SUCCESS] Invoice successfully synced to ${service.code}. Invoice ID: ${id}`);
 
     await prisma.accountingApiLog.create({
@@ -768,7 +789,7 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
         success: true
       }
     }).catch((logErr) => console.warn('[ACCOUNTING API LOG] Failed to write log:', logErr.message));
-    
+
     await prisma.customerOrderManagement.update({
       where: { id: order.id },
       data: {
@@ -798,7 +819,7 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
         success: false,
         errorMessage: String(error.message || error).slice(0, 2000)
       }
-    }).catch(() => {});
+    }).catch(() => { });
     await prisma.customerOrderManagement.update({
       where: { id: order.id },
       data: {
@@ -808,7 +829,7 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
         ...(payload ? { accountingApiPayload: payload } : {}),
         ...(apiResult ? { accountingApiResponse: apiResult } : {})
       }
-    }).catch(() => {});
+    }).catch(() => { });
     throw error;
   }
 }
@@ -948,7 +969,7 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
         statusCode: Number(apiResult?.Status || 200),
         success: true
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
     await prisma.customerOrderManagement.update({
       where: { id: order.id },
@@ -986,7 +1007,7 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
         success: false,
         errorMessage: String(error.message || error).slice(0, 2000)
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
     await prisma.customerOrderManagement.update({
       where: { id: order.id },
@@ -996,7 +1017,7 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
         ...(payload ? { accountingApiPayload: payload } : {}),
         ...(apiResult ? { accountingApiResponse: apiResult } : {})
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
     throw error;
   }

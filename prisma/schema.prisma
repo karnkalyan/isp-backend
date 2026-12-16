@@ -43,6 +43,8 @@ model Branch {
   allowTrialToActive       Boolean @default(true)
   walletBalance            Float   @default(0)
   isReseller               Boolean @default(false)
+  resellerRequireHardware  Boolean @default(false)
+  resellerSyncToAccounting Boolean @default(false)
   showNepalPayQr           Boolean @default(false)
   accountingFinTag         String?
   accountingFinTagCategory String?
