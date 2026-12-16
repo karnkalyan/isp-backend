@@ -50,8 +50,14 @@ async function listTasks(req, res, next) {
         const ispId = req.ispId;
 
         const roleName = String(typeof req.user.role === 'string' ? req.user.role : req.user.role?.name || '').toLowerCase();
-        const isFieldStaff = roleName.includes('field staff');
         const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleName);
+        const isBranchManager = !isAdmin && (roleName.includes('branch admin') || roleName.includes('sub branch admin') || roleName.includes('manager'));
+        const isFieldStaff = !isAdmin && !isBranchManager && (
+            roleName.includes('field staff') ||
+            roleName.includes('field_staff') ||
+            roleName.includes('technical') ||
+            roleName.includes('technician')
+        );
 
         const queryBranchId = req.branchId || req.selectedBranchId || (branchId ? Number(branchId) : null);
 
@@ -62,9 +68,10 @@ async function listTasks(req, res, next) {
             ...(assignedToId && { assignedToId: Number(assignedToId) }),
             ...(customerId && { customerId: Number(customerId) }),
             ...(ticketId && { ticketId: Number(ticketId) }),
-            ...(queryBranchId && { branchId: queryBranchId }),
-            // If field staff, only show their own tasks unless they are admin
-            ...(isFieldStaff && !isAdmin && { assignedToId: req.user.id })
+            // If field staff / branch technical, strictly show ONLY their own assigned tasks regardless of task.branchId
+            ...(isFieldStaff
+                ? { assignedToId: req.user.id }
+                : (queryBranchId ? { OR: [{ branchId: queryBranchId }, { assignedTo: { branchId: queryBranchId } }] } : {}))
         };
 
         const tasks = await req.prisma.task.findMany({
