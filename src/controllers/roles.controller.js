@@ -352,6 +352,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'search_all_branches', menuName: 'special_customer', legacy: [] },
   { name: 'customer_sync_radius_expiry', menuName: 'special_customer', legacy: [] },
   { name: 'customer_restore', menuName: 'special_customer', legacy: [] },
+  { name: 'allow_data_copy', menuName: 'special_customer', legacy: [] },
 
   // Special Permissions - Customer Technical & Subscription
   { name: 'customer_lock_mac1', menuName: 'special_technical', legacy: ['customer_update'] },
