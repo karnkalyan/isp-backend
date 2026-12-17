@@ -3291,9 +3291,11 @@ class ServiceController {
 
       // Only refresh CPE live if explicit sync parameter was requested
       if (shouldSync) {
+        invalidateGenieACSResponseCache(ispId, serialNumber);
         await Promise.allSettled([
           client.refreshObject(serialNumber, 'InternetGatewayDevice.WANDevice'),
-          client.refreshObject(serialNumber, 'InternetGatewayDevice.DeviceInfo')
+          client.refreshObject(serialNumber, 'InternetGatewayDevice.DeviceInfo'),
+          client.refreshObject(serialNumber, 'InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew')
         ]);
       }
 
