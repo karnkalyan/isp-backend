@@ -12,7 +12,10 @@ const {
   listSyncedAccountingInvoices,
   revalidateAccountingInvoices,
   tempPushAllSyncedNepurixInvoices,
-  revalidateAccountingCustomers
+  revalidateAccountingCustomers,
+  getChangeHistory,
+  redoChangeHistoryAction,
+  revertChangeHistoryAction
 } = require('../controllers/secureSettings.controller');
 
 module.exports = (prisma) => {
@@ -37,6 +40,9 @@ module.exports = (prisma) => {
   router.post('/accounting/temp-push-all-nepurix', auth, tempPushAllSyncedNepurixInvoices);
   router.get('/accounting/temp-push-all-nepurix', auth, tempPushAllSyncedNepurixInvoices);
   router.post('/accounting/revalidate-customers', auth, revalidateAccountingCustomers);
+  router.get('/change-history', auth, getChangeHistory);
+  router.post('/change-history/:id/redo', auth, redoChangeHistoryAction);
+  router.post('/change-history/:id/revert', auth, revertChangeHistoryAction);
 
   return router;
 };

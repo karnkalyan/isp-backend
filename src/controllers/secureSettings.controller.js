@@ -820,6 +820,48 @@ async function revalidateAccountingCustomers(req, res, next) {
   }
 }
 
+async function getChangeHistory(req, res, next) {
+  try {
+    if (!isAdminUser(req.user)) {
+      return res.status(403).json({ error: 'Only system administrators can view change history.' });
+    }
+    const ispId = Number(req.ispId || req.user?.ispId);
+    const { listChangeHistory } = require('../services/changeHistory.service');
+    const result = await listChangeHistory(req.prisma, ispId, req.query || {});
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function redoChangeHistoryAction(req, res, next) {
+  try {
+    if (!isAdminUser(req.user)) {
+      return res.status(403).json({ error: 'Only system administrators can redo requests.' });
+    }
+    const ispId = Number(req.ispId || req.user?.ispId);
+    const { redoChangeHistory } = require('../services/changeHistory.service');
+    const result = await redoChangeHistory(req.prisma, ispId, req.params.id, req.user?.id, req.headers || {});
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function revertChangeHistoryAction(req, res, next) {
+  try {
+    if (!isAdminUser(req.user)) {
+      return res.status(403).json({ error: 'Only system administrators can revert changes.' });
+    }
+    const ispId = Number(req.ispId || req.user?.ispId);
+    const { revertChangeHistory } = require('../services/changeHistory.service');
+    const result = await revertChangeHistory(req.prisma, ispId, req.params.id, req.user?.id);
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   truncateDatabase,
   downloadBackup,
@@ -832,5 +874,8 @@ module.exports = {
   listSyncedAccountingInvoices,
   revalidateAccountingInvoices,
   tempPushAllSyncedNepurixInvoices,
-  revalidateAccountingCustomers
+  revalidateAccountingCustomers,
+  getChangeHistory,
+  redoChangeHistoryAction,
+  revertChangeHistoryAction
 };

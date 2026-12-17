@@ -987,6 +987,24 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
       }
     });
 
+    const { recordChangeHistory } = require('./changeHistory.service');
+    void recordChangeHistory(prisma, {
+      ispId: Number(ispId),
+      source: 'ACCOUNTING',
+      provider: service.code,
+      method: normalizedMethod,
+      endpoint: resolvedEndpoint,
+      model: 'CustomerOrderManagement',
+      recordId: String(order.id),
+      action: 'UPDATE',
+      beforeData: order.accountingApiPayload || null,
+      afterData: payload,
+      requestPayload: payload,
+      responsePayload: apiResult,
+      statusCode: Number(apiResult?.Status || 200),
+      success: true
+    });
+
     return {
       orderId: order.id,
       invoiceId: order.invoiceId || `INV-${order.id}`,
@@ -1242,10 +1260,31 @@ async function revalidateNepurixCustomers(prisma, ispId, {
   const targetUsername = buildUsername(localCustomer);
   const targetName = buildFullName(localCustomer.lead, targetUsername);
   const payload = { Username: targetUsername, Name: targetName };
+  const beforePayload = remoteName || accountingUsername
+    ? { Username: accountingUsername || '', Name: remoteName || '' }
+    : null;
   const apiRes = await service.client.customer.update(targetAccId, payload, method);
   if (apiRes && apiRes.Error) {
     throw new Error(String(apiRes.Error));
   }
+
+  const { recordChangeHistory } = require('./changeHistory.service');
+  void recordChangeHistory(prisma, {
+    ispId: Number(ispId),
+    source: 'ACCOUNTING',
+    provider: service.code,
+    method: String(method || 'POST').toUpperCase(),
+    endpoint: `/api/v1/customer?id=${targetAccId}`,
+    model: 'AccountingCustomer',
+    recordId: targetAccId,
+    action: 'UPDATE',
+    beforeData: beforePayload,
+    afterData: payload,
+    requestPayload: payload,
+    responsePayload: apiRes,
+    statusCode: 200,
+    success: true
+  });
 
   return {
     success: true,
@@ -1377,6 +1416,7 @@ module.exports = {
   taxName,
   resolveCustomerReseller,
   formatPaymentModeLabel,
+  getEnabledAccountingClient,
   buildNepurixPayload,
   syncOrderToAccounting,
   revalidateAccountingInvoice,

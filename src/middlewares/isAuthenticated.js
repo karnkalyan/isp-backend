@@ -223,6 +223,15 @@ const isAuthenticatedMiddleware = (prisma) => {
     req.selectedBranchId = selectedBranchId;
     req.branchId = isAllAccess ? null : selectedBranchId; // Only global roles see all; branch roles are strictly scoped
     req.extId = user.yeastarExt;
+    try {
+      const { getRequestContext } = require('../utils/requestContext');
+      const ctx = getRequestContext();
+      if (ctx) {
+        ctx.ispId = user.ispId;
+        ctx.userId = user.id;
+        ctx.body = req.body;
+      }
+    } catch (_) { }
     req.defaultReadPermissions = roleName === 'customer'
       ? false
       : await getDefaultReadPermissionsEnabled(prisma, user.ispId);

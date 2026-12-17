@@ -2881,3 +2881,31 @@ model NepalPayQrTransaction {
   @@index([billNumber], map: "idx_nepalpay_bill")
   @@map("nepalpay_qr_transactions")
 }
+
+model ChangeHistoryLog {
+  id              Int       @id @default(autoincrement())
+  ispId           Int?
+  userId          Int?
+  source          String    @db.VarChar(32)
+  provider        String?   @db.VarChar(64)
+  method          String?   @db.VarChar(16)
+  endpoint        String?   @db.VarChar(500)
+  model           String?   @db.VarChar(80)
+  recordId        String?   @db.VarChar(80)
+  action          String    @db.VarChar(32)
+  beforeData      Json?
+  afterData       Json?
+  requestPayload  Json?
+  responsePayload Json?
+  statusCode      Int?
+  success         Boolean   @default(true)
+  isReverted      Boolean   @default(false)
+  revertedAt      DateTime?
+  revertedById    Int?
+  createdAt       DateTime  @default(now())
+
+  @@index([ispId, createdAt], map: "idx_change_hist_isp_created")
+  @@index([source, createdAt], map: "idx_change_hist_src_created")
+  @@index([model, recordId], map: "idx_change_hist_model_rec")
+  @@map("change_history_logs")
+}
