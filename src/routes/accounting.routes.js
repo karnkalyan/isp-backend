@@ -20,6 +20,7 @@ module.exports = (prisma) => {
 
   router.get('/active', accountingRead, serviceController.getActiveAccounting.bind(serviceController));
   router.get('/dashboard', accountingRead, serviceController.getAccountingDashboard.bind(serviceController));
+  router.post('/customers/revalidate', checkPermission('services_manage'), serviceController.revalidateAccountingCustomers.bind(serviceController));
   router.get(`/:resource(${accountingResourcePattern})`, accountingRead, serviceController.listAccountingResources.bind(serviceController));
   router.get(`/:resource(${accountingResourcePattern})/:id`, accountingRead, serviceController.getAccountingResource.bind(serviceController));
   router.post(`/:resource(${accountingResourcePattern})`, checkPermission('services_manage'), serviceController.createAccountingResource.bind(serviceController));

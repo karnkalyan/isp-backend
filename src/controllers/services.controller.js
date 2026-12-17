@@ -1798,6 +1798,18 @@ class ServiceController {
     }
   }
 
+  async revalidateAccountingCustomers(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const { revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
+      const result = await revalidateNepurixCustomers(req.prisma || this.prisma, ispId, req.body || {});
+      return res.json(result);
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
   async createAccountingResource(req, res) {
     try {
       const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
@@ -1818,6 +1830,18 @@ class ServiceController {
     }
   }
 
+  async revalidateAccountingCustomers(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const { revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
+      const result = await revalidateNepurixCustomers(req.prisma || this.prisma, ispId, req.body || {});
+      return res.json(result);
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
   async deleteAccountingResource(req, res) {
     try {
       const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
@@ -1827,6 +1851,18 @@ class ServiceController {
       }
       const result = await resource.delete(req.params.id);
       return res.json({ success: true, provider: resolved.code, data: result?.Data ?? result?.data ?? result });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
+  async revalidateAccountingCustomers(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const { revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
+      const result = await revalidateNepurixCustomers(req.prisma || this.prisma, ispId, req.body || {});
+      return res.json(result);
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, error: error.message });
     }

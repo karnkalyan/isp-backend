@@ -1027,6 +1027,238 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
   }
 }
 
+async function revalidateNepurixCustomers(prisma, ispId, {
+  accountingCustomerId = null,
+  localCustomerId = null,
+  username = null,
+  accountingName = null,
+  accountingUsername = null,
+  accountingPhone = null,
+  bulk = false,
+  dryRun = false,
+  limit = 20,
+  offset = 0,
+  method = 'POST'
+} = {}) {
+  const service = await getEnabledAccountingClient(prisma, ispId);
+  if (!service?.client?.customer) {
+    throw new Error('No active accounting service customer client configured');
+  }
+
+  const normalizeText = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const normalizePhone = (v) => {
+    const digits = String(v || '').replace(/\D/g, '');
+    return digits.length >= 7 ? digits.slice(-10) : digits;
+  };
+  const buildFullName = (lead, fallback) => {
+    const combinedFirst = [lead?.firstName, lead?.middleName].map((s) => String(s || '').trim()).filter(Boolean).join(' ');
+    return [combinedFirst, String(lead?.lastName || '').trim()].filter(Boolean).join(' ').trim() || String(fallback || '').trim();
+  };
+  const buildUsername = (c) => String(c?.connectionUsers?.[0]?.username || c?.customerUniqueId || '').trim();
+
+  const localInclude = {
+    lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true } },
+    connectionUsers: { where: { isDeleted: false }, take: 1, orderBy: { id: 'asc' }, select: { username: true } }
+  };
+
+  if (bulk) {
+    const rawList = await service.client.customer.list();
+    const nepurixList = Array.isArray(rawList) ? rawList : [];
+    const localCustomers = await prisma.customer.findMany({
+      where: { ispId: Number(ispId), isDeleted: false },
+      select: { id: true, customerUniqueId: true, ...localInclude }
+    });
+
+    const byUsername = new Map();
+    const byPhone = new Map();
+    const byName = new Map();
+
+    for (const c of localCustomers) {
+      const uname = normalizeText(c.connectionUsers?.[0]?.username);
+      const uid = normalizeText(c.customerUniqueId);
+      if (uname && !byUsername.has(uname)) byUsername.set(uname, c);
+      if (uid && !byUsername.has(uid)) byUsername.set(uid, c);
+
+      const phone = normalizePhone(c.lead?.phoneNumber);
+      if (phone && !byPhone.has(phone)) byPhone.set(phone, c);
+
+      const full = normalizeText(buildFullName(c.lead, ''));
+      const shortName = normalizeText([c.lead?.firstName, c.lead?.lastName].filter(Boolean).join(' '));
+      if (full && !byName.has(full)) byName.set(full, c);
+      if (shortName && !byName.has(shortName)) byName.set(shortName, c);
+    }
+
+    const matched = [];
+    for (const row of nepurixList) {
+      const accId = row?.Id ?? row?.id;
+      if (accId == null) continue;
+      const rUname = normalizeText(row?.Username ?? row?.UserName ?? row?.username);
+      const rPhone = normalizePhone(row?.Phone ?? row?.phone ?? row?.Mobile ?? row?.mobile);
+      const rName = normalizeText(row?.Name ?? row?.name);
+
+      const local =
+        (rUname && byUsername.get(rUname)) ||
+        (rPhone && byPhone.get(rPhone)) ||
+        (rName && byName.get(rName)) ||
+        null;
+
+      if (!local) continue;
+      const targetUsername = buildUsername(local);
+      const targetName = buildFullName(local.lead, targetUsername);
+      if (!targetUsername && !targetName) continue;
+
+      matched.push({
+        accountingCustomerId: String(accId),
+        localCustomerId: local.id,
+        targetUsername,
+        targetName
+      });
+    }
+
+    if (dryRun) {
+      return {
+        success: true,
+        provider: service.code,
+        total: matched.length,
+        totalNepurix: nepurixList.length,
+        totalLocal: localCustomers.length,
+        unmatchedCount: Math.max(0, nepurixList.length - matched.length)
+      };
+    }
+
+    const safeOffset = Math.max(0, Number(offset) || 0);
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+    const slice = matched.slice(safeOffset, safeOffset + safeLimit);
+    const results = [];
+    let succeeded = 0;
+    let failed = 0;
+
+    for (const item of slice) {
+      try {
+        const apiRes = await service.client.customer.update(
+          item.accountingCustomerId,
+          { Username: item.targetUsername, Name: item.targetName },
+          method
+        );
+        if (apiRes && apiRes.Error) throw new Error(String(apiRes.Error));
+        succeeded++;
+        results.push({ ...item, success: true });
+      } catch (err) {
+        failed++;
+        results.push({ ...item, success: false, error: err?.message || 'Update failed' });
+      }
+    }
+
+    return {
+      success: true,
+      provider: service.code,
+      total: matched.length,
+      processed: slice.length,
+      succeeded,
+      failed,
+      results
+    };
+  }
+
+  // Single customer revalidation
+  const targetAccId = String(accountingCustomerId || '').trim();
+  if (!targetAccId) {
+    throw new Error('accountingCustomerId is required');
+  }
+
+  let localCustomer = null;
+  if (localCustomerId && /^\d+$/.test(String(localCustomerId).trim())) {
+    localCustomer = await prisma.customer.findFirst({
+      where: { id: Number(localCustomerId), ispId: Number(ispId), isDeleted: false },
+      select: { id: true, customerUniqueId: true, ...localInclude }
+    });
+  }
+
+  const lookupUsername = String(username || accountingUsername || '').trim();
+  if (!localCustomer && lookupUsername) {
+    localCustomer = await prisma.customer.findFirst({
+      where: {
+        ispId: Number(ispId),
+        isDeleted: false,
+        OR: [
+          { customerUniqueId: lookupUsername },
+          { connectionUsers: { some: { username: lookupUsername, isDeleted: false } } }
+        ]
+      },
+      select: { id: true, customerUniqueId: true, ...localInclude }
+    });
+  }
+
+  let remoteName = accountingName;
+  let remotePhone = accountingPhone;
+  if (!localCustomer && (!remoteName || !remotePhone) && typeof service.client.customer.get === 'function') {
+    try {
+      const remote = await service.client.customer.get(targetAccId);
+      const rObj = remote?.Data ?? remote?.data ?? remote;
+      if (rObj && typeof rObj === 'object') {
+        remoteName = remoteName || rObj.Name || rObj.name;
+        remotePhone = remotePhone || rObj.Phone || rObj.phone;
+        const rUname = String(rObj.Username || rObj.UserName || rObj.username || '').trim();
+        if (rUname) {
+          localCustomer = await prisma.customer.findFirst({
+            where: {
+              ispId: Number(ispId),
+              isDeleted: false,
+              OR: [
+                { customerUniqueId: rUname },
+                { connectionUsers: { some: { username: rUname, isDeleted: false } } }
+              ]
+            },
+            select: { id: true, customerUniqueId: true, ...localInclude }
+          });
+        }
+      }
+    } catch (_) {
+      // ignore remote lookup error and fallback to name/phone
+    }
+  }
+
+  if (!localCustomer && (remoteName || remotePhone)) {
+    const candidates = await prisma.customer.findMany({
+      where: { ispId: Number(ispId), isDeleted: false },
+      select: { id: true, customerUniqueId: true, ...localInclude }
+    });
+    const normPhone = normalizePhone(remotePhone);
+    const normName = normalizeText(remoteName);
+    localCustomer =
+      (normPhone && candidates.find((c) => normalizePhone(c.lead?.phoneNumber) === normPhone)) ||
+      (normName && candidates.find((c) => {
+        const full = normalizeText(buildFullName(c.lead, ''));
+        const shortName = normalizeText([c.lead?.firstName, c.lead?.lastName].filter(Boolean).join(' '));
+        return full === normName || shortName === normName;
+      })) ||
+      null;
+  }
+
+  if (!localCustomer) {
+    throw new Error(`No matching local DB customer found for Accounting ID ${targetAccId}`);
+  }
+
+  const targetUsername = buildUsername(localCustomer);
+  const targetName = buildFullName(localCustomer.lead, targetUsername);
+  const payload = { Username: targetUsername, Name: targetName };
+  const apiRes = await service.client.customer.update(targetAccId, payload, method);
+  if (apiRes && apiRes.Error) {
+    throw new Error(String(apiRes.Error));
+  }
+
+  return {
+    success: true,
+    provider: service.code,
+    accountingCustomerId: targetAccId,
+    localCustomerId: localCustomer.id,
+    username: targetUsername,
+    name: targetName,
+    payload,
+    response: apiRes
+  };
+}
+
 module.exports = {
   taxName,
   resolveCustomerReseller,
@@ -1034,5 +1266,6 @@ module.exports = {
   buildNepurixPayload,
   syncOrderToAccounting,
   revalidateAccountingInvoice,
+  revalidateNepurixCustomers,
   fetchAccountingInvoices
 };

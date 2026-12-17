@@ -437,8 +437,8 @@ class NepurixClient {
       const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, 'GET');
       return this.#normalizeResult(res);
     },
-    update: async (id, payload) => {
-      const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, 'PUT', payload);
+    update: async (id, payload, method = 'POST') => {
+      const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, String(method || 'POST').toUpperCase(), payload);
       return this.#normalizeResult(res);
     },
     delete: async (id) => {

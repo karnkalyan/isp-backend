@@ -803,6 +803,23 @@ async function tempPushAllSyncedNepurixInvoices(req, res, next) {
   }
 }
 
+async function revalidateAccountingCustomers(req, res, next) {
+  try {
+    if (!isAdminUser(req.user)) {
+      return res.status(403).json({ error: 'Only system administrators can revalidate accounting customers.' });
+    }
+    const ispId = Number(req.ispId || req.user?.ispId);
+    if (!ispId) {
+      return res.status(400).json({ error: 'Missing ISP context' });
+    }
+    const { revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
+    const result = await revalidateNepurixCustomers(req.prisma, ispId, req.body || {});
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   truncateDatabase,
   downloadBackup,
@@ -814,5 +831,6 @@ module.exports = {
   deleteLocalBackup,
   listSyncedAccountingInvoices,
   revalidateAccountingInvoices,
-  tempPushAllSyncedNepurixInvoices
+  tempPushAllSyncedNepurixInvoices,
+  revalidateAccountingCustomers
 };

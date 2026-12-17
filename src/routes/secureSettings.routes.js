@@ -11,7 +11,8 @@ const {
   deleteLocalBackup,
   listSyncedAccountingInvoices,
   revalidateAccountingInvoices,
-  tempPushAllSyncedNepurixInvoices
+  tempPushAllSyncedNepurixInvoices,
+  revalidateAccountingCustomers
 } = require('../controllers/secureSettings.controller');
 
 module.exports = (prisma) => {
@@ -35,6 +36,7 @@ module.exports = (prisma) => {
   router.post('/accounting/revalidate', auth, revalidateAccountingInvoices);
   router.post('/accounting/temp-push-all-nepurix', auth, tempPushAllSyncedNepurixInvoices);
   router.get('/accounting/temp-push-all-nepurix', auth, tempPushAllSyncedNepurixInvoices);
+  router.post('/accounting/revalidate-customers', auth, revalidateAccountingCustomers);
 
   return router;
 };
