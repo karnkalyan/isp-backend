@@ -1258,19 +1258,24 @@ async function getCollectionsReport(req, res, next) {
         // Date range filter (defaults to today if neither provided unless startDate==='ALL')
         const dateCol = dateField === 'createdAt' ? 'createdAt' : 'orderDate';
         const dateFilter = {};
-        if (startDate && startDate !== 'ALL') {
-            const d = new Date(startDate);
-            if (!isNaN(d.getTime())) {
-                d.setHours(0, 0, 0, 0);
-                dateFilter.gte = d;
+        const parseDateBoundary = (val, isEnd) => {
+            const s = String(val || '').trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+                return new Date(`${s}T${isEnd ? '23:59:59.999' : '00:00:00.000'}+05:45`);
             }
+            const d = new Date(s);
+            if (isNaN(d.getTime())) return null;
+            if (isEnd) d.setHours(23, 59, 59, 999);
+            else d.setHours(0, 0, 0, 0);
+            return d;
+        };
+        if (startDate && startDate !== 'ALL') {
+            const d = parseDateBoundary(startDate, false);
+            if (d) dateFilter.gte = d;
         }
         if (endDate && endDate !== 'ALL') {
-            const d = new Date(endDate);
-            if (!isNaN(d.getTime())) {
-                d.setHours(23, 59, 59, 999);
-                dateFilter.lte = d;
-            }
+            const d = parseDateBoundary(endDate, true);
+            if (d) dateFilter.lte = d;
         }
 
         const catNorm = String(category || 'all').trim().toLowerCase();
@@ -1846,19 +1851,24 @@ async function getInvoicesReport(req, res, next) {
         const validDateFields = new Set(['orderDate', 'createdAt', 'packageEnd']);
         const dateCol = validDateFields.has(dateField) ? dateField : 'orderDate';
         const dateFilter = {};
-        if (startDate && startDate !== 'ALL') {
-            const d = new Date(startDate);
-            if (!isNaN(d.getTime())) {
-                d.setHours(0, 0, 0, 0);
-                dateFilter.gte = d;
+        const parseInvBoundary = (val, isEnd) => {
+            const s = String(val || '').trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+                return new Date(`${s}T${isEnd ? '23:59:59.999' : '00:00:00.000'}+05:45`);
             }
+            const d = new Date(s);
+            if (isNaN(d.getTime())) return null;
+            if (isEnd) d.setHours(23, 59, 59, 999);
+            else d.setHours(0, 0, 0, 0);
+            return d;
+        };
+        if (startDate && startDate !== 'ALL') {
+            const d = parseInvBoundary(startDate, false);
+            if (d) dateFilter.gte = d;
         }
         if (endDate && endDate !== 'ALL') {
-            const d = new Date(endDate);
-            if (!isNaN(d.getTime())) {
-                d.setHours(23, 59, 59, 999);
-                dateFilter.lte = d;
-            }
+            const d = parseInvBoundary(endDate, true);
+            if (d) dateFilter.lte = d;
         }
 
         const [orders, allPlans, allPackages, paymentMethodRows] = await Promise.all([

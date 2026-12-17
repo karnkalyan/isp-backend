@@ -598,12 +598,13 @@ model Customer {
   branchRequests        BranchRequest[]
   customerNotes         CustomerNote[]
 
-  status        String?  @default("active")
-  isDeleted     Boolean? @default(false)
-  onboardStatus String?  @default("completed")
-  isFree        Boolean? @default(false)
-  dropWireMeters Float?
-  createdAt     DateTime @default(now())
+  status               String?  @default("active")
+  isDeleted            Boolean? @default(false)
+  onboardStatus        String?  @default("completed")
+  isFree               Boolean? @default("false")
+  dropWireMeters       Float?
+  accountingCustomerId String?  @db.VarChar(80)
+  createdAt            DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
   @@index([customerUniqueId])

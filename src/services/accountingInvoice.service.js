@@ -1054,6 +1054,8 @@ async function revalidateNepurixCustomers(prisma, ispId, {
   accountingPhone = null,
   bulk = false,
   dryRun = false,
+  includePreview = false,
+  items = null,
   limit = 20,
   offset = 0,
   method = 'POST'
@@ -1080,57 +1082,110 @@ async function revalidateNepurixCustomers(prisma, ispId, {
   };
 
   if (bulk) {
-    const rawList = await service.client.customer.list();
-    const nepurixList = Array.isArray(rawList) ? rawList : [];
     const localCustomers = await prisma.customer.findMany({
       where: { ispId: Number(ispId), isDeleted: false },
-      select: { id: true, customerUniqueId: true, ...localInclude }
+      select: { id: true, customerUniqueId: true, accountingCustomerId: true, ...localInclude }
     });
+    const localById = new Map(localCustomers.map((c) => [c.id, c]));
 
-    const byUsername = new Map();
-    const byPhone = new Map();
-    const byName = new Map();
+    let matched = [];
+    let nepurixCount = 0;
 
-    for (const c of localCustomers) {
-      const uname = normalizeText(c.connectionUsers?.[0]?.username);
-      const uid = normalizeText(c.customerUniqueId);
-      if (uname && !byUsername.has(uname)) byUsername.set(uname, c);
-      if (uid && !byUsername.has(uid)) byUsername.set(uid, c);
+    if (Array.isArray(items) && items.length > 0) {
+      // Explicit confirmed items from UI preview
+      for (const reqItem of items) {
+        const accId = String(reqItem?.accountingCustomerId || '').trim();
+        const locId = Number(reqItem?.localCustomerId);
+        const local = localById.get(locId);
+        if (!accId || !local) continue;
+        const targetUsername = buildUsername(local);
+        const targetName = buildFullName(local.lead, targetUsername);
+        if (!targetUsername && !targetName) continue;
+        matched.push({
+          accountingCustomerId: accId,
+          localCustomerId: local.id,
+          customerUniqueId: local.customerUniqueId || '',
+          currentName: reqItem?.currentName || '',
+          currentUsername: reqItem?.currentUsername || '',
+          targetUsername,
+          targetName,
+          matchedBy: reqItem?.matchedBy || 'confirmed'
+        });
+      }
+      nepurixCount = matched.length;
+    } else {
+      const rawList = await service.client.customer.list();
+      const nepurixList = Array.isArray(rawList) ? rawList : [];
+      nepurixCount = nepurixList.length;
 
-      const phone = normalizePhone(c.lead?.phoneNumber);
-      if (phone && !byPhone.has(phone)) byPhone.set(phone, c);
+      const byAccId = new Map();
+      const byUsername = new Map();
+      const byPhone = new Map();
+      const byName = new Map();
 
-      const full = normalizeText(buildFullName(c.lead, ''));
-      const shortName = normalizeText([c.lead?.firstName, c.lead?.lastName].filter(Boolean).join(' '));
-      if (full && !byName.has(full)) byName.set(full, c);
-      if (shortName && !byName.has(shortName)) byName.set(shortName, c);
-    }
+      for (const c of localCustomers) {
+        if (c.accountingCustomerId) byAccId.set(String(c.accountingCustomerId).trim(), c);
+        const uname = normalizeText(c.connectionUsers?.[0]?.username);
+        const uid = normalizeText(c.customerUniqueId);
+        if (uname && !byUsername.has(uname)) byUsername.set(uname, c);
+        if (uid && !byUsername.has(uid)) byUsername.set(uid, c);
 
-    const matched = [];
-    for (const row of nepurixList) {
-      const accId = row?.Id ?? row?.id;
-      if (accId == null) continue;
-      const rUname = normalizeText(row?.Username ?? row?.UserName ?? row?.username);
-      const rPhone = normalizePhone(row?.Phone ?? row?.phone ?? row?.Mobile ?? row?.mobile);
-      const rName = normalizeText(row?.Name ?? row?.name);
+        const phone = normalizePhone(c.lead?.phoneNumber);
+        if (phone && !byPhone.has(phone)) byPhone.set(phone, c);
 
-      const local =
-        (rUname && byUsername.get(rUname)) ||
-        (rPhone && byPhone.get(rPhone)) ||
-        (rName && byName.get(rName)) ||
-        null;
+        const full = normalizeText(buildFullName(c.lead, ''));
+        const shortName = normalizeText([c.lead?.firstName, c.lead?.lastName].filter(Boolean).join(' '));
+        if (full && !byName.has(full)) byName.set(full, c);
+        if (shortName && !byName.has(shortName)) byName.set(shortName, c);
+      }
 
-      if (!local) continue;
-      const targetUsername = buildUsername(local);
-      const targetName = buildFullName(local.lead, targetUsername);
-      if (!targetUsername && !targetName) continue;
+      for (const row of nepurixList) {
+        const accId = row?.Id ?? row?.id;
+        if (accId == null) continue;
+        const rUnameRaw = String(row?.Username ?? row?.UserName ?? row?.username ?? '').trim();
+        const rUname = normalizeText(rUnameRaw);
+        const rPhone = normalizePhone(row?.Phone ?? row?.phone ?? row?.Mobile ?? row?.mobile);
+        const rNameRaw = String(row?.Name ?? row?.name ?? '').trim();
+        const rName = normalizeText(rNameRaw);
 
-      matched.push({
-        accountingCustomerId: String(accId),
-        localCustomerId: local.id,
-        targetUsername,
-        targetName
-      });
+        let local = null;
+        let matchedBy = null;
+        if (byAccId.has(String(accId))) {
+          local = byAccId.get(String(accId));
+          matchedBy = 'linked';
+        } else if (rUname && byUsername.has(rUname)) {
+          local = byUsername.get(rUname);
+          matchedBy = normalizeText(local.connectionUsers?.[0]?.username) === rUname ? 'username' : 'customerUniqueId';
+        } else if (rPhone && byPhone.has(rPhone)) {
+          local = byPhone.get(rPhone);
+          matchedBy = 'phone';
+        } else if (rName && byName.has(rName)) {
+          local = byName.get(rName);
+          matchedBy = 'name';
+        }
+
+        if (!local) continue;
+        const targetUsername = buildUsername(local);
+        const targetName = buildFullName(local.lead, targetUsername);
+        if (!targetUsername && !targetName) continue;
+
+        const alreadySynced =
+          normalizeText(rUnameRaw) === normalizeText(targetUsername) &&
+          normalizeText(rNameRaw) === normalizeText(targetName) &&
+          String(local.accountingCustomerId || '') === String(accId);
+
+        matched.push({
+          accountingCustomerId: String(accId),
+          localCustomerId: local.id,
+          customerUniqueId: local.customerUniqueId || '',
+          currentName: rNameRaw,
+          currentUsername: rUnameRaw,
+          targetUsername,
+          targetName,
+          matchedBy,
+          alreadySynced
+        });
+      }
     }
 
     if (dryRun) {
@@ -1138,9 +1193,10 @@ async function revalidateNepurixCustomers(prisma, ispId, {
         success: true,
         provider: service.code,
         total: matched.length,
-        totalNepurix: nepurixList.length,
+        totalNepurix: nepurixCount,
         totalLocal: localCustomers.length,
-        unmatchedCount: Math.max(0, nepurixList.length - matched.length)
+        unmatchedCount: Math.max(0, nepurixCount - matched.length),
+        ...(includePreview ? { preview: matched } : {})
       };
     }
 
@@ -1159,6 +1215,10 @@ async function revalidateNepurixCustomers(prisma, ispId, {
           method
         );
         if (apiRes && apiRes.Error) throw new Error(String(apiRes.Error));
+        await prisma.customer.update({
+          where: { id: item.localCustomerId },
+          data: { accountingCustomerId: String(item.accountingCustomerId) }
+        }).catch(() => {});
         succeeded++;
         results.push({ ...item, success: true });
       } catch (err) {
@@ -1267,6 +1327,11 @@ async function revalidateNepurixCustomers(prisma, ispId, {
   if (apiRes && apiRes.Error) {
     throw new Error(String(apiRes.Error));
   }
+
+  await prisma.customer.update({
+    where: { id: localCustomer.id },
+    data: { accountingCustomerId: targetAccId }
+  }).catch(() => {});
 
   const { recordChangeHistory } = require('./changeHistory.service');
   void recordChangeHistory(prisma, {
