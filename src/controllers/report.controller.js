@@ -702,7 +702,7 @@ async function getOverviewReport(req, res, next) {
 
 function isSuperAdminRole(req) {
     const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
-    return ['administrator', 'admin', 'isp_admin', 'isp admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
+    return ['super_admin', 'super admin', 'superadmin'].includes(roleStr);
 }
 
 async function exportRows(req, res, title, filename, reportData, headers) {
@@ -798,7 +798,12 @@ async function getCustomersReport(req, res, next) {
         };
         const customers = await req.prisma.customer.findMany({
             where,
-            include: { branch: { select: { name: true } }, lead: { select: { firstName: true, middleName: true, lastName: true, email: true, phoneNumber: true } }, connectionUsers: { where: { isDeleted: false } } },
+            include: {
+                branch: { select: { name: true } },
+                subBranch: { select: { name: true } },
+                lead: { select: { firstName: true, middleName: true, lastName: true, email: true, phoneNumber: true, address: true, street: true, district: true } },
+                connectionUsers: { where: { isDeleted: false } }
+            },
             orderBy: { createdAt: 'desc' }
         });
         const data = customers.map(customer => ({
@@ -809,9 +814,10 @@ async function getCustomersReport(req, res, next) {
             name: customer.lead ? [customer.lead.firstName, customer.lead.middleName, customer.lead.lastName].filter(Boolean).join(' ') : `Customer ${customer.id}`,
             username: customer.connectionUsers?.map(user => user.username).join(', ') || '',
             phone: customer.lead?.phoneNumber || '',
+            address: [customer.lead?.address, customer.lead?.street, customer.lead?.district].filter(Boolean).join(', ') || '',
             email: customer.lead?.email || '',
             status: customer.status,
-            branch: customer.branch?.name || 'N/A',
+            branch: customer.subBranch?.name || customer.branch?.name || 'N/A',
             createdAt: customer.createdAt?.toLocaleDateString()
         }));
         return exportRows(req, res, 'Customers Report', 'customers_report', data, {
@@ -822,6 +828,7 @@ async function getCustomersReport(req, res, next) {
             name: 'Name',
             username: 'Radius Username',
             phone: 'Phone',
+            address: 'Address',
             email: 'Email',
             status: 'Status',
             branch: 'Branch',
