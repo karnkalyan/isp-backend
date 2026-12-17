@@ -134,10 +134,16 @@ class NepurixClient {
   // prefer Error/Errors/message field, fallback to Message only if status is not 2xx
   static #pickApiError(data, status = 200) {
     if (!data) return null;
+    const pick = (v) => {
+      if (Array.isArray(v)) return v.length ? v.map(x => (typeof x === 'string' ? x : JSON.stringify(x))).join(', ') : null;
+      if (v && typeof v === 'object') return JSON.stringify(v);
+      const s = v == null ? '' : String(v).trim();
+      return s || null;
+    };
     if (status >= 200 && status < 300) {
-      return data?.Error ?? data?.Errors ?? null;
+      return pick(data?.Error) ?? pick(data?.Errors) ?? null;
     }
-    return data?.Error ?? data?.Errors ?? data?.message ?? data?.Message ?? null;
+    return pick(data?.Error) ?? pick(data?.Errors) ?? pick(data?.message) ?? pick(data?.Message) ?? null;
   }
 
   // Try to login on token endpoint

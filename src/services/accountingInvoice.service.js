@@ -1373,6 +1373,7 @@ async function getCustomerAccountingProfile(prisma, ispId, customerId) {
     select: {
       id: true,
       customerUniqueId: true,
+      accountingCustomerId: true,
       lead: {
         select: { firstName: true, middleName: true, lastName: true, phoneNumber: true, email: true }
       },
@@ -1438,8 +1439,15 @@ async function getCustomerAccountingProfile(prisma, ispId, customerId) {
   let matched = null;
   let matchedBy = null;
 
-  // 1. Match by Accounting Username/ReferenceId against RADIUS username OR customerUniqueId (for legacy customers)
-  if (targetRadius || targetUniqueId) {
+  // 1. Match by stored accountingCustomerId
+  if (localCustomer.accountingCustomerId) {
+    const linkedId = String(localCustomer.accountingCustomerId).trim();
+    matched = list.find((row) => String(row?.Id ?? row?.id ?? '').trim() === linkedId) || null;
+    if (matched) matchedBy = 'linked';
+  }
+
+  // 2. Strict match by Accounting Username/ReferenceId against RADIUS username OR customerUniqueId (for legacy customers)
+  if (!matched && (targetRadius || targetUniqueId)) {
     for (const row of list) {
       const rUname = norm(row?.Username ?? row?.UserName ?? row?.username ?? row?.ReferenceId ?? row?.referenceId);
       if (!rUname) continue;
@@ -1454,21 +1462,6 @@ async function getCustomerAccountingProfile(prisma, ispId, customerId) {
         break;
       }
     }
-  }
-
-  // 2. Fallback match by Phone
-  if (!matched && targetPhone) {
-    matched = list.find((row) => normPhone(row?.Phone ?? row?.phone ?? row?.Mobile ?? row?.mobile) === targetPhone) || null;
-    if (matched) matchedBy = 'phone';
-  }
-
-  // 3. Fallback match by Full Name
-  if (!matched && (targetFullName || targetShortName)) {
-    matched = list.find((row) => {
-      const rName = norm(row?.Name ?? row?.name);
-      return rName && (rName === targetFullName || (targetShortName && rName === targetShortName));
-    }) || null;
-    if (matched) matchedBy = 'name';
   }
 
   return {

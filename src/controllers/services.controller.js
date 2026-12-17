@@ -1829,18 +1829,21 @@ class ServiceController {
       const prismaClient = req.prisma || this.prisma;
       const { getCustomerAccountingProfile, revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
       let accountingCustomerId = req.body?.accountingCustomerId ? String(req.body.accountingCustomerId).trim() : null;
+      let accountingUsername = req.body?.accountingUsername ? String(req.body.accountingUsername).trim() : null;
       if (!accountingCustomerId) {
         const profile = await getCustomerAccountingProfile(prismaClient, ispId, req.params.customerId);
         if (!profile.enabled) {
           return res.status(400).json({ success: false, error: 'No active accounting service is enabled' });
         }
         accountingCustomerId = profile.accountingCustomer?.Id ?? profile.accountingCustomer?.id ?? null;
+        accountingUsername = accountingUsername || profile.accountingCustomer?.Username || profile.accountingCustomer?.UserName || profile.accountingCustomer?.username || null;
       }
       if (!accountingCustomerId) {
-        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username, Customer ID, Phone, or Name)' });
+        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username or Customer ID)' });
       }
       const result = await revalidateNepurixCustomers(prismaClient, ispId, {
         accountingCustomerId: String(accountingCustomerId),
+        accountingUsername,
         localCustomerId: Number(req.params.customerId)
       });
       return res.json(result);
@@ -1900,18 +1903,21 @@ class ServiceController {
       const prismaClient = req.prisma || this.prisma;
       const { getCustomerAccountingProfile, revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
       let accountingCustomerId = req.body?.accountingCustomerId ? String(req.body.accountingCustomerId).trim() : null;
+      let accountingUsername = req.body?.accountingUsername ? String(req.body.accountingUsername).trim() : null;
       if (!accountingCustomerId) {
         const profile = await getCustomerAccountingProfile(prismaClient, ispId, req.params.customerId);
         if (!profile.enabled) {
           return res.status(400).json({ success: false, error: 'No active accounting service is enabled' });
         }
         accountingCustomerId = profile.accountingCustomer?.Id ?? profile.accountingCustomer?.id ?? null;
+        accountingUsername = accountingUsername || profile.accountingCustomer?.Username || profile.accountingCustomer?.UserName || profile.accountingCustomer?.username || null;
       }
       if (!accountingCustomerId) {
-        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username, Customer ID, Phone, or Name)' });
+        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username or Customer ID)' });
       }
       const result = await revalidateNepurixCustomers(prismaClient, ispId, {
         accountingCustomerId: String(accountingCustomerId),
+        accountingUsername,
         localCustomerId: Number(req.params.customerId)
       });
       return res.json(result);
@@ -1965,18 +1971,21 @@ class ServiceController {
       const prismaClient = req.prisma || this.prisma;
       const { getCustomerAccountingProfile, revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
       let accountingCustomerId = req.body?.accountingCustomerId ? String(req.body.accountingCustomerId).trim() : null;
+      let accountingUsername = req.body?.accountingUsername ? String(req.body.accountingUsername).trim() : null;
       if (!accountingCustomerId) {
         const profile = await getCustomerAccountingProfile(prismaClient, ispId, req.params.customerId);
         if (!profile.enabled) {
           return res.status(400).json({ success: false, error: 'No active accounting service is enabled' });
         }
         accountingCustomerId = profile.accountingCustomer?.Id ?? profile.accountingCustomer?.id ?? null;
+        accountingUsername = accountingUsername || profile.accountingCustomer?.Username || profile.accountingCustomer?.UserName || profile.accountingCustomer?.username || null;
       }
       if (!accountingCustomerId) {
-        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username, Customer ID, Phone, or Name)' });
+        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username or Customer ID)' });
       }
       const result = await revalidateNepurixCustomers(prismaClient, ispId, {
         accountingCustomerId: String(accountingCustomerId),
+        accountingUsername,
         localCustomerId: Number(req.params.customerId)
       });
       return res.json(result);
