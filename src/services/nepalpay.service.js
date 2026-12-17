@@ -521,6 +521,7 @@ class NepalPayQrClient {
         }
         if (!jsonText.startsWith('{') && !jsonText.startsWith('[')) return;
 
+        console.log(`[NEPALPAY_WS] Frame (${requestId}):`, jsonText);
         const msg = JSON.parse(jsonText);
         const msgTxnId = msg?.txn_id || msg?.request_id;
         if (msgTxnId && String(msgTxnId) !== String(traceId) && String(msgTxnId) !== String(billNumber || '')) return;
