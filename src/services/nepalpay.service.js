@@ -437,9 +437,6 @@ class NepalPayQrClient {
     }
 
     const headers = {};
-    if (this.wsUsername && this.password) {
-      headers.Authorization = `Basic ${Buffer.from(`${this.wsUsername}:${this.password}`).toString('base64')}`;
-    }
     if (encryptedToken) {
       headers['X-API-Token'] = encryptedToken;
       headers.token = encryptedToken;
@@ -467,32 +464,69 @@ class NepalPayQrClient {
     timer = setTimeout(cleanup, timeoutMs);
     if (timer.unref) timer.unref();
 
+    const sendStompFrame = (command, frameHeaders = {}, body = '') => {
+      const headerLines = Object.entries(frameHeaders).map(([k, v]) => `${k}:${v}`).join('\n');
+      const frame = `${command}\n${headerLines}\n\n${body}\0`;
+      ws.send(frame);
+    };
+
+    const txnRequestPayload = {
+      merchant_id: String(this.merchantId || this.terminalId || ''),
+      request_id: String(traceId),
+      username: String(this.wsUsername || ''),
+      api_token: encryptedToken || '',
+      ws_id: resolvedWsId,
+      channel: 'GWQR'
+    };
+
     ws.on('open', () => {
-      const registerPayload = {
-        txn_id: String(traceId),
-        channel: 'GWQR',
-        merchant_id: String(this.merchantId || this.terminalId || ''),
-        ws_id: resolvedWsId,
-        ...(this.wsUsername ? { username: this.wsUsername } : {}),
-        ...(encryptedToken ? { token: encryptedToken } : {})
-      };
       try {
-        ws.send(JSON.stringify(registerPayload));
-        console.log(`[NEPALPAY_WS] Subscribed to ${wsUrl} for traceId=${traceId}`);
+        sendStompFrame('CONNECT', {
+          'accept-version': '1.2,1.1,1.0',
+          'heart-beat': '10000,10000'
+        });
+        console.log(`[NEPALPAY_WS] Handshake OK (${wsUrl}), sending STOMP CONNECT for traceId=${traceId}`);
       } catch (sendErr) {
-        console.warn('[NEPALPAY_WS] Failed to send registration:', sendErr?.message || sendErr);
+        console.warn('[NEPALPAY_WS] Failed to send STOMP CONNECT:', sendErr?.message || sendErr);
       }
     });
 
     ws.on('message', async (raw) => {
       try {
-        const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw || '');
-        const msg = JSON.parse(text);
-        if (msg?.txn_id && String(msg.txn_id) !== String(traceId)) return;
+        const text = (Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw || '')).replace(/\0+$/, '');
+        if (!text.trim()) return;
+
+        // Handle STOMP CONNECTED frame -> subscribe & send check-txn-status request
+        if (text.startsWith('CONNECTED\n') || text.startsWith('CONNECTED\r\n')) {
+          sendStompFrame('SUBSCRIBE', {
+            id: `sub-${traceId}`,
+            destination: '/user/nqrws/check-txn-status'
+          });
+          const bodyStr = JSON.stringify(txnRequestPayload);
+          sendStompFrame('SEND', {
+            destination: '/nqrws/check-txn-status',
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(bodyStr, 'utf8')
+          }, bodyStr);
+          console.log(`[NEPALPAY_WS] STOMP subscribed & sent /nqrws/check-txn-status for traceId=${traceId}`);
+          return;
+        }
+
+        // Extract JSON body from STOMP MESSAGE frame (or parse raw JSON directly)
+        let jsonText = text;
+        if (text.startsWith('MESSAGE\n') || text.startsWith('MESSAGE\r\n')) {
+          const splitIdx = text.indexOf('\n\n') !== -1 ? text.indexOf('\n\n') + 2 : text.indexOf('\r\n\r\n') + 4;
+          if (splitIdx > 1) jsonText = text.slice(splitIdx).trim();
+        }
+        if (!jsonText.startsWith('{') && !jsonText.startsWith('[')) return;
+
+        const msg = JSON.parse(jsonText);
+        const msgTxnId = msg?.txn_id || msg?.request_id;
+        if (msgTxnId && String(msgTxnId) !== String(traceId)) return;
 
         const statusUpper = String(msg?.status || '').trim().toUpperCase();
         const debitStatus = String(msg?.debit_status || '').trim();
-        if (statusUpper === 'ENTR PARSED' || statusUpper.includes('PARSED')) {
+        if (statusUpper === 'ENTR PARSED' || statusUpper.includes('PARSED') || statusUpper === 'ENTR') {
           if (typeof onParsed === 'function') await onParsed(msg);
         } else if (statusUpper === 'COMPLETED' || debitStatus === '000') {
           if (typeof onCompleted === 'function') await onCompleted(msg);
