@@ -4027,13 +4027,64 @@ class ServiceController {
 
         const connectionDevice = wanConnectionDevices[wcdKey];
 
-        // Extract parent WANConnectionDevice VLAN link config (CDTC/CT-COM EPON/GPON)
-        const eponLink = connectionDevice?.['X_CT-COM_WANEponLinkConfig'] || connectionDevice?.['X_CT-COM_WANGponLinkConfig'] || null;
-        const rawLinkVlanId = eponLink ? (this.extractParameterValue(eponLink, 'VLANIDMark') ?? this.extractParameterValue(eponLink, 'VLANID')) : null;
-        const parsedLinkVlanId = rawLinkVlanId !== null && rawLinkVlanId !== undefined && rawLinkVlanId !== '' ? parseInt(rawLinkVlanId, 10) : NaN;
-        const linkVlanId = (!Number.isNaN(parsedLinkVlanId) && parsedLinkVlanId > 0 && parsedLinkVlanId <= 4094) ? parsedLinkVlanId : null;
-        const linkVlanMode = eponLink ? this.extractParameterValue(eponLink, 'Mode') : null;
-        const linkVlanPriority = eponLink ? this.extractParameterValue(eponLink, '802-1pMark') : null;
+        const getValidParam = (obj, ...keys) => {
+          if (!obj) return null;
+          for (const key of keys) {
+            const val = this.extractParameterValue(obj, key);
+            if (val !== undefined && val !== null && val !== '' && val !== 'N/A') {
+              return val;
+            }
+          }
+          return null;
+        };
+
+        const parseValidVlan = (val) => {
+          if (val === undefined || val === null || val === '' || val === 'N/A') return null;
+          const n = parseInt(val, 10);
+          return (!Number.isNaN(n) && n > 0 && n <= 4094) ? n : null;
+        };
+
+        const scanObjectForVlanId = (obj) => {
+          if (!obj || typeof obj !== 'object') return null;
+          for (const k of Object.keys(obj)) {
+            if (k.startsWith('_')) continue;
+            const lower = k.toLowerCase();
+            if (lower.includes('multicast') || lower.includes('mvlan') || lower.includes('lanvlan')) continue;
+            if (/(vlan.*id|vlanid|^vlan$|vlanmark)/i.test(k)) {
+              const v = parseValidVlan(this.extractParameterValue(obj, k));
+              if (v !== null) return v;
+            }
+          }
+          return null;
+        };
+
+        // Extract parent WANConnectionDevice VLAN link config (CDTC/CT-COM EPON/GPON/Ethernet)
+        const linkConfigCandidates = [];
+        if (connectionDevice && typeof connectionDevice === 'object') {
+          for (const k of Object.keys(connectionDevice)) {
+            if (/linkconfig/i.test(k) && connectionDevice[k] && typeof connectionDevice[k] === 'object') {
+              linkConfigCandidates.push(connectionDevice[k]);
+            }
+          }
+        }
+        const eponLink =
+          connectionDevice?.['X_CT-COM_WANEponLinkConfig'] ||
+          connectionDevice?.['X_CT-COM_WANGponLinkConfig'] ||
+          linkConfigCandidates[0] ||
+          null;
+
+        let linkVlanId = parseValidVlan(getValidParam(eponLink, 'VLANIDMark', 'VLANID', 'VlanID', 'VlanId', 'X_CT-COM_VLANID'));
+        if (!linkVlanId) {
+          for (const lc of linkConfigCandidates) {
+            linkVlanId = parseValidVlan(getValidParam(lc, 'VLANIDMark', 'VLANID', 'VlanID', 'VlanId')) || scanObjectForVlanId(lc);
+            if (linkVlanId) break;
+          }
+        }
+        if (!linkVlanId) {
+          linkVlanId = scanObjectForVlanId(connectionDevice);
+        }
+        const linkVlanMode = getValidParam(eponLink, 'Mode');
+        const linkVlanPriority = getValidParam(eponLink, '802-1pMark', 'Priority');
 
         const isValidIpv4 = (ip) => {
           if (!ip || typeof ip !== 'string') return false;
@@ -4042,55 +4093,67 @@ class ServiceController {
         };
 
         const resolveVlanAndMeta = (connObj, connName) => {
-          const rawConnVlan =
-            this.extractParameterValue(connObj, 'X_CT-COM_VLANID') ??
-            this.extractParameterValue(connObj, 'X_CT-COM_VLANIDMark') ??
-            this.extractParameterValue(connObj, 'X_D0542D_VLANID') ??
-            this.extractParameterValue(connObj, 'X_ALU-COM_VlanID') ??
-            this.extractParameterValue(connObj, 'X_CMS_VLANID') ??
-            this.extractParameterValue(connObj, 'X_HW_VLAN');
-          const parsedConnVlan = rawConnVlan !== null && rawConnVlan !== undefined && rawConnVlan !== '' ? parseInt(rawConnVlan, 10) : NaN;
-          let vlanId = (!Number.isNaN(parsedConnVlan) && parsedConnVlan > 0 && parsedConnVlan <= 4094) ? parsedConnVlan : linkVlanId;
+          const rawConnVlan = getValidParam(
+            connObj,
+            'X_CT-COM_VLANID',
+            'X_CT-COM_VLANIDMark',
+            'X_D0542D_VLANID',
+            'X_ALU-COM_VlanID',
+            'X_CMS_VLANID',
+            'X_HW_VLAN',
+            'X_ZTE-COM_VLANID',
+            'X_CMCC_VLANID',
+            'VLANIDMark',
+            'VLANID',
+            'VlanID',
+            'VlanId'
+          );
+          let vlanId = parseValidVlan(rawConnVlan) || scanObjectForVlanId(connObj) || linkVlanId;
           if (!vlanId && typeof connName === 'string') {
             const vidMatch = connName.match(/VID[_\s]?(\d+)/i);
             if (vidMatch) {
-              const v = parseInt(vidMatch[1], 10);
-              if (!Number.isNaN(v) && v > 0 && v <= 4094) vlanId = v;
+              vlanId = parseValidVlan(vidMatch[1]);
             }
           }
 
-          const rawVlanEnable =
-            this.extractParameterValue(connObj, 'X_CT-COM_VLANEnabled') ??
-            this.extractParameterValue(connObj, 'X_D0542D_VLANEnable') ??
-            this.extractParameterValue(connObj, 'X_CMS_VLANEnabled');
+          const rawVlanEnable = getValidParam(
+            connObj,
+            'X_CT-COM_VLANEnabled',
+            'X_D0542D_VLANEnable',
+            'X_CMS_VLANEnabled',
+            'VLANEnabled',
+            'VlanEnable'
+          );
           let vlanEnabled = Boolean(vlanId);
-          if (rawVlanEnable !== null && rawVlanEnable !== undefined && rawVlanEnable !== '') {
+          if (rawVlanEnable !== null) {
             vlanEnabled = rawVlanEnable === true || String(rawVlanEnable).toLowerCase() === 'true' || String(rawVlanEnable) === '1';
-          } else if (linkVlanMode !== null && linkVlanMode !== undefined && linkVlanMode !== '') {
+          } else if (linkVlanMode !== null) {
             vlanEnabled = String(linkVlanMode) === '2' || Boolean(vlanId);
           }
 
-          const rawIpMode =
-            this.extractParameterValue(connObj, 'X_CT-COM_IPMode') ??
-            this.extractParameterValue(connObj, 'X_CMS_IPMode');
-          const parsedIpMode = rawIpMode !== null && rawIpMode !== undefined && rawIpMode !== '' ? parseInt(rawIpMode, 10) : NaN;
+          const rawIpMode = getValidParam(connObj, 'X_CT-COM_IPMode', 'X_CMS_IPMode', 'IPMode');
+          const parsedIpMode = rawIpMode !== null ? parseInt(rawIpMode, 10) : NaN;
           const ipMode = [1, 2, 3].includes(parsedIpMode) ? parsedIpMode : null;
 
-          const serviceList =
-            this.extractParameterValue(connObj, 'X_CT-COM_ServiceList') ||
-            this.extractParameterValue(connObj, 'X_D0542D_ServiceList') ||
-            this.extractParameterValue(connObj, 'X_CMS_ServiceList') ||
-            this.extractParameterValue(connObj, 'X_HW_SERVICELIST') ||
-            null;
+          const serviceList = getValidParam(
+            connObj,
+            'X_CT-COM_ServiceList',
+            'X_D0542D_ServiceList',
+            'X_CMS_ServiceList',
+            'X_HW_SERVICELIST',
+            'X_ZTE-COM_ServiceList',
+            'X_CMCC_ServiceList',
+            'ServiceList'
+          );
 
-          const vlanPriority = this.extractParameterValue(connObj, 'X_CT-COM_802-1pMark') ?? linkVlanPriority ?? null;
+          const vlanPriority = getValidParam(connObj, 'X_CT-COM_802-1pMark', '802-1pMark') ?? linkVlanPriority ?? null;
 
           return { vlanId, vlanEnabled, vlanPriority, ipMode, serviceList };
         };
 
         const resolveEffectiveStatus = (rawStatus, externalIp, uptime, ipv6Status) => {
-          const statusStr = rawStatus ? String(rawStatus).trim() : '';
-          const v6Str = ipv6Status ? String(ipv6Status).trim().toLowerCase() : '';
+          const statusStr = rawStatus && rawStatus !== 'N/A' ? String(rawStatus).trim() : '';
+          const v6Str = ipv6Status && ipv6Status !== 'N/A' ? String(ipv6Status).trim().toLowerCase() : '';
           const upSec = Number(uptime) || 0;
           if (statusStr.toLowerCase() === 'connected') return 'Connected';
           if (v6Str === 'connected') return 'Connected';
@@ -4110,15 +4173,17 @@ class ServiceController {
               `InternetGatewayDevice.WANDevice.${wanDeviceKey}.WANConnectionDevice.${wcdKey}.WANIPConnection.${ipKey}`
             );
 
-            const nameVal = this.extractParameterValue(ipConn, 'Name');
+            const nameVal = getValidParam(ipConn, 'Name') || '';
             const extIp = this.extractParameterValue(ipConn, 'ExternalIPAddress');
-            const rawStatus = this.extractParameterValue(ipConn, 'ConnectionStatus');
-            const uptimeVal = this.extractParameterValue(ipConn, 'Uptime');
-            const ipv6ConnStatus =
-              this.extractParameterValue(ipConn, 'X_CT-COM_IPv6ConnStatus') ||
-              this.extractParameterValue(ipConn, 'X_ALU-COM_IPv6ConnStatus') ||
-              this.extractParameterValue(ipConn, 'X_CMS_IPv6ConnStatus') ||
-              this.extractParameterValue(ipConn, 'IPv6ConnStatus');
+            const rawStatus = getValidParam(ipConn, 'ConnectionStatus');
+            const uptimeVal = getValidParam(ipConn, 'Uptime') || 0;
+            const ipv6ConnStatus = getValidParam(
+              ipConn,
+              'X_CT-COM_IPv6ConnStatus',
+              'X_ALU-COM_IPv6ConnStatus',
+              'X_CMS_IPv6ConnStatus',
+              'IPv6ConnStatus'
+            );
             const meta = resolveVlanAndMeta(ipConn, nameVal);
 
             // Common convenience fields
@@ -4136,7 +4201,7 @@ class ServiceController {
               gateway: this.extractParameterValue(ipConn, 'DefaultGateway'),
               subnetMask: this.extractParameterValue(ipConn, 'SubnetMask'),
               dnsServers: normalizeDns(ipConn?.DNSServers),
-              mtu: this.extractParameterValue(ipConn, 'MaxMTUSize') || this.extractParameterValue(ipConn, 'InterfaceMtu'),
+              mtu: getValidParam(ipConn, 'MaxMTUSize', 'InterfaceMtu') || 'N/A',
               name: nameVal,
               uptime: uptimeVal,
               vlanId: meta.vlanId,
@@ -4145,9 +4210,9 @@ class ServiceController {
               ipMode: meta.ipMode,
               serviceList: meta.serviceList,
               // IPv6 fields
-              ipv6Address: this.extractParameterValue(ipConn, 'X_CT-COM_IPv6IPAddress') || this.extractParameterValue(ipConn, 'X_CMS_IPv6IPAddress') || this.extractParameterValue(ipConn, 'IPv6Address'),
-              ipv6Gateway: this.extractParameterValue(ipConn, 'X_CT-COM_DefaultIPv6Gateway') || this.extractParameterValue(ipConn, 'X_CMS_DefaultIPv6Gateway') || this.extractParameterValue(ipConn, 'IPv6Gateway'),
-              ipv6Prefix: this.extractParameterValue(ipConn, 'X_CT-COM_IPv6Prefix') || this.extractParameterValue(ipConn, 'X_CMS_IPv6Prefix') || this.extractParameterValue(ipConn, 'IPv6Prefix'),
+              ipv6Address: getValidParam(ipConn, 'X_CT-COM_IPv6IPAddress', 'X_CMS_IPv6IPAddress', 'IPv6Address') || 'N/A',
+              ipv6Gateway: getValidParam(ipConn, 'X_CT-COM_DefaultIPv6Gateway', 'X_CMS_DefaultIPv6Gateway', 'IPv6Gateway') || 'N/A',
+              ipv6Prefix: getValidParam(ipConn, 'X_CT-COM_IPv6Prefix', 'X_CMS_IPv6Prefix', 'IPv6Prefix') || 'N/A',
               // Full parameter map
               parameters: allParams
             };
@@ -4167,15 +4232,17 @@ class ServiceController {
               `InternetGatewayDevice.WANDevice.${wanDeviceKey}.WANConnectionDevice.${wcdKey}.WANPPPConnection.${pppKey}`
             );
 
-            const nameVal = this.extractParameterValue(pppConn, 'Name');
+            const nameVal = getValidParam(pppConn, 'Name') || '';
             const extIp = this.extractParameterValue(pppConn, 'ExternalIPAddress');
-            const rawStatus = this.extractParameterValue(pppConn, 'ConnectionStatus');
-            const uptimeVal = this.extractParameterValue(pppConn, 'Uptime');
-            const ipv6ConnStatus =
-              this.extractParameterValue(pppConn, 'X_CT-COM_IPv6ConnStatus') ||
-              this.extractParameterValue(pppConn, 'X_ALU-COM_IPv6ConnStatus') ||
-              this.extractParameterValue(pppConn, 'X_CMS_IPv6ConnStatus') ||
-              this.extractParameterValue(pppConn, 'IPv6ConnStatus');
+            const rawStatus = getValidParam(pppConn, 'ConnectionStatus');
+            const uptimeVal = getValidParam(pppConn, 'Uptime') || 0;
+            const ipv6ConnStatus = getValidParam(
+              pppConn,
+              'X_CT-COM_IPv6ConnStatus',
+              'X_ALU-COM_IPv6ConnStatus',
+              'X_CMS_IPv6ConnStatus',
+              'IPv6ConnStatus'
+            );
             const meta = resolveVlanAndMeta(pppConn, nameVal);
 
             const connection = {
@@ -4190,7 +4257,7 @@ class ServiceController {
               connectionType: this.extractParameterValue(pppConn, 'ConnectionType'),
               authenticationProtocol: this.extractParameterValue(pppConn, 'AuthenticationProtocol'),
               dnsServers: normalizeDns(pppConn?.DNSServers),
-              mtu: this.extractParameterValue(pppConn, 'MaxMRUSize') || this.extractParameterValue(pppConn, 'InterfaceMtu'),
+              mtu: getValidParam(pppConn, 'MaxMRUSize', 'InterfaceMtu') || 'N/A',
               name: nameVal,
               externalIPAddress: extIp,
               gateway: this.extractParameterValue(pppConn, 'DefaultGateway'),
@@ -4203,9 +4270,9 @@ class ServiceController {
               ipMode: meta.ipMode,
               serviceList: meta.serviceList,
               // IPv6 fields
-              ipv6Address: this.extractParameterValue(pppConn, 'X_CT-COM_IPv6IPAddress') || this.extractParameterValue(pppConn, 'X_CMS_IPv6IPAddress') || this.extractParameterValue(pppConn, 'IPv6Address'),
-              ipv6Gateway: this.extractParameterValue(pppConn, 'X_CT-COM_DefaultIPv6Gateway') || this.extractParameterValue(pppConn, 'X_CMS_DefaultIPv6Gateway') || this.extractParameterValue(pppConn, 'X_CMS_IPv6DefaultGateway') || this.extractParameterValue(pppConn, 'IPv6Gateway'),
-              ipv6Prefix: this.extractParameterValue(pppConn, 'X_CT-COM_IPv6Prefix') || this.extractParameterValue(pppConn, 'X_CMS_IPv6Prefix') || this.extractParameterValue(pppConn, 'IPv6Prefix'),
+              ipv6Address: getValidParam(pppConn, 'X_CT-COM_IPv6IPAddress', 'X_CMS_IPv6IPAddress', 'IPv6Address') || 'N/A',
+              ipv6Gateway: getValidParam(pppConn, 'X_CT-COM_DefaultIPv6Gateway', 'X_CMS_DefaultIPv6Gateway', 'X_CMS_IPv6DefaultGateway', 'IPv6Gateway') || 'N/A',
+              ipv6Prefix: getValidParam(pppConn, 'X_CT-COM_IPv6Prefix', 'X_CMS_IPv6Prefix', 'IPv6Prefix') || 'N/A',
               // Full parameter map
               parameters: allParams
             };
