@@ -20,6 +20,8 @@ module.exports = (prisma) => {
 
   router.get('/active', accountingRead, serviceController.getActiveAccounting.bind(serviceController));
   router.get('/dashboard', accountingRead, serviceController.getAccountingDashboard.bind(serviceController));
+  router.get('/customer/:customerId/profile', checkAnyPermission(['customer_read', 'customers_list', 'tab_customer_billing', 'services_read', 'nav_services_accounting', 'nav_services_nepurix', 'nav_services_tshul']), serviceController.getCustomerAccountingProfile.bind(serviceController));
+  router.post('/customer/:customerId/sync', checkAnyPermission(['customer_update', 'services_manage']), serviceController.syncCustomerToAccountingProfile.bind(serviceController));
   router.post('/customers/revalidate', checkPermission('services_manage'), serviceController.revalidateAccountingCustomers.bind(serviceController));
   router.get(`/:resource(${accountingResourcePattern})`, accountingRead, serviceController.listAccountingResources.bind(serviceController));
   router.get(`/:resource(${accountingResourcePattern})/:id`, accountingRead, serviceController.getAccountingResource.bind(serviceController));

@@ -1259,6 +1259,120 @@ async function revalidateNepurixCustomers(prisma, ispId, {
   };
 }
 
+async function getCustomerAccountingProfile(prisma, ispId, customerId) {
+  const localCustomer = await prisma.customer.findFirst({
+    where: { id: Number(customerId), ispId: Number(ispId), isDeleted: false },
+    select: {
+      id: true,
+      customerUniqueId: true,
+      lead: {
+        select: { firstName: true, middleName: true, lastName: true, phoneNumber: true, email: true }
+      },
+      connectionUsers: {
+        where: { isDeleted: false },
+        take: 1,
+        orderBy: { id: 'asc' },
+        select: { username: true }
+      }
+    }
+  });
+  if (!localCustomer) {
+    throw new Error('Customer not found');
+  }
+
+  let service = null;
+  try {
+    service = await getEnabledAccountingClient(prisma, ispId);
+  } catch (_) {
+    service = null;
+  }
+
+  const combinedFirst = [localCustomer.lead?.firstName, localCustomer.lead?.middleName]
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .join(' ');
+  const fullName = [combinedFirst, String(localCustomer.lead?.lastName || '').trim()]
+    .filter(Boolean)
+    .join(' ')
+    .trim() || String(localCustomer.customerUniqueId || '');
+  const radiusUsername = String(localCustomer.connectionUsers?.[0]?.username || '').trim();
+  const uniqueId = String(localCustomer.customerUniqueId || '').trim();
+
+  const localSummary = {
+    id: localCustomer.id,
+    customerUniqueId: uniqueId,
+    username: radiusUsername || uniqueId,
+    radiusUsername,
+    fullName,
+    phone: localCustomer.lead?.phoneNumber || null,
+    email: localCustomer.lead?.email || null
+  };
+
+  if (!service?.client?.customer) {
+    return { success: true, enabled: false, provider: null, matchedBy: null, local: localSummary, accountingCustomer: null };
+  }
+
+  const rawList = await service.client.customer.list();
+  const list = Array.isArray(rawList) ? rawList : [];
+
+  const norm = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const normPhone = (v) => {
+    const d = String(v || '').replace(/\D/g, '');
+    return d.length >= 7 ? d.slice(-10) : d;
+  };
+
+  const targetRadius = norm(radiusUsername);
+  const targetUniqueId = norm(uniqueId);
+  const targetPhone = normPhone(localCustomer.lead?.phoneNumber);
+  const targetFullName = norm(fullName);
+  const targetShortName = norm([localCustomer.lead?.firstName, localCustomer.lead?.lastName].filter(Boolean).join(' '));
+
+  let matched = null;
+  let matchedBy = null;
+
+  // 1. Match by Accounting Username/ReferenceId against RADIUS username OR customerUniqueId (for legacy customers)
+  if (targetRadius || targetUniqueId) {
+    for (const row of list) {
+      const rUname = norm(row?.Username ?? row?.UserName ?? row?.username ?? row?.ReferenceId ?? row?.referenceId);
+      if (!rUname) continue;
+      if (targetRadius && rUname === targetRadius) {
+        matched = row;
+        matchedBy = 'username';
+        break;
+      }
+      if (targetUniqueId && rUname === targetUniqueId) {
+        matched = row;
+        matchedBy = 'customerUniqueId';
+        break;
+      }
+    }
+  }
+
+  // 2. Fallback match by Phone
+  if (!matched && targetPhone) {
+    matched = list.find((row) => normPhone(row?.Phone ?? row?.phone ?? row?.Mobile ?? row?.mobile) === targetPhone) || null;
+    if (matched) matchedBy = 'phone';
+  }
+
+  // 3. Fallback match by Full Name
+  if (!matched && (targetFullName || targetShortName)) {
+    matched = list.find((row) => {
+      const rName = norm(row?.Name ?? row?.name);
+      return rName && (rName === targetFullName || (targetShortName && rName === targetShortName));
+    }) || null;
+    if (matched) matchedBy = 'name';
+  }
+
+  return {
+    success: true,
+    enabled: true,
+    provider: service.code,
+    matchedBy,
+    local: localSummary,
+    accountingCustomer: matched
+  };
+}
+
 module.exports = {
   taxName,
   resolveCustomerReseller,
@@ -1267,5 +1381,6 @@ module.exports = {
   syncOrderToAccounting,
   revalidateAccountingInvoice,
   revalidateNepurixCustomers,
+  getCustomerAccountingProfile,
   fetchAccountingInvoices
 };

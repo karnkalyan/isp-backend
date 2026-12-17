@@ -1810,6 +1810,45 @@ class ServiceController {
     }
   }
 
+  async getCustomerAccountingProfile(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const { getCustomerAccountingProfile } = require('../services/accountingInvoice.service');
+      const result = await getCustomerAccountingProfile(req.prisma || this.prisma, ispId, req.params.customerId);
+      return res.json(result);
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
+  async syncCustomerToAccountingProfile(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const prismaClient = req.prisma || this.prisma;
+      const { getCustomerAccountingProfile, revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
+      let accountingCustomerId = req.body?.accountingCustomerId ? String(req.body.accountingCustomerId).trim() : null;
+      if (!accountingCustomerId) {
+        const profile = await getCustomerAccountingProfile(prismaClient, ispId, req.params.customerId);
+        if (!profile.enabled) {
+          return res.status(400).json({ success: false, error: 'No active accounting service is enabled' });
+        }
+        accountingCustomerId = profile.accountingCustomer?.Id ?? profile.accountingCustomer?.id ?? null;
+      }
+      if (!accountingCustomerId) {
+        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username, Customer ID, Phone, or Name)' });
+      }
+      const result = await revalidateNepurixCustomers(prismaClient, ispId, {
+        accountingCustomerId: String(accountingCustomerId),
+        localCustomerId: Number(req.params.customerId)
+      });
+      return res.json(result);
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
   async createAccountingResource(req, res) {
     try {
       const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
@@ -1842,6 +1881,45 @@ class ServiceController {
     }
   }
 
+  async getCustomerAccountingProfile(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const { getCustomerAccountingProfile } = require('../services/accountingInvoice.service');
+      const result = await getCustomerAccountingProfile(req.prisma || this.prisma, ispId, req.params.customerId);
+      return res.json(result);
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
+  async syncCustomerToAccountingProfile(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const prismaClient = req.prisma || this.prisma;
+      const { getCustomerAccountingProfile, revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
+      let accountingCustomerId = req.body?.accountingCustomerId ? String(req.body.accountingCustomerId).trim() : null;
+      if (!accountingCustomerId) {
+        const profile = await getCustomerAccountingProfile(prismaClient, ispId, req.params.customerId);
+        if (!profile.enabled) {
+          return res.status(400).json({ success: false, error: 'No active accounting service is enabled' });
+        }
+        accountingCustomerId = profile.accountingCustomer?.Id ?? profile.accountingCustomer?.id ?? null;
+      }
+      if (!accountingCustomerId) {
+        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username, Customer ID, Phone, or Name)' });
+      }
+      const result = await revalidateNepurixCustomers(prismaClient, ispId, {
+        accountingCustomerId: String(accountingCustomerId),
+        localCustomerId: Number(req.params.customerId)
+      });
+      return res.json(result);
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
   async deleteAccountingResource(req, res) {
     try {
       const resolved = await this.#resolveAccountingClient(req.params.provider, req.ispId, req.prisma || this.prisma);
@@ -1862,6 +1940,45 @@ class ServiceController {
       if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
       const { revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
       const result = await revalidateNepurixCustomers(req.prisma || this.prisma, ispId, req.body || {});
+      return res.json(result);
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
+  async getCustomerAccountingProfile(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const { getCustomerAccountingProfile } = require('../services/accountingInvoice.service');
+      const result = await getCustomerAccountingProfile(req.prisma || this.prisma, ispId, req.params.customerId);
+      return res.json(result);
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    }
+  }
+
+  async syncCustomerToAccountingProfile(req, res) {
+    try {
+      const ispId = req.ispId;
+      if (!ispId) return res.status(400).json({ success: false, error: 'Missing ISP context' });
+      const prismaClient = req.prisma || this.prisma;
+      const { getCustomerAccountingProfile, revalidateNepurixCustomers } = require('../services/accountingInvoice.service');
+      let accountingCustomerId = req.body?.accountingCustomerId ? String(req.body.accountingCustomerId).trim() : null;
+      if (!accountingCustomerId) {
+        const profile = await getCustomerAccountingProfile(prismaClient, ispId, req.params.customerId);
+        if (!profile.enabled) {
+          return res.status(400).json({ success: false, error: 'No active accounting service is enabled' });
+        }
+        accountingCustomerId = profile.accountingCustomer?.Id ?? profile.accountingCustomer?.id ?? null;
+      }
+      if (!accountingCustomerId) {
+        return res.status(404).json({ success: false, error: 'No matching customer found in Accounting (by Username, Customer ID, Phone, or Name)' });
+      }
+      const result = await revalidateNepurixCustomers(prismaClient, ispId, {
+        accountingCustomerId: String(accountingCustomerId),
+        localCustomerId: Number(req.params.customerId)
+      });
       return res.json(result);
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, error: error.message });
