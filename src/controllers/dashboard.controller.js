@@ -1124,7 +1124,10 @@ async function getExpiringDashboard(req, res, next) {
                             middleName: true,
                             lastName: true,
                             phoneNumber: true,
-                            email: true
+                            email: true,
+                            address: true,
+                            street: true,
+                            district: true
                         }
                     },
                     subscribedPkg: {
@@ -1233,8 +1236,9 @@ async function getExpiringDashboard(req, res, next) {
                 c.subscribedPkg?.packageName ||
                 'Unassigned';
 
+            const address = [c.lead?.address, c.lead?.street, c.lead?.district].filter(Boolean).join(', ') || '';
             if (search) {
-                const hay = `${fullName} ${username} ${phoneNumber} ${email} ${c.customerUniqueId || ''} ${organizationName} ${branchName} ${planName}`.toLowerCase();
+                const hay = `${fullName} ${username} ${phoneNumber} ${email} ${address} ${c.customerUniqueId || ''} ${organizationName} ${branchName} ${planName}`.toLowerCase();
                 if (!hay.includes(search)) continue;
             }
 
@@ -1248,6 +1252,7 @@ async function getExpiringDashboard(req, res, next) {
                 username,
                 phoneNumber,
                 email,
+                address,
                 organizationId: orgId,
                 organizationName,
                 branchId: targetBranchId,
