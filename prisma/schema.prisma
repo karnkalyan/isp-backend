@@ -601,7 +601,7 @@ model Customer {
   status               String?  @default("active")
   isDeleted            Boolean? @default(false)
   onboardStatus        String?  @default("completed")
-  isFree               Boolean? @default("false")
+  isFree               Boolean? @default(false)
   dropWireMeters       Float?
   accountingCustomerId String?  @db.VarChar(80)
   createdAt            DateTime @default(now())
