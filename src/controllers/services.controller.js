@@ -3495,6 +3495,15 @@ class ServiceController {
       //   }
       // }
 
+      const getValue = (obj, field) => {
+        if (!obj || !obj[field]) return null;
+        const val = obj[field];
+        if (val && typeof val === 'object') {
+          return '_value' in val ? (val._value ?? null) : null;
+        }
+        return val;
+      };
+
       // ----- EXTRACT HOSTS FROM LANDEVICE (TR-098) -----
       if (device?.InternetGatewayDevice?.LANDevice) {
         Object.keys(device.InternetGatewayDevice.LANDevice).forEach(lanDeviceKey => {
@@ -3507,13 +3516,6 @@ class ServiceController {
               if (isNaN(hostKey)) return;
 
               const host = lanDevice.Hosts.Host[hostKey];
-
-              // Helper to extract value properly
-              const getValue = (obj, field) => {
-                if (!obj || !obj[field]) return null;
-                const val = obj[field];
-                return val?._value ?? val;
-              };
 
               const active = getValue(host, 'Active');
               const interfaceType = getValue(host, 'InterfaceType');
@@ -3558,12 +3560,6 @@ class ServiceController {
 
               const associatedDevice = wlan.AssociatedDevice[deviceKey];
 
-              const getValue = (obj, field) => {
-                if (!obj || !obj[field]) return null;
-                const val = obj[field];
-                return val?._value ?? val;
-              };
-
               const macAddress = getValue(associatedDevice, 'MACAddress') ||
                 getValue(associatedDevice, 'AssociatedDeviceMACAddress');
               const ipAddress = getValue(associatedDevice, 'IPAddress');
@@ -3598,12 +3594,6 @@ class ServiceController {
           if (isNaN(hostKey)) return;
 
           const host = device.Device.Hosts.Host[hostKey];
-
-          const getValue = (obj, field) => {
-            if (!obj || !obj[field]) return null;
-            const val = obj[field];
-            return val?._value ?? val;
-          };
 
           const macAddress = getValue(host, 'MACAddress');
           const ipAddress = getValue(host, 'IPAddress');
@@ -3846,14 +3836,17 @@ class ServiceController {
 
     const normalizeDns = (dnsObj) => {
       if (!dnsObj) return [];
-      if (typeof dnsObj === 'string') {
-        return dnsObj.split(',').map(s => s.trim()).filter(Boolean);
+      const unwrapped = typeof dnsObj === 'object' && '_value' in dnsObj ? dnsObj._value : dnsObj;
+      if (typeof unwrapped === 'string') {
+        return unwrapped.split(',').map(s => s.trim()).filter(Boolean);
       }
+      if (!unwrapped || typeof unwrapped !== 'object') return [];
       const arr = [];
-      Object.keys(dnsObj).forEach(key => {
+      Object.keys(unwrapped).forEach(key => {
         if (!isNaN(key)) {
-          const val = dnsObj[key];
-          arr.push(val?._value ?? val);
+          const val = unwrapped[key];
+          const item = (val && typeof val === 'object') ? ('_value' in val ? val._value : null) : val;
+          if (item != null && item !== '') arr.push(String(item));
         }
       });
       return arr.filter(Boolean);
@@ -3897,7 +3890,7 @@ class ServiceController {
               connectionType: this.extractParameterValue(ipConn, 'ConnectionType'),
               gateway: this.extractParameterValue(ipConn, 'DefaultGateway'),
               subnetMask: this.extractParameterValue(ipConn, 'SubnetMask'),
-              dnsServers: normalizeDns(ipConn, 'DNSServers'),
+              dnsServers: normalizeDns(ipConn?.DNSServers),
               mtu: this.extractParameterValue(ipConn, 'MaxMTUSize') || this.extractParameterValue(ipConn, 'InterfaceMtu'),
               name: this.extractParameterValue(ipConn, 'Name'),
               uptime: this.extractParameterValue(ipConn, 'Uptime'),
@@ -4153,9 +4146,12 @@ class ServiceController {
 
       if (current === undefined || current === null) return 'N/A';
 
-      // If it's a parameter object with _value
-      if (typeof current === 'object' && '_value' in current) {
-        return current._value ?? 'N/A';
+      // If it's a parameter object with _value (or raw GenieACS node without _value)
+      if (typeof current === 'object' && !Array.isArray(current) && !(current instanceof Date)) {
+        if ('_value' in current) {
+          return current._value ?? 'N/A';
+        }
+        return 'N/A';
       }
 
       return current;

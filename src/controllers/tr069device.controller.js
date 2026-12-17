@@ -1307,8 +1307,11 @@ function extractFirstWanValue(device, connectionType, key) {
 }
 
 function readGenieValue(value) {
-  if (value && typeof value === 'object' && '_value' in value) {
-    return value._value == null ? null : String(value._value);
+  if (value && typeof value === 'object') {
+    if ('_value' in value) {
+      return value._value == null ? null : String(value._value);
+    }
+    return null;
   }
   return value == null ? null : String(value);
 }
