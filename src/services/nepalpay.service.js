@@ -417,8 +417,8 @@ class NepalPayQrClient {
     return encrypted.toString('base64');
   }
 
-  startQrWebSocketWatcher({ traceId, wsId, onParsed, onCompleted, onFailed, timeoutMs = 10 * 60 * 1000 } = {}) {
-    if (!traceId || !this.wsBaseUrl) return null;
+  startQrWebSocketWatcher({ traceId, billNumber, wsId, onParsed, onCompleted, onFailed, timeoutMs = 10 * 60 * 1000 } = {}) {
+    if ((!traceId && !billNumber) || !this.wsBaseUrl) return null;
     let WebSocketClient;
     try {
       WebSocketClient = require('ws');
@@ -470,9 +470,10 @@ class NepalPayQrClient {
       ws.send(frame);
     };
 
+    const requestId = String(billNumber || traceId);
     const txnRequestPayload = {
       merchant_id: String(this.merchantId || this.terminalId || ''),
-      request_id: String(traceId),
+      request_id: requestId,
       username: String(this.wsUsername || ''),
       api_token: encryptedToken || '',
       ws_id: resolvedWsId,
@@ -522,7 +523,7 @@ class NepalPayQrClient {
 
         const msg = JSON.parse(jsonText);
         const msgTxnId = msg?.txn_id || msg?.request_id;
-        if (msgTxnId && String(msgTxnId) !== String(traceId)) return;
+        if (msgTxnId && String(msgTxnId) !== String(traceId) && String(msgTxnId) !== String(billNumber || '')) return;
 
         const statusUpper = String(msg?.status || '').trim().toUpperCase();
         const debitStatus = String(msg?.debit_status || '').trim();

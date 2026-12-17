@@ -461,6 +461,7 @@ async function generateDynamicQr(req, res) {
       const wsManager = req.app?.get('webSocketManager');
       client.startQrWebSocketWatcher({
         traceId: txn.traceId,
+        billNumber: txn.billNumber,
         wsId: `wt_${txn.id}_${Date.now()}`,
         onParsed: (msg) => {
           if (wsManager) {
@@ -600,6 +601,7 @@ async function generateDynamicQr(req, res) {
     const wsManager = req.app?.get('webSocketManager');
     client.startQrWebSocketWatcher({
       traceId: txn.traceId,
+      billNumber: txn.billNumber,
       wsId: `cp_${txn.id}_${Date.now()}`,
       onParsed: (msg) => {
         if (wsManager) {
