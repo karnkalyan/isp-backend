@@ -133,7 +133,8 @@ const isAuthenticatedMiddleware = (prisma) => {
 
     // 4) Branch Validation & Isolation
     const headerBranchId = req.headers['x-selected-branch-id'] || req.headers['x-branch-id'];
-    const parsedHeaderBranchId = headerBranchId && String(headerBranchId).toLowerCase() !== 'all' ? parseInt(headerBranchId) : null;
+    const isExplicitAll = String(headerBranchId || '').trim().toLowerCase() === 'all';
+    const parsedHeaderBranchId = headerBranchId && !isExplicitAll ? parseInt(headerBranchId) : null;
     let selectedBranchId = !isNaN(parsedHeaderBranchId) && parsedHeaderBranchId ? parsedHeaderBranchId : user.branchId;
 
     // Only global roles bypass branch restrictions; non-global roles (e.g. Branch Support) are always branch-scoped
@@ -150,6 +151,9 @@ const isAuthenticatedMiddleware = (prisma) => {
       'global manager'
     ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
     const isAllAccess = isGlobal;
+    if (isAllAccess && (isExplicitAll || !parsedHeaderBranchId || isNaN(parsedHeaderBranchId))) {
+      selectedBranchId = null;
+    }
     let hasAccess = isAllAccess ||
       user.branchId === selectedBranchId ||
       user.userBranches.some(ub => ub.branchId === selectedBranchId);

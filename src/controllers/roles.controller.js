@@ -420,7 +420,9 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'tab_customer_radius', menuName: 'customer_tabs', legacy: ['customer_read'] },
   { name: 'tab_customer_nettv', menuName: 'customer_tabs', legacy: ['customer_read'] },
   { name: 'tab_customer_support', menuName: 'customer_tabs', legacy: ['customer_read'] },
-  { name: 'tab_customer_audit', menuName: 'customer_tabs', legacy: ['customer_read'] }
+  { name: 'tab_customer_notes', menuName: 'customer_tabs', legacy: ['customer_read'] },
+  { name: 'tab_customer_audit', menuName: 'customer_tabs', legacy: ['customer_read'] },
+  { name: 'tab_customer_sms_logs', menuName: 'customer_tabs', legacy: ['customer_read'] }
 ];
 
 let ensureUiPermissionsPromise = null;
