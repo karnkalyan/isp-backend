@@ -742,7 +742,28 @@ class GenieACSClient {
 
     async createwanip(serialNumber, vlanId, deviceInstance, staticConfig) {
 
-        const { dnsServers, addressingType, externalIp, subnet, gateway, serviceType, isNat, isDNS } = staticConfig;
+        const {
+            dnsServers,
+            addressingType,
+            externalIp,
+            subnet,
+            gateway,
+            serviceType,
+            isNat,
+            isDNS,
+            vlanEnabled,
+            ipMode,
+        } = staticConfig;
+
+        const toBool = (v, def = false) => {
+            if (v === undefined || v === null || v === '') return def;
+            if (typeof v === 'boolean') return v;
+            return String(v).toLowerCase() === 'true' || String(v) === '1';
+        };
+        const natBool = toBool(isNat, true);
+        const dnsBool = toBool(isDNS, true);
+        const isVlanOn = vlanEnabled !== undefined ? toBool(vlanEnabled, false) : Boolean(vlanId && Number(vlanId) > 0);
+        const effectiveVlan = isVlanOn && vlanId ? Number(vlanId) : 0;
 
         const addIPTask = {
             name: "addObject",
@@ -752,30 +773,45 @@ class GenieACSClient {
         const ipResult = await this.createTask(serialNumber, addIPTask);
 
         if (ipResult.status !== 'success') {
-            taskResponse.success = false;
-            taskResponse.errors.push({
-                step: 'addWanIPConnection',
-                message: ipResult.message
-            });
+            throw new Error(`Step addWanIPConnection failed: ${ipResult.message}`);
+        }
+
+        const pVals = [
+            [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.ConnectionType`, "IP_Routed", "xsd:string"],
+            [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.AddressingType`, addressingType || "DHCP", "xsd:string"],
+            [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DNSEnabled`, dnsBool, "xsd:boolean"],
+            [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.NATEnabled`, natBool, "xsd:boolean"],
+        ];
+
+        if (dnsServers && String(dnsServers).trim()) {
+            pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DNSServers`, String(dnsServers).trim(), "xsd:string"]);
+        }
+
+        if (addressingType === 'Static') {
+            pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.ExternalIPAddress`, externalIp || "", "xsd:string"]);
+            pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.SubnetMask`, subnet || "", "xsd:string"]);
+            pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DefaultGateway`, gateway || "", "xsd:string"]);
         }
 
         const basicParam = {
             name: "setParameterValues",
-            parameterValues: [
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.ConnectionType`, "IP_Routed", "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DNSServers`, dnsServers, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.AddressingType`, addressingType, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.ExternalIPAddress`, externalIp, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.SubnetMask`, subnet, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DefaultGateway`, gateway, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.DNSEnabled`, isDNS, "xsd:boolean"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.NATEnabled`, isNat, "xsd:boolean"],
-            ]
+            parameterValues: pVals
         };
 
-        const mandatoryResult = await this.createTask(serialNumber, basicParam);
+        await this.createTask(serialNumber, basicParam);
 
-        const vlanPayload = `${deviceInstance}|${vlanId}|0|${serviceType}|ip`;
+        // Set X_CT-COM_IPMode (1=IPv4, 2=IPv6, 3=IPv4/IPv6) if specified
+        const parsedIpMode = ipMode !== undefined && ipMode !== null && ipMode !== '' ? parseInt(ipMode, 10) : NaN;
+        if ([1, 2, 3].includes(parsedIpMode)) {
+            await this.createTask(serialNumber, {
+                name: "setParameterValues",
+                parameterValues: [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANIPConnection.1.X_CT-COM_IPMode`, parsedIpMode, "xsd:unsignedInt"],
+                ]
+            }).catch((err) => console.warn('[GENIEACS] X_CT-COM_IPMode set skipped:', err?.message));
+        }
+
+        const vlanPayload = `${deviceInstance}|${effectiveVlan}|0|${serviceType || 'INTERNET'}|ip`;
         const vlanParams = {
             name: "setParameterValues",
             parameterValues: [
@@ -783,7 +819,17 @@ class GenieACSClient {
             ]
         };
 
-        const vlanResults = await this.createTask(serialNumber, vlanParams);
+        await this.createTask(serialNumber, vlanParams);
+
+        if (!isVlanOn) {
+            await this.createTask(serialNumber, {
+                name: "setParameterValues",
+                parameterValues: [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.X_CT-COM_WANEponLinkConfig.Mode`, 1, "xsd:unsignedInt"],
+                ]
+            }).catch(() => {});
+        }
+
         const enableWAN = {
             name: "setParameterValues",
             parameterValues: [
@@ -793,41 +839,63 @@ class GenieACSClient {
 
         const enableWanResult = await this.createTask(serialNumber, enableWAN);
 
-        if (ipResult.status !== 'success') {
-            return 'failed to create New WAN IP Connection'
-        } else {
-            return `Successfully Create WAN IP Connection for Vlan - ${vlanId}`
+        if (enableWanResult.status !== 'success') {
+            return 'Failed to enable New WAN IP Connection';
         }
-
+        return isVlanOn
+            ? `Successfully Created WAN IP Connection for VLAN ${effectiveVlan}`
+            : `Successfully Created WAN IP Connection (Untagged / No VLAN)`;
     }
 
 
 
     async createwanPPP(serialNumber, vlanId, deviceInstance, staticConfig) {
-        const { username, password, serviceType, isNat } = staticConfig;
+        const { username, password, serviceType, isNat, vlanEnabled, ipMode } = staticConfig;
+
+        const toBool = (v, def = false) => {
+            if (v === undefined || v === null || v === '') return def;
+            if (typeof v === 'boolean') return v;
+            return String(v).toLowerCase() === 'true' || String(v) === '1';
+        };
+        const natBool = toBool(isNat, true);
+        const isVlanOn = vlanEnabled !== undefined ? toBool(vlanEnabled, false) : Boolean(vlanId && Number(vlanId) > 0);
+        const effectiveVlan = isVlanOn && vlanId ? Number(vlanId) : 0;
 
         // 1. Add the PPP Object
         const addPPPTask = {
             name: "addObject",
             objectName: `InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection`
         };
-        const ipResult = await this.createTask(serialNumber, addPPPTask);
+        const pppResult = await this.createTask(serialNumber, addPPPTask);
+        if (pppResult.status !== 'success') {
+            throw new Error(`Step addWanPPPConnection failed: ${pppResult.message}`);
+        }
 
-        // 2. Set PPP Specific Params (Removed WANIPConnection.ConnectionType)
+        // 2. Set PPP Specific Params
         const basicParam = {
             name: "setParameterValues",
             parameterValues: [
                 [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.ConnectionType`, "IP_Routed", "xsd:string"],
                 [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.Username`, username, "xsd:string"],
                 [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.Password`, password, "xsd:string"],
-                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.NATEnabled`, isNat, "xsd:boolean"],
-                // Note: ConnectionType for PPP is usually managed by the PPP stack automatically or set to 'PPPoE_Bridged'
+                [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.NATEnabled`, natBool, "xsd:boolean"],
             ]
         };
         await this.createTask(serialNumber, basicParam);
 
-        // 3. Set Virtual Parameter (FIXED: removed single quotes from ppp)
-        const vlanPayload = `${deviceInstance}|${vlanId}|0|${serviceType}|ppp`;
+        // 2b. Set X_CT-COM_IPMode (1=IPv4, 2=IPv6, 3=IPv4/IPv6) if specified
+        const parsedIpMode = ipMode !== undefined && ipMode !== null && ipMode !== '' ? parseInt(ipMode, 10) : NaN;
+        if ([1, 2, 3].includes(parsedIpMode)) {
+            await this.createTask(serialNumber, {
+                name: "setParameterValues",
+                parameterValues: [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.WANPPPConnection.1.X_CT-COM_IPMode`, parsedIpMode, "xsd:unsignedInt"],
+                ]
+            }).catch((err) => console.warn('[GENIEACS] X_CT-COM_IPMode set skipped:', err?.message));
+        }
+
+        // 3. Set Virtual Parameter for VLAN / Service List
+        const vlanPayload = `${deviceInstance}|${effectiveVlan}|0|${serviceType || 'INTERNET'}|ppp`;
         const vlanParams = {
             name: "setParameterValues",
             parameterValues: [
@@ -836,21 +904,32 @@ class GenieACSClient {
         };
         await this.createTask(serialNumber, vlanParams);
 
-        // 4. Enable(This will now work because the VP succeeded)
+        if (!isVlanOn) {
+            await this.createTask(serialNumber, {
+                name: "setParameterValues",
+                parameterValues: [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${deviceInstance}.X_CT-COM_WANEponLinkConfig.Mode`, 1, "xsd:unsignedInt"],
+                ]
+            }).catch(() => {});
+        }
+
+        // 4. Enable
         const enableWAN = {
             name: "setParameterValues",
             parameterValues: [
                 [
                     "InternetGatewayDevice.WANDevice.1.WANConnectionDevice." + deviceInstance + ".WANPPPConnection.1.Enable",
-                    'true',
+                    true,
                     "xsd:boolean"
                 ]
             ]
         };
         const enableWanResult = await this.createTask(serialNumber, enableWAN);
 
-
-        return (enableWanResult.status === 'success') ? `Successfully created wan ppp profile of vlan ${vlanId}` : "Failed";
+        if (enableWanResult.status !== 'success') return "Failed";
+        return isVlanOn
+            ? `Successfully created WAN PPP profile for VLAN ${effectiveVlan}`
+            : `Successfully created WAN PPP profile (Untagged / No VLAN)`;
     }
 
 
@@ -861,9 +940,19 @@ class GenieACSClient {
         };
 
         try {
-            // Update VLAN ID using virtual parameter Wan_provision
+            const toBool = (v, def = false) => {
+                if (v === undefined || v === null || v === '') return def;
+                if (typeof v === 'boolean') return v;
+                return String(v).toLowerCase() === 'true' || String(v) === '1';
+            };
+            const isVlanOn = staticConfig?.vlanEnabled !== undefined
+                ? toBool(staticConfig.vlanEnabled, false)
+                : Boolean(vlanId && Number(vlanId) > 0);
+            const effectiveVlan = isVlanOn && vlanId ? Number(vlanId) : 0;
+
+            // Update VLAN / ServiceList using virtual parameter Wan_provision
             // format: ${wanId}|${vlanId}|0|${serviceType}|${type}
-            const vlanPayload = `${wanId}|${vlanId}|0|${serviceType}|${type}`;
+            const vlanPayload = `${wanId}|${effectiveVlan}|0|${serviceType || 'INTERNET'}|${type}`;
             const vlanParams = {
                 name: "setParameterValues",
                 parameterValues: [
@@ -875,26 +964,42 @@ class GenieACSClient {
                 taskResponse.errors.push({ step: 'vlan_provision', message: vlanResult.message });
             }
 
-            // Update specific connection parameters
-            let basicParam;
-            if (type === 'ppp') {
-                const { username, password, isNat } = staticConfig;
-                basicParam = {
+            if (!isVlanOn) {
+                await this.createTask(serialNumber, {
                     name: "setParameterValues",
                     parameterValues: [
-                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.Username`, username, "xsd:string"],
-                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.Password`, password, "xsd:string"],
-                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.NATEnabled`, isNat, "xsd:boolean"],
+                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.X_CT-COM_WANEponLinkConfig.Mode`, 1, "xsd:unsignedInt"],
                     ]
+                }).catch(() => {});
+            }
+
+            // Update specific connection parameters
+            let basicParam;
+            const connObjName = type === 'ppp' ? 'WANPPPConnection' : 'WANIPConnection';
+            if (type === 'ppp') {
+                const { username, password, isNat } = staticConfig;
+                const pVals = [
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.Username`, username, "xsd:string"],
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.NATEnabled`, toBool(isNat, true), "xsd:boolean"],
+                ];
+                if (password !== undefined && password !== null && String(password) !== '') {
+                    pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANPPPConnection.1.Password`, String(password), "xsd:string"]);
+                }
+                basicParam = {
+                    name: "setParameterValues",
+                    parameterValues: pVals
                 };
             } else {
                 const { dnsServers, addressingType, externalIp, subnet, gateway, isNat, isDNS } = staticConfig;
                 const pVals = [
-                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.DNSServers`, dnsServers || "", "xsd:string"],
                     [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.AddressingType`, addressingType || "DHCP", "xsd:string"],
-                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.DNSEnabled`, isDNS, "xsd:boolean"],
-                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.NATEnabled`, isNat, "xsd:boolean"],
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.DNSEnabled`, toBool(isDNS, true), "xsd:boolean"],
+                    [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.NATEnabled`, toBool(isNat, true), "xsd:boolean"],
                 ];
+
+                if (dnsServers !== undefined && String(dnsServers).trim() !== '') {
+                    pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.DNSServers`, String(dnsServers).trim(), "xsd:string"]);
+                }
 
                 if (addressingType === 'Static') {
                     pVals.push([`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.WANIPConnection.1.ExternalIPAddress`, externalIp || "", "xsd:string"]);
@@ -913,6 +1018,21 @@ class GenieACSClient {
                 taskResponse.success = false;
                 taskResponse.errors.push({ step: 'config_update', message: configResult.message });
                 throw new Error(`Failed to configure connection parameters: ${configResult.message}`);
+            }
+
+            // Update X_CT-COM_IPMode (1=IPv4, 2=IPv6, 3=IPv4/IPv6) if provided
+            const parsedIpMode = staticConfig?.ipMode !== undefined && staticConfig?.ipMode !== null && staticConfig?.ipMode !== ''
+                ? parseInt(staticConfig.ipMode, 10)
+                : NaN;
+            if ([1, 2, 3].includes(parsedIpMode)) {
+                await this.createTask(serialNumber, {
+                    name: "setParameterValues",
+                    parameterValues: [
+                        [`InternetGatewayDevice.WANDevice.1.WANConnectionDevice.${wanId}.${connObjName}.1.X_CT-COM_IPMode`, parsedIpMode, "xsd:unsignedInt"],
+                    ]
+                }).catch((err) => {
+                    taskResponse.errors.push({ step: 'ip_mode', message: err?.message });
+                });
             }
 
             taskResponse.message = "Successfully updated WAN Connection";
