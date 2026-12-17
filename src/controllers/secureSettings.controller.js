@@ -805,7 +805,7 @@ async function tempPushAllSyncedNepurixInvoices(req, res, next) {
 
 async function revalidateAccountingCustomers(req, res, next) {
   try {
-    if (!isAdminUser(req.user)) {
+    if (!isSystemAdmin(req)) {
       return res.status(403).json({ error: 'Only system administrators can revalidate accounting customers.' });
     }
     const ispId = Number(req.ispId || req.user?.ispId);
@@ -822,7 +822,7 @@ async function revalidateAccountingCustomers(req, res, next) {
 
 async function getChangeHistory(req, res, next) {
   try {
-    if (!isAdminUser(req.user)) {
+    if (!isSystemAdmin(req)) {
       return res.status(403).json({ error: 'Only system administrators can view change history.' });
     }
     const ispId = Number(req.ispId || req.user?.ispId);
@@ -836,7 +836,7 @@ async function getChangeHistory(req, res, next) {
 
 async function redoChangeHistoryAction(req, res, next) {
   try {
-    if (!isAdminUser(req.user)) {
+    if (!isSystemAdmin(req)) {
       return res.status(403).json({ error: 'Only system administrators can redo requests.' });
     }
     const ispId = Number(req.ispId || req.user?.ispId);
@@ -850,7 +850,7 @@ async function redoChangeHistoryAction(req, res, next) {
 
 async function revertChangeHistoryAction(req, res, next) {
   try {
-    if (!isAdminUser(req.user)) {
+    if (!isSystemAdmin(req)) {
       return res.status(403).json({ error: 'Only system administrators can revert changes.' });
     }
     const ispId = Number(req.ispId || req.user?.ispId);

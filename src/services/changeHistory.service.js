@@ -97,31 +97,129 @@ async function recordChangeHistory(prisma, entry) {
 async function listChangeHistory(prisma, ispId, { source = 'ALL', search = '', page = 1, limit = 30 } = {}) {
   const safePage = Math.max(1, Number(page) || 1);
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
-  const where = {
+  const srcNorm = String(source || 'ALL').toUpperCase();
+  const term = String(search || '').trim();
+
+  const chWhere = {
     ...(ispId ? { OR: [{ ispId: Number(ispId) }, { ispId: null }] } : {}),
-    ...(source && source !== 'ALL' ? { source: String(source).toUpperCase() } : {}),
-    ...(search && String(search).trim()
+    ...(srcNorm !== 'ALL' ? { source: srcNorm } : {}),
+    ...(term
       ? {
           OR: [
-            { endpoint: { contains: String(search).trim() } },
-            { model: { contains: String(search).trim() } },
-            { recordId: { contains: String(search).trim() } },
-            { provider: { contains: String(search).trim() } },
-            { action: { contains: String(search).trim() } },
+            { endpoint: { contains: term } },
+            { model: { contains: term } },
+            { recordId: { contains: term } },
+            { provider: { contains: term } },
+            { action: { contains: term } },
           ],
         }
       : {}),
   };
 
-  const [total, rows] = await Promise.all([
-    prisma.changeHistoryLog.count({ where }),
-    prisma.changeHistoryLog.findMany({
-      where,
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      skip: (safePage - 1) * safeLimit,
-      take: safeLimit,
-    }),
+  const fetchAccounting = srcNorm === 'ALL' || srcNorm === 'ACCOUNTING';
+  const fetchService = srcNorm === 'ALL' || srcNorm === 'NETTV' || srcNorm === 'SERVICE';
+  const fetchLimit = safePage * safeLimit;
+
+  const [chRows, accRows, svcRows] = await Promise.all([
+    prisma.changeHistoryLog
+      .findMany({
+        where: chWhere,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: fetchLimit,
+      })
+      .catch(() => []),
+    fetchAccounting
+      ? prisma.accountingApiLog
+          .findMany({
+            where: {
+              ...(ispId ? { ispId: Number(ispId) } : {}),
+              ...(term
+                ? {
+                    OR: [
+                      { endpoint: { contains: term } },
+                      { invoiceId: { contains: term } },
+                      { provider: { contains: term } },
+                    ],
+                  }
+                : {}),
+            },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take: fetchLimit,
+          })
+          .catch(() => [])
+      : Promise.resolve([]),
+    fetchService
+      ? prisma.serviceLog
+          .findMany({
+            where: {
+              ...(ispId ? { ispId: Number(ispId) } : {}),
+              ...(srcNorm === 'NETTV' ? { serviceCode: 'NETTV' } : {}),
+              ...(term
+                ? {
+                    OR: [
+                      { serviceCode: { contains: term } },
+                      { operation: { contains: term } },
+                      { message: { contains: term } },
+                    ],
+                  }
+                : {}),
+            },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take: fetchLimit,
+          })
+          .catch(() => [])
+      : Promise.resolve([]),
   ]);
+
+  const mappedAcc = accRows.map((a) => ({
+    id: `acc-${a.id}`,
+    ispId: a.ispId,
+    userId: null,
+    source: 'ACCOUNTING',
+    provider: a.provider,
+    method: a.method,
+    endpoint: a.endpoint,
+    model: a.orderId ? 'CustomerOrderManagement' : null,
+    recordId: a.orderId ? String(a.orderId) : a.invoiceId || null,
+    action: 'API_CALL',
+    beforeData: null,
+    afterData: null,
+    requestPayload: a.requestPayload,
+    responsePayload: a.responsePayload,
+    statusCode: a.statusCode,
+    success: a.success,
+    isReverted: false,
+    createdAt: a.createdAt,
+  }));
+
+  const mappedSvc = svcRows.map((s) => ({
+    id: `svc-${s.id}`,
+    ispId: s.ispId,
+    userId: null,
+    source: String(s.serviceCode || '').toUpperCase() === 'NETTV' ? 'NETTV' : 'SERVICE',
+    provider: s.serviceCode,
+    method: 'SERVICE',
+    endpoint: s.operation,
+    model: s.serviceCode,
+    recordId: null,
+    action: 'API_CALL',
+    beforeData: null,
+    afterData: s.data || null,
+    requestPayload: s.data || null,
+    responsePayload: s.message ? { message: s.message } : null,
+    statusCode: s.status === 'SUCCESS' ? 200 : 400,
+    success: String(s.status || '').toUpperCase() === 'SUCCESS',
+    isReverted: false,
+    createdAt: s.createdAt,
+  }));
+
+  const combined = [...chRows, ...mappedAcc, ...mappedSvc].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  );
+
+  const start = (safePage - 1) * safeLimit;
+  const pageRows = combined.slice(start, start + safeLimit);
+  const total = combined.length;
 
   return {
     success: true,
@@ -129,14 +227,75 @@ async function listChangeHistory(prisma, ispId, { source = 'ALL', search = '', p
     page: safePage,
     limit: safeLimit,
     totalPages: Math.max(1, Math.ceil(total / safeLimit)),
-    data: rows,
+    data: pageRows,
   };
 }
 
-async function redoChangeHistory(prisma, ispId, logId, actorUserId, reqHeaders = {}) {
-  const log = await prisma.changeHistoryLog.findFirst({
-    where: { id: Number(logId), ...(ispId ? { OR: [{ ispId: Number(ispId) }, { ispId: null }] } : {}) },
+async function resolveLogEntry(prisma, ispId, logId) {
+  const idStr = String(logId || '').trim();
+  if (idStr.startsWith('acc-')) {
+    const numId = Number(idStr.slice(4));
+    const a = await prisma.accountingApiLog.findFirst({
+      where: { id: numId, ...(ispId ? { ispId: Number(ispId) } : {}) },
+    });
+    if (!a) return null;
+    const prevAcc = a.orderId
+      ? await prisma.accountingApiLog.findFirst({
+          where: {
+            ispId: a.ispId,
+            orderId: a.orderId,
+            success: true,
+            id: { lt: a.id },
+          },
+          orderBy: { id: 'desc' },
+        })
+      : null;
+    return {
+      id: idStr,
+      isSynthetic: true,
+      ispId: a.ispId,
+      source: 'ACCOUNTING',
+      provider: a.provider,
+      method: a.method,
+      endpoint: a.endpoint,
+      model: a.orderId ? 'CustomerOrderManagement' : null,
+      recordId: a.orderId ? String(a.orderId) : null,
+      action: 'API_CALL',
+      beforeData: prevAcc?.requestPayload || null,
+      afterData: a.requestPayload,
+      requestPayload: a.requestPayload,
+      isReverted: false,
+    };
+  }
+  if (idStr.startsWith('svc-')) {
+    const numId = Number(idStr.slice(4));
+    const s = await prisma.serviceLog.findFirst({
+      where: { id: numId, ...(ispId ? { ispId: Number(ispId) } : {}) },
+    });
+    if (!s) return null;
+    return {
+      id: idStr,
+      isSynthetic: true,
+      ispId: s.ispId,
+      source: String(s.serviceCode || '').toUpperCase() === 'NETTV' ? 'NETTV' : 'SERVICE',
+      provider: s.serviceCode,
+      method: 'SERVICE',
+      endpoint: s.operation,
+      model: s.serviceCode,
+      action: 'API_CALL',
+      beforeData: null,
+      afterData: s.data || null,
+      requestPayload: s.data || null,
+      isReverted: false,
+    };
+  }
+  return prisma.changeHistoryLog.findFirst({
+    where: { id: Number(idStr), ...(ispId ? { OR: [{ ispId: Number(ispId) }, { ispId: null }] } : {}) },
   });
+}
+
+async function redoChangeHistory(prisma, ispId, logId, actorUserId, reqHeaders = {}) {
+  const log = await resolveLogEntry(prisma, ispId, logId);
   if (!log) throw new Error('Change history log not found');
 
   if (log.source === 'ACCOUNTING' && log.endpoint) {
@@ -222,27 +381,38 @@ async function redoChangeHistory(prisma, ispId, logId, actorUserId, reqHeaders =
 }
 
 async function revertChangeHistory(prisma, ispId, logId, actorUserId) {
-  const log = await prisma.changeHistoryLog.findFirst({
-    where: { id: Number(logId), ...(ispId ? { OR: [{ ispId: Number(ispId) }, { ispId: null }] } : {}) },
-  });
+  const log = await resolveLogEntry(prisma, ispId, logId);
   if (!log) throw new Error('Change history log not found');
   if (log.isReverted) throw new Error('This change has already been reverted');
 
   let revertResult = null;
 
   if (log.source === 'ACCOUNTING' && log.endpoint) {
-    if (!log.beforeData) {
-      throw new Error('No previous snapshot stored for this Accounting request');
-    }
-    const { getEnabledAccountingClient } = require('./accountingInvoice.service');
-    const svc = await getEnabledAccountingClient(prisma, ispId);
-    const method = String(log.method || 'POST').toUpperCase();
-    if (typeof svc.client.requestRaw === 'function') {
-      revertResult = await svc.client.requestRaw(method, log.endpoint, log.beforeData);
-    } else if (log.endpoint.includes('/customer') && log.recordId && svc.client?.customer?.update) {
-      revertResult = await svc.client.customer.update(log.recordId, log.beforeData, method);
+    if (log.beforeData) {
+      const { getEnabledAccountingClient } = require('./accountingInvoice.service');
+      const svc = await getEnabledAccountingClient(prisma, ispId);
+      const method = String(log.method || 'POST').toUpperCase();
+      if (typeof svc.client.requestRaw === 'function') {
+        revertResult = await svc.client.requestRaw(method, log.endpoint, log.beforeData);
+      } else if (log.endpoint.includes('/customer') && log.recordId && svc.client?.customer?.update) {
+        revertResult = await svc.client.customer.update(log.recordId, log.beforeData, method);
+      } else {
+        throw new Error(`Accounting revert not supported for ${svc.code}`);
+      }
+    } else if (log.model === 'CustomerOrderManagement' && log.recordId && /^\d+$/.test(String(log.recordId))) {
+      revertResult = await runWithoutChangeLog(() =>
+        prisma.customerOrderManagement.update({
+          where: { id: Number(log.recordId) },
+          data: {
+            accountingInvoiceId: null,
+            accountingProvider: null,
+            accountingInvoiceUrl: null,
+            accountingSyncError: null,
+          },
+        })
+      );
     } else {
-      throw new Error(`Accounting revert not supported for ${svc.code}`);
+      throw new Error('No previous snapshot stored for this Accounting request');
     }
   } else if (log.source === 'DB' && log.model && log.recordId) {
     const delegate = getModelDelegate(prisma, log.model);
@@ -282,12 +452,14 @@ async function revertChangeHistory(prisma, ispId, logId, actorUserId) {
     throw new Error('Revert is only supported for records with a saved before-snapshot (DB / Accounting / NetTV)');
   }
 
-  await runWithoutChangeLog(() =>
-    prisma.changeHistoryLog.update({
-      where: { id: log.id },
-      data: { isReverted: true, revertedAt: new Date(), revertedById: actorUserId ? Number(actorUserId) : null },
-    })
-  );
+  if (!log.isSynthetic) {
+    await runWithoutChangeLog(() =>
+      prisma.changeHistoryLog.update({
+        where: { id: log.id },
+        data: { isReverted: true, revertedAt: new Date(), revertedById: actorUserId ? Number(actorUserId) : null },
+      })
+    );
+  }
 
   await recordChangeHistory(prisma, {
     ispId,
