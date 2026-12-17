@@ -568,7 +568,8 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   const calculatedNet = allocation.netTotal;
 
   const lead = order.customer?.lead || {};
-  const customerName = `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || order.customer?.customerUniqueId;
+  const combinedFirstName = [lead.firstName, lead.middleName].map(s => String(s || '').trim()).filter(Boolean).join(' ');
+  const customerName = [combinedFirstName, String(lead.lastName || '').trim()].filter(Boolean).join(' ').trim() || order.customer?.customerUniqueId;
   const packageName = order.packagePrice?.packagePlanDetails?.planName || order.packagePrice?.packageName || null;
   const packageDuration = order.packagePrice?.packageDuration || null;
   const packageLabel = [packageName, packageDuration].filter(Boolean).join(' - ') || null;
@@ -682,7 +683,10 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAll
     TaxableAmount: allocation.taxableAmount,
     NetAmount: netAmount,
     CustomerReferenceId: customerReferenceId,
-    OtherCustomerName: `${lead.firstName || ''} ${lead.lastName || ''}`.trim(),
+    OtherCustomerName: [
+      [lead.firstName, lead.middleName].map(s => String(s || '').trim()).filter(Boolean).join(' '),
+      String(lead.lastName || '').trim()
+    ].filter(Boolean).join(' ').trim(),
     OtherCustomerMobile: lead.phoneNumber || '',
     Detail: allocation.lines.map(line => ({
       ItemReferenceId: line.referenceId,
