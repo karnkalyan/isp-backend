@@ -458,6 +458,40 @@ async function generateDynamicQr(req, res) {
         }
       });
 
+      const wsManager = req.app?.get('webSocketManager');
+      client.startQrWebSocketWatcher({
+        traceId: txn.traceId,
+        wsId: `wt_${txn.id}_${Date.now()}`,
+        onParsed: (msg) => {
+          if (wsManager) {
+            wsManager.emitEvent('nepalpay.qr.parsed', {
+              ispId,
+              traceId: txn.traceId,
+              billNumber: txn.billNumber,
+              status: msg?.status || 'ENTR PARSED',
+              message: msg?.message || 'QR scanned'
+            });
+          }
+        },
+        onCompleted: async (msg) => {
+          const fresh = await prisma.nepalPayQrTransaction.findUnique({ where: { id: txn.id } }).catch(() => null);
+          if (fresh && fresh.status !== 'PAID') {
+            await finalizeNepalPayTransaction(prisma, fresh, {
+              paymentRef: msg?.txn_id || fresh.traceId,
+              rawPayload: msg
+            }).catch(() => {});
+          }
+          if (wsManager) {
+            wsManager.emitEvent('nepalpay.qr.completed', {
+              ispId,
+              traceId: txn.traceId,
+              billNumber: txn.billNumber,
+              status: 'COMPLETED'
+            });
+          }
+        }
+      });
+
       return res.json({
         success: true,
         data: {
@@ -560,6 +594,40 @@ async function generateDynamicQr(req, res) {
         qrString: qrResult.qrString,
         status: 'PENDING',
         rawPayload: JSON.stringify(qrResult.rawResponse || {})
+      }
+    });
+
+    const wsManager = req.app?.get('webSocketManager');
+    client.startQrWebSocketWatcher({
+      traceId: txn.traceId,
+      wsId: `cp_${txn.id}_${Date.now()}`,
+      onParsed: (msg) => {
+        if (wsManager) {
+          wsManager.emitEvent('nepalpay.qr.parsed', {
+            ispId,
+            traceId: txn.traceId,
+            billNumber: txn.billNumber,
+            status: msg?.status || 'ENTR PARSED',
+            message: msg?.message || 'QR scanned'
+          });
+        }
+      },
+      onCompleted: async (msg) => {
+        const fresh = await prisma.nepalPayQrTransaction.findUnique({ where: { id: txn.id } }).catch(() => null);
+        if (fresh && fresh.status !== 'PAID') {
+          await finalizeNepalPayTransaction(prisma, fresh, {
+            paymentRef: msg?.txn_id || fresh.traceId,
+            rawPayload: msg
+          }).catch(() => {});
+        }
+        if (wsManager) {
+          wsManager.emitEvent('nepalpay.qr.completed', {
+            ispId,
+            traceId: txn.traceId,
+            billNumber: txn.billNumber,
+            status: 'COMPLETED'
+          });
+        }
       }
     });
 

@@ -103,6 +103,10 @@ class NepalPayQrClient {
     this.callbackPassword = creds.callback_password || creds.callbackPassword || this.password || '';
     this.generateQrPath = creds.generate_qr_path || creds.generateQrPath || '/qr/generateQR/gateway';
     this.statusCheckPath = creds.status_check_path || creds.statusCheckPath || '';
+    this.wsBaseUrl = (creds.ws_base_url || creds.wsBaseUrl || 'wss://devws.nepalpay.com.np').replace(/\/+$/, '');
+    this.wsPath = creds.ws_path || creds.wsPath || '/nqrws';
+    this.wsUsername = creds.ws_username || creds.wsUsername || this.username || '';
+    this.wsPublicKey = creds.ws_public_key || creds.wsPublicKey || '';
   }
 
   static async create(ispId) {
@@ -400,6 +404,120 @@ class NepalPayQrClient {
       rawResponse: data
     };
   }
+  encryptApiKeyWithPublicKey() {
+    if (!this.apiKey || !this.wsPublicKey) return '';
+    const rawKey = String(this.wsPublicKey).trim();
+    const pemKey = rawKey.includes('BEGIN PUBLIC KEY')
+      ? rawKey
+      : `-----BEGIN PUBLIC KEY-----\n${rawKey.replace(/\s+/g, '').match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----`;
+    const encrypted = crypto.publicEncrypt(
+      { key: pemKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+      Buffer.from(String(this.apiKey), 'utf8')
+    );
+    return encrypted.toString('base64');
+  }
+
+  startQrWebSocketWatcher({ traceId, wsId, onParsed, onCompleted, onFailed, timeoutMs = 10 * 60 * 1000 } = {}) {
+    if (!traceId || !this.wsBaseUrl) return null;
+    let WebSocketClient;
+    try {
+      WebSocketClient = require('ws');
+    } catch {
+      console.warn('[NEPALPAY_WS] ws package not available');
+      return null;
+    }
+
+    const wsUrl = `${this.wsBaseUrl}${this.wsPath.startsWith('/') ? this.wsPath : `/${this.wsPath}`}`;
+    const resolvedWsId = wsId || `ws_${traceId}_${Date.now()}`;
+    let encryptedToken = '';
+    try {
+      encryptedToken = this.encryptApiKeyWithPublicKey();
+    } catch (encErr) {
+      console.warn('[NEPALPAY_WS] Public key token encryption failed:', encErr?.message || encErr);
+    }
+
+    const headers = {};
+    if (this.wsUsername && this.password) {
+      headers.Authorization = `Basic ${Buffer.from(`${this.wsUsername}:${this.password}`).toString('base64')}`;
+    }
+    if (encryptedToken) {
+      headers['X-API-Token'] = encryptedToken;
+      headers.token = encryptedToken;
+    }
+
+    let closed = false;
+    let timer = null;
+    let ws;
+    try {
+      ws = new WebSocketClient(wsUrl, { headers, handshakeTimeout: 10000 });
+    } catch (err) {
+      console.warn('[NEPALPAY_WS] Failed to initialize socket:', err?.message || err);
+      return null;
+    }
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearTimeout(timer);
+      try {
+        if (ws && ws.readyState === WebSocketClient.OPEN) ws.close();
+      } catch {}
+    };
+
+    timer = setTimeout(cleanup, timeoutMs);
+    if (timer.unref) timer.unref();
+
+    ws.on('open', () => {
+      const registerPayload = {
+        txn_id: String(traceId),
+        channel: 'GWQR',
+        merchant_id: String(this.merchantId || this.terminalId || ''),
+        ws_id: resolvedWsId,
+        ...(this.wsUsername ? { username: this.wsUsername } : {}),
+        ...(encryptedToken ? { token: encryptedToken } : {})
+      };
+      try {
+        ws.send(JSON.stringify(registerPayload));
+        console.log(`[NEPALPAY_WS] Subscribed to ${wsUrl} for traceId=${traceId}`);
+      } catch (sendErr) {
+        console.warn('[NEPALPAY_WS] Failed to send registration:', sendErr?.message || sendErr);
+      }
+    });
+
+    ws.on('message', async (raw) => {
+      try {
+        const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw || '');
+        const msg = JSON.parse(text);
+        if (msg?.txn_id && String(msg.txn_id) !== String(traceId)) return;
+
+        const statusUpper = String(msg?.status || '').trim().toUpperCase();
+        const debitStatus = String(msg?.debit_status || '').trim();
+        if (statusUpper === 'ENTR PARSED' || statusUpper.includes('PARSED')) {
+          if (typeof onParsed === 'function') await onParsed(msg);
+        } else if (statusUpper === 'COMPLETED' || debitStatus === '000') {
+          if (typeof onCompleted === 'function') await onCompleted(msg);
+          cleanup();
+        } else if (statusUpper === 'FAILED') {
+          if (typeof onFailed === 'function') await onFailed(msg);
+          cleanup();
+        }
+      } catch {
+        // Ignore non-JSON heartbeat/ack frames
+      }
+    });
+
+    ws.on('error', (err) => {
+      console.warn(`[NEPALPAY_WS] Socket error (${traceId}):`, err?.message || err);
+    });
+
+    ws.on('close', () => {
+      closed = true;
+      if (timer) clearTimeout(timer);
+    });
+
+    return { close: cleanup };
+  }
+
   async testConnection() {
     const pem = this.resolvePrivateKeyPem();
     if (!this.baseUrl || !this.merchantId || !this.username || !this.password || !pem) {
