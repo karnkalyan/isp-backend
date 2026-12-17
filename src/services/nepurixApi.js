@@ -437,8 +437,27 @@ class NepurixClient {
       const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, 'GET');
       return this.#normalizeResult(res);
     },
-    update: async (id, payload, method = 'POST') => {
-      const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, String(method || 'POST').toUpperCase(), payload);
+    update: async (idOrQuery, payload, method = 'POST') => {
+      const m = String(method || 'POST').toUpperCase();
+      if (idOrQuery && typeof idOrQuery === 'object') {
+        const uname = String(idOrQuery.username || '').trim();
+        const cid = idOrQuery.id != null ? String(idOrQuery.id).trim() : '';
+        if (uname) {
+          try {
+            const res = await this.#apiRequest(`/api/v1/customer?username=${encodeURIComponent(uname)}`, m, payload);
+            const norm = this.#normalizeResult(res);
+            if (!norm?.Error) return norm;
+          } catch (err) {
+            if (!cid) throw err;
+          }
+        }
+        if (cid) {
+          const res = await this.#apiRequest(`/api/v1/customer?id=${encodeURIComponent(cid)}`, m, payload);
+          return this.#normalizeResult(res);
+        }
+        throw new Error('Customer username or id is required');
+      }
+      const res = await this.#apiRequest(`/api/v1/customer?id=${encodeURIComponent(idOrQuery)}`, m, payload);
       return this.#normalizeResult(res);
     },
     delete: async (id) => {

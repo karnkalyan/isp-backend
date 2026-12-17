@@ -1210,7 +1210,7 @@ async function revalidateNepurixCustomers(prisma, ispId, {
     for (const item of slice) {
       try {
         const apiRes = await service.client.customer.update(
-          item.accountingCustomerId,
+          { username: item.currentUsername || item.targetUsername, id: item.accountingCustomerId },
           { Username: item.targetUsername, Name: item.targetName },
           method
         );
@@ -1323,7 +1323,11 @@ async function revalidateNepurixCustomers(prisma, ispId, {
   const beforePayload = remoteName || accountingUsername
     ? { Username: accountingUsername || '', Name: remoteName || '' }
     : null;
-  const apiRes = await service.client.customer.update(targetAccId, payload, method);
+  const apiRes = await service.client.customer.update(
+    { username: accountingUsername || targetUsername, id: targetAccId },
+    payload,
+    method
+  );
   if (apiRes && apiRes.Error) {
     throw new Error(String(apiRes.Error));
   }
