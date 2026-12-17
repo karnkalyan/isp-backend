@@ -2944,6 +2944,7 @@ class ServiceController {
       InternetGatewayDevice.WANDevice,
       InternetGatewayDevice.LANDevice,
       InternetGatewayDevice.WLANConfiguration,
+      InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew,
       Device.DeviceInfo,
       Device.WiFi,
       Device.Hosts,
@@ -3121,6 +3122,7 @@ class ServiceController {
       InternetGatewayDevice.WANDevice,
       InternetGatewayDevice.LANDevice,
       InternetGatewayDevice.WLANConfiguration,
+      InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew,
       Device.DeviceInfo,
       Device.WiFi,
       Device.Hosts,
@@ -3304,6 +3306,7 @@ class ServiceController {
       InternetGatewayDevice.WANDevice,
       InternetGatewayDevice.LANDevice,
       InternetGatewayDevice.WLANConfiguration,
+      InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew,
       Device.DeviceInfo,
       Device.WiFi,
       Device.Hosts,
@@ -3401,6 +3404,7 @@ class ServiceController {
       InternetGatewayDevice.WANDevice,
       InternetGatewayDevice.LANDevice,
       InternetGatewayDevice.WLANConfiguration,
+      InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew,
       Device.DeviceInfo,
       Device.WiFi,
       Device.Hosts,
@@ -3498,6 +3502,7 @@ class ServiceController {
       InternetGatewayDevice.WANDevice,
       InternetGatewayDevice.LANDevice,
       InternetGatewayDevice.WLANConfiguration,
+      InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew,
       Device.DeviceInfo,
       Device.WiFi,
       Device.Hosts,
@@ -3830,6 +3835,7 @@ class ServiceController {
       InternetGatewayDevice.WANDevice,
       InternetGatewayDevice.LANDevice,
       InternetGatewayDevice.WLANConfiguration,
+      InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew,
       Device.DeviceInfo,
       Device.WiFi,
       Device.Hosts,
@@ -3996,6 +4002,70 @@ class ServiceController {
 
     if (!wanDevices) return results;
 
+    // Parse CDTC / C-Data X_CMS_PrivateNode.wan_confignew JSON if present
+    let cmsWanEntries = [];
+    try {
+      const rawCmsWan = this.extractParameterValue(device, 'InternetGatewayDevice.X_CMS_PrivateNode.wan_confignew');
+      if (rawCmsWan && rawCmsWan !== 'N/A') {
+        const parsed = typeof rawCmsWan === 'string' ? JSON.parse(rawCmsWan) : rawCmsWan;
+        if (Array.isArray(parsed?.wan)) {
+          cmsWanEntries = parsed.wan;
+        }
+      }
+    } catch (_) {
+      cmsWanEntries = [];
+    }
+
+    const decodeCmsServiceType = (st) => {
+      const num = Number(st);
+      if (!num || Number.isNaN(num)) return null;
+      const parts = [];
+      if (num & 1) parts.push('TR069');
+      if (num & 2) parts.push('INTERNET');
+      if (num & 4) parts.push('VOIP');
+      if (num & 8) parts.push('OTHER');
+      return parts.length > 0 ? parts.join(',') : null;
+    };
+
+    const findCmsWanMatch = (wcdKey, connName, extIp, macAddr, username) => {
+      if (!cmsWanEntries.length) return null;
+      const visible = cmsWanEntries.filter((e) => e && typeof e === 'object' && !e.hidden);
+      const normName = String(connName || '').trim().toLowerCase();
+      const normIp = String(extIp || '').trim();
+      const normMac = String(macAddr || '').trim().toLowerCase();
+      const normUser = String(username || '').trim().toLowerCase();
+
+      // 1. Exact interface name match
+      if (normName) {
+        const byName = visible.find((e) => String(e.interface || '').trim().toLowerCase() === normName);
+        if (byName) return byName;
+      }
+      // 2. Prefix match by WANConnectionDevice index (e.g. "1_TR069_R_VID_46" -> wcdKey "1")
+      const byPrefix = visible.find((e) => String(e.interface || '').startsWith(`${wcdKey}_`));
+      if (byPrefix) return byPrefix;
+      // 3. Match by IP address
+      if (normIp && normIp !== '0.0.0.0' && normIp !== 'N/A') {
+        const byIp = visible.find((e) => String(e.ipv4?.ip_address || '').trim() === normIp);
+        if (byIp) return byIp;
+      }
+      // 4. Match by MAC address
+      if (normMac && normMac !== 'n/a') {
+        const byMac = visible.find((e) => String(e.mac || '').trim().toLowerCase() === normMac);
+        if (byMac) return byMac;
+      }
+      // 5. Match by PPPoE username
+      if (normUser && normUser !== 'n/a') {
+        const byUser = visible.find((e) => String(e.ppp?.username || '').trim().toLowerCase() === normUser);
+        if (byUser) return byUser;
+      }
+      // 6. Direct index fallback (CDTC puts hidden placeholder at index 0, so index == wcdKey)
+      const idx = parseInt(wcdKey, 10);
+      if (!Number.isNaN(idx) && cmsWanEntries[idx] && !cmsWanEntries[idx].hidden) {
+        return cmsWanEntries[idx];
+      }
+      return null;
+    };
+
     const normalizeDns = (dnsObj) => {
       if (!dnsObj) return [];
       const unwrapped = typeof dnsObj === 'object' && '_value' in dnsObj ? dnsObj._value : dnsObj;
@@ -4092,7 +4162,7 @@ class ServiceController {
           return s !== '' && s !== '0.0.0.0' && s !== 'N/A' && s !== 'null' && s !== 'undefined';
         };
 
-        const resolveVlanAndMeta = (connObj, connName) => {
+        const resolveVlanAndMeta = (connObj, connName, cmsWan) => {
           const rawConnVlan = getValidParam(
             connObj,
             'X_CT-COM_VLANID',
@@ -4109,8 +4179,17 @@ class ServiceController {
             'VlanId'
           );
           let vlanId = parseValidVlan(rawConnVlan) || scanObjectForVlanId(connObj) || linkVlanId;
+          if (!vlanId && cmsWan && cmsWan.enable_vlan) {
+            vlanId = parseValidVlan(cmsWan.vlanId);
+          }
           if (!vlanId && typeof connName === 'string') {
             const vidMatch = connName.match(/VID[_\s]?(\d+)/i);
+            if (vidMatch) {
+              vlanId = parseValidVlan(vidMatch[1]);
+            }
+          }
+          if (!vlanId && cmsWan && typeof cmsWan.interface === 'string') {
+            const vidMatch = cmsWan.interface.match(/VID[_\s]?(\d+)/i);
             if (vidMatch) {
               vlanId = parseValidVlan(vidMatch[1]);
             }
@@ -4127,11 +4206,13 @@ class ServiceController {
           let vlanEnabled = Boolean(vlanId);
           if (rawVlanEnable !== null) {
             vlanEnabled = rawVlanEnable === true || String(rawVlanEnable).toLowerCase() === 'true' || String(rawVlanEnable) === '1';
+          } else if (cmsWan && cmsWan.enable_vlan !== undefined) {
+            vlanEnabled = Boolean(Number(cmsWan.enable_vlan)) && Boolean(vlanId);
           } else if (linkVlanMode !== null) {
             vlanEnabled = String(linkVlanMode) === '2' || Boolean(vlanId);
           }
 
-          const rawIpMode = getValidParam(connObj, 'X_CT-COM_IPMode', 'X_CMS_IPMode', 'IPMode');
+          const rawIpMode = getValidParam(connObj, 'X_CT-COM_IPMode', 'X_CMS_IPMode', 'IPMode') ?? (cmsWan?.ip_protocol ?? null);
           const parsedIpMode = rawIpMode !== null ? parseInt(rawIpMode, 10) : NaN;
           const ipMode = [1, 2, 3].includes(parsedIpMode) ? parsedIpMode : null;
 
@@ -4144,19 +4225,20 @@ class ServiceController {
             'X_ZTE-COM_ServiceList',
             'X_CMCC_ServiceList',
             'ServiceList'
-          );
+          ) || (cmsWan ? decodeCmsServiceType(cmsWan.service_type) : null);
 
-          const vlanPriority = getValidParam(connObj, 'X_CT-COM_802-1pMark', '802-1pMark') ?? linkVlanPriority ?? null;
+          const vlanPriority = getValidParam(connObj, 'X_CT-COM_802-1pMark', '802-1pMark') ?? linkVlanPriority ?? (cmsWan?.['802_1_mark'] ?? null);
 
           return { vlanId, vlanEnabled, vlanPriority, ipMode, serviceList };
         };
 
-        const resolveEffectiveStatus = (rawStatus, externalIp, uptime, ipv6Status) => {
+        const resolveEffectiveStatus = (rawStatus, externalIp, uptime, ipv6Status, cmsWan) => {
           const statusStr = rawStatus && rawStatus !== 'N/A' ? String(rawStatus).trim() : '';
           const v6Str = ipv6Status && ipv6Status !== 'N/A' ? String(ipv6Status).trim().toLowerCase() : '';
           const upSec = Number(uptime) || 0;
           if (statusStr.toLowerCase() === 'connected') return 'Connected';
           if (v6Str === 'connected') return 'Connected';
+          if (cmsWan?.ipv4?.ipv4_status === 'up' || cmsWan?.ipv6?.ipv6_status === 'up') return 'Connected';
           if (isValidIpv4(externalIp) && upSec > 0) return 'Connected';
           return statusStr || 'Disconnected';
         };
@@ -4175,6 +4257,7 @@ class ServiceController {
 
             const nameVal = getValidParam(ipConn, 'Name') || '';
             const extIp = this.extractParameterValue(ipConn, 'ExternalIPAddress');
+            const macVal = this.extractParameterValue(ipConn, 'MACAddress');
             const rawStatus = getValidParam(ipConn, 'ConnectionStatus');
             const uptimeVal = getValidParam(ipConn, 'Uptime') || 0;
             const ipv6ConnStatus = getValidParam(
@@ -4184,7 +4267,10 @@ class ServiceController {
               'X_CMS_IPv6ConnStatus',
               'IPv6ConnStatus'
             );
-            const meta = resolveVlanAndMeta(ipConn, nameVal);
+            const cmsWan = findCmsWanMatch(wcdKey, nameVal, extIp, macVal, null);
+            const meta = resolveVlanAndMeta(ipConn, nameVal, cmsWan);
+            const dnsList = normalizeDns(ipConn?.DNSServers);
+            const cmsDns = Array.isArray(cmsWan?.ipv4?.dns) ? cmsWan.ipv4.dns.filter((d) => d && String(d).trim()) : [];
 
             // Common convenience fields
             const connection = {
@@ -4193,16 +4279,16 @@ class ServiceController {
               connectionIndex: ipKey,
               type: 'IP',
               // Quick access fields
-              externalIPAddress: extIp,
-              macAddress: this.extractParameterValue(ipConn, 'MACAddress'),
-              connectionStatus: resolveEffectiveStatus(rawStatus, extIp, uptimeVal, ipv6ConnStatus),
+              externalIPAddress: extIp !== 'N/A' ? extIp : (cmsWan?.ipv4?.ip_address || 'N/A'),
+              macAddress: macVal !== 'N/A' ? macVal : (cmsWan?.mac || 'N/A'),
+              connectionStatus: resolveEffectiveStatus(rawStatus, extIp, uptimeVal, ipv6ConnStatus, cmsWan),
               rawConnectionStatus: rawStatus,
               connectionType: this.extractParameterValue(ipConn, 'ConnectionType'),
-              gateway: this.extractParameterValue(ipConn, 'DefaultGateway'),
-              subnetMask: this.extractParameterValue(ipConn, 'SubnetMask'),
-              dnsServers: normalizeDns(ipConn?.DNSServers),
-              mtu: getValidParam(ipConn, 'MaxMTUSize', 'InterfaceMtu') || 'N/A',
-              name: nameVal,
+              gateway: this.extractParameterValue(ipConn, 'DefaultGateway') !== 'N/A' ? this.extractParameterValue(ipConn, 'DefaultGateway') : (cmsWan?.ipv4?.gateway || 'N/A'),
+              subnetMask: this.extractParameterValue(ipConn, 'SubnetMask') !== 'N/A' ? this.extractParameterValue(ipConn, 'SubnetMask') : (cmsWan?.ipv4?.subnet_mask || 'N/A'),
+              dnsServers: dnsList.length > 0 ? dnsList : cmsDns,
+              mtu: getValidParam(ipConn, 'MaxMTUSize', 'InterfaceMtu') || cmsWan?.mtu || 'N/A',
+              name: nameVal || cmsWan?.interface || '',
               uptime: uptimeVal,
               vlanId: meta.vlanId,
               vlanEnabled: meta.vlanEnabled,
@@ -4210,9 +4296,9 @@ class ServiceController {
               ipMode: meta.ipMode,
               serviceList: meta.serviceList,
               // IPv6 fields
-              ipv6Address: getValidParam(ipConn, 'X_CT-COM_IPv6IPAddress', 'X_CMS_IPv6IPAddress', 'IPv6Address') || 'N/A',
-              ipv6Gateway: getValidParam(ipConn, 'X_CT-COM_DefaultIPv6Gateway', 'X_CMS_DefaultIPv6Gateway', 'IPv6Gateway') || 'N/A',
-              ipv6Prefix: getValidParam(ipConn, 'X_CT-COM_IPv6Prefix', 'X_CMS_IPv6Prefix', 'IPv6Prefix') || 'N/A',
+              ipv6Address: getValidParam(ipConn, 'X_CT-COM_IPv6IPAddress', 'X_CMS_IPv6IPAddress', 'IPv6Address') || cmsWan?.ipv6?.ip_address || 'N/A',
+              ipv6Gateway: getValidParam(ipConn, 'X_CT-COM_DefaultIPv6Gateway', 'X_CMS_DefaultIPv6Gateway', 'IPv6Gateway') || cmsWan?.ipv6?.gateway || 'N/A',
+              ipv6Prefix: getValidParam(ipConn, 'X_CT-COM_IPv6Prefix', 'X_CMS_IPv6Prefix', 'IPv6Prefix') || cmsWan?.ipv6?.prefix_delegation || 'N/A',
               // Full parameter map
               parameters: allParams
             };
@@ -4234,6 +4320,8 @@ class ServiceController {
 
             const nameVal = getValidParam(pppConn, 'Name') || '';
             const extIp = this.extractParameterValue(pppConn, 'ExternalIPAddress');
+            const macVal = this.extractParameterValue(pppConn, 'MACAddress');
+            const userVal = this.extractParameterValue(pppConn, 'Username');
             const rawStatus = getValidParam(pppConn, 'ConnectionStatus');
             const uptimeVal = getValidParam(pppConn, 'Uptime') || 0;
             const ipv6ConnStatus = getValidParam(
@@ -4243,7 +4331,10 @@ class ServiceController {
               'X_CMS_IPv6ConnStatus',
               'IPv6ConnStatus'
             );
-            const meta = resolveVlanAndMeta(pppConn, nameVal);
+            const cmsWan = findCmsWanMatch(wcdKey, nameVal, extIp, macVal, userVal);
+            const meta = resolveVlanAndMeta(pppConn, nameVal, cmsWan);
+            const dnsList = normalizeDns(pppConn?.DNSServers);
+            const cmsDns = Array.isArray(cmsWan?.ipv4?.dns) ? cmsWan.ipv4.dns.filter((d) => d && String(d).trim()) : [];
 
             const connection = {
               wanDeviceIndex: wanDeviceKey,
@@ -4251,16 +4342,16 @@ class ServiceController {
               connectionIndex: pppKey,
               type: 'PPP',
               // Quick access fields
-              username: this.extractParameterValue(pppConn, 'Username'),
-              connectionStatus: resolveEffectiveStatus(rawStatus, extIp, uptimeVal, ipv6ConnStatus),
+              username: userVal !== 'N/A' ? userVal : (cmsWan?.ppp?.username || 'N/A'),
+              connectionStatus: resolveEffectiveStatus(rawStatus, extIp, uptimeVal, ipv6ConnStatus, cmsWan),
               rawConnectionStatus: rawStatus,
               connectionType: this.extractParameterValue(pppConn, 'ConnectionType'),
               authenticationProtocol: this.extractParameterValue(pppConn, 'AuthenticationProtocol'),
-              dnsServers: normalizeDns(pppConn?.DNSServers),
-              mtu: getValidParam(pppConn, 'MaxMRUSize', 'InterfaceMtu') || 'N/A',
-              name: nameVal,
-              externalIPAddress: extIp,
-              gateway: this.extractParameterValue(pppConn, 'DefaultGateway'),
+              dnsServers: dnsList.length > 0 ? dnsList : cmsDns,
+              mtu: getValidParam(pppConn, 'MaxMRUSize', 'InterfaceMtu') || cmsWan?.mtu || 'N/A',
+              name: nameVal || cmsWan?.interface || '',
+              externalIPAddress: extIp !== 'N/A' ? extIp : (cmsWan?.ipv4?.ip_address || 'N/A'),
+              gateway: this.extractParameterValue(pppConn, 'DefaultGateway') !== 'N/A' ? this.extractParameterValue(pppConn, 'DefaultGateway') : (cmsWan?.ipv4?.gateway || 'N/A'),
               remoteIPAddress: this.extractParameterValue(pppConn, 'RemoteIPAddress'),
               uptime: uptimeVal,
               transportType: this.extractParameterValue(pppConn, 'TransportType'),
@@ -4270,9 +4361,9 @@ class ServiceController {
               ipMode: meta.ipMode,
               serviceList: meta.serviceList,
               // IPv6 fields
-              ipv6Address: getValidParam(pppConn, 'X_CT-COM_IPv6IPAddress', 'X_CMS_IPv6IPAddress', 'IPv6Address') || 'N/A',
-              ipv6Gateway: getValidParam(pppConn, 'X_CT-COM_DefaultIPv6Gateway', 'X_CMS_DefaultIPv6Gateway', 'X_CMS_IPv6DefaultGateway', 'IPv6Gateway') || 'N/A',
-              ipv6Prefix: getValidParam(pppConn, 'X_CT-COM_IPv6Prefix', 'X_CMS_IPv6Prefix', 'IPv6Prefix') || 'N/A',
+              ipv6Address: getValidParam(pppConn, 'X_CT-COM_IPv6IPAddress', 'X_CMS_IPv6IPAddress', 'IPv6Address') || cmsWan?.ipv6?.ip_address || 'N/A',
+              ipv6Gateway: getValidParam(pppConn, 'X_CT-COM_DefaultIPv6Gateway', 'X_CMS_DefaultIPv6Gateway', 'X_CMS_IPv6DefaultGateway', 'IPv6Gateway') || cmsWan?.ipv6?.gateway || 'N/A',
+              ipv6Prefix: getValidParam(pppConn, 'X_CT-COM_IPv6Prefix', 'X_CMS_IPv6Prefix', 'IPv6Prefix') || cmsWan?.ipv6?.prefix_delegation || 'N/A',
               // Full parameter map
               parameters: allParams
             };
