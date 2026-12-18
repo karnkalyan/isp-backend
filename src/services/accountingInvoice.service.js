@@ -422,32 +422,69 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
 
     console.log(`[ACCOUNTING ITEM] "${finalName}" DB: isTaxable=${charge.isTaxable}, isTscApplicable=${charge.isTscApplicable} => resolved: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
 
-    // Override with Nepurix catalog item properties if matched
+    // Override with Nepurix catalog item properties if matched, and fall back to valid Nepurix catalog items
+    // when an older/free-typed device name (e.g. "cdata", "ONT", "fiber", "adjust") does not exist in Nepurix.
     if (Array.isArray(nepurixItems) && nepurixItems.length > 0) {
+      const normAlpha = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
       const selectedTargetName = String(finalName || '').toUpperCase().trim();
-      let match = hasSelectedInventoryName
-        ? nepurixItems.find(ni => String(ni.Name || '').toUpperCase().trim() === selectedTargetName)
-        : null;
+      const selectedAlpha = normAlpha(finalName);
 
-      if (!match && !hasSelectedInventoryName) {
+      // 1. Exact name match
+      let match = nepurixItems.find(ni => String(ni.Name || '').toUpperCase().trim() === selectedTargetName);
+
+      // 2. Partial model match for specific device models (e.g. "V2802AC-H" -> "VSOL Router ONT 5G - V2802 Ac-H")
+      if (!match && hasSelectedInventoryName && selectedAlpha.length >= 5) {
+        match = nepurixItems.find(ni => {
+          const niAlpha = normAlpha(ni.Name);
+          return niAlpha && (niAlpha.includes(selectedAlpha) || selectedAlpha.includes(niAlpha));
+        });
+        if (match?.Name) {
+          finalName = String(match.Name).trim();
+        }
+      }
+
+      // 3. Fallback by charge code / referenceId / base charge name (e.g. INT-DR -> Douplex Router, INT-DW -> Drop Wire)
+      if (!match) {
         const cleanedChargeName = cleanAccountingItemLabel(charge.name || '').toUpperCase().trim();
+        const chargeCode = String(charge.code || '').toUpperCase().trim();
+        const chargeRef = String(charge.referenceId || '').toUpperCase().trim();
+
         match = nepurixItems.find(ni => {
           const niCode = String(ni.Code || '').toUpperCase().trim();
           const niRef = String(ni.ReferenceId || '').toUpperCase().trim();
           const niName = String(ni.Name || '').toUpperCase().trim();
-
-          const chargeCode = String(charge.code || '').toUpperCase().trim();
-          const chargeRef = String(charge.referenceId || '').toUpperCase().trim();
-
           return (chargeCode && niCode === chargeCode) ||
             (chargeRef && niRef === chargeRef) ||
             (cleanedChargeName && niName === cleanedChargeName);
         });
+
+        // 4. Special fallback for manual "Adjust" / "Adjustments" / "fiber" / generic ONT/router labels
+        if (!match && /^adjust(ment|ments)?$/i.test(selectedTargetName)) {
+          match = nepurixItems.find(ni =>
+            String(ni.ReferenceId || '').toUpperCase().trim() === 'INT-SC' ||
+            String(ni.Name || '').toUpperCase().trim() === 'SERVICE CHARGE'
+          );
+        }
+        if (!match && (chargeRef === 'INT-DW' || /^(fiber|drop\s*wire)$/i.test(selectedTargetName))) {
+          match = nepurixItems.find(ni =>
+            String(ni.ReferenceId || '').toUpperCase().trim() === 'INT-DW' ||
+            String(ni.Name || '').toUpperCase().trim() === 'DROP WIRE'
+          );
+        }
+        if (!match && (chargeRef === 'INT-DR' || /^(ont|onu|router|cdata|douplex\s*router|duplex\s*router)/i.test(selectedTargetName))) {
+          match = nepurixItems.find(ni =>
+            String(ni.ReferenceId || '').toUpperCase().trim() === 'INT-DR' ||
+            /^(douplex|duplex)\s*router$/i.test(String(ni.Name || '').trim())
+          );
+        }
+
+        if (match?.Name) {
+          console.log(`[ACCOUNTING ITEM] Fallback "${finalName}" -> Nepurix catalog item "${match.Name}"`);
+          finalName = String(match.Name).trim();
+        }
       }
 
       if (match) {
-        // Prioritize logical OR combining so demo sandbox mismatch flags do not disable taxes,
-        // while preserving the local/updated item name rather than reverting to stale Nepurix catalog names.
         if (match.IsTaxable !== undefined) finalIsTaxable = match.IsTaxable === true || finalIsTaxable;
         if (match.IsExcisable !== undefined) finalIsTscApplicable = match.IsExcisable === true || finalIsTscApplicable;
         console.log(`[ACCOUNTING ITEM] "${finalName}" Nepurix match: IsTaxable=${match.IsTaxable}, IsExcisable=${match.IsExcisable} => final: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
