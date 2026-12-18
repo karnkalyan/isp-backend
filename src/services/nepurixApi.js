@@ -381,6 +381,10 @@ class NepurixClient {
   #normalizeResult(res, fallback = null) {
     if (res == null) return fallback;
     if (res && typeof res === 'object' && res.Error) return res;
+    if (res && typeof res === 'object' && res.Success === false) {
+      const errMsg = res.Message || (Array.isArray(res.Errors) ? res.Errors.join(', ') : '') || 'Nepurix API returned Success=false';
+      return { ...res, Error: errMsg };
+    }
     return res?.Data ?? res;
   }
 
