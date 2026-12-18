@@ -6695,11 +6695,11 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       const username = user.username;
 
       const [postAuth, radAcct, radChecks, radUserGroups, sessionInfo] = await Promise.all([
-        withTimeout(client.getRadpostauthByUsername(username).catch(() => []), 5000, []),
-        withTimeout(client.getRadacctByUsername(username).catch(() => []), 5000, []),
-        withTimeout(client.getRadcheckByUsername(username).catch(() => []), 5000, []),
-        withTimeout(client.getRadusergroupByUsername(username).catch(() => []), 5000, []),
-        withTimeout(client.getSessionInfo(username).catch(() => null), 5000, null)
+        withTimeout(client.getRadpostauthByUsername(username).catch(() => []), 12000, []),
+        withTimeout(client.getRadacctByUsername(username).catch(() => []), 12000, []),
+        withTimeout(client.getRadcheckByUsername(username).catch(() => []), 15000, []),
+        withTimeout(client.getRadusergroupByUsername(username).catch(() => []), 10000, []),
+        withTimeout(client.getSessionInfo(username).catch(() => null), 10000, null)
       ]);
 
       const checksArr = Array.isArray(radChecks) ? radChecks : [];
