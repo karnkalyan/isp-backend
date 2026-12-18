@@ -2432,19 +2432,19 @@ async function getUserActivityLogsReport(req, res, next) {
                 return `${r.userName} ${r.userEmail} ${r.branch} ${r.category} ${r.action} ${r.target} ${r.details}`.toLowerCase().includes(searchLower);
             });
 
-        const headers = [
-            { label: 'Date & Time', key: 'timestamp', width: 22 },
-            { label: 'User Name', key: 'userName', width: 22 },
-            { label: 'Email', key: 'userEmail', width: 26 },
-            { label: 'Role', key: 'role', width: 18 },
-            { label: 'Branch', key: 'branch', width: 20 },
-            { label: 'Category', key: 'category', width: 20 },
-            { label: 'Action', key: 'action', width: 28 },
-            { label: 'Target / Ref', key: 'target', width: 18 },
-            { label: 'Amount (NPR)', key: 'amount', width: 14 },
-            { label: 'Details', key: 'details', width: 45 },
-            { label: 'IP Address', key: 'ip', width: 16 }
-        ];
+        const headers = {
+            timestamp: 'Date & Time',
+            userName: 'User Name',
+            userEmail: 'Email',
+            role: 'Role',
+            branch: 'Branch',
+            category: 'Category',
+            action: 'Action',
+            target: 'Target / Ref',
+            amount: 'Amount (NPR)',
+            details: 'Details',
+            ip: 'IP Address'
+        };
 
         return exportRows(req, res, 'User Activity Logs Report', 'user_activity_logs', reportData, headers);
     } catch (err) {
@@ -2584,24 +2584,24 @@ async function getFullSettlementsReport(req, res, next) {
             })
             .filter(Boolean);
 
-        const headers = [
-            { label: 'Settled Date & Time', key: 'settledAt', width: 22 },
-            { label: 'Invoice #', key: 'invoiceNumber', width: 16 },
-            { label: 'Order ID', key: 'orderId', width: 10 },
-            { label: 'Customer Name', key: 'customerName', width: 24 },
-            { label: 'Customer ID', key: 'customerUniqueId', width: 18 },
-            { label: 'Username', key: 'username', width: 18 },
-            ...(isSuperAdmin ? [{ label: 'Phone', key: 'phone', width: 15 }] : []),
-            { label: 'Organization', key: 'organization', width: 20 },
-            { label: 'Branch', key: 'branch', width: 20 },
-            { label: 'Package', key: 'packageName', width: 24 },
-            { label: 'Previous Amount (NPR)', key: 'previousAmount', width: 20 },
-            { label: 'Settled Amount (NPR)', key: 'settledAmount', width: 18 },
-            { label: 'Invoice Items', key: 'items', width: 42 },
-            { label: 'Reason / Note', key: 'reason', width: 38 },
-            { label: 'Settled By', key: 'settledBy', width: 20 },
-            { label: 'Accounting Sync', key: 'accountingSync', width: 24 }
-        ];
+        const headers = {
+            settledAt: 'Settled Date & Time',
+            invoiceNumber: 'Invoice #',
+            orderId: 'Order ID',
+            customerName: 'Customer Name',
+            customerUniqueId: 'Customer ID',
+            username: 'Username',
+            ...(isSuperAdmin ? { phone: 'Phone' } : {}),
+            organization: 'Organization',
+            branch: 'Branch',
+            packageName: 'Package',
+            previousAmount: 'Previous Amount (NPR)',
+            settledAmount: 'Settled Amount (NPR)',
+            items: 'Invoice Items',
+            reason: 'Reason / Note',
+            settledBy: 'Settled By',
+            accountingSync: 'Accounting Sync'
+        };
 
         return exportRows(req, res, `100% First-Invoice Settlement Report (Total: ${reportData.length})`, 'full_settlements_report', reportData, headers);
     } catch (err) {
