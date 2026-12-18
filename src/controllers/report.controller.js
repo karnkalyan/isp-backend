@@ -545,6 +545,10 @@ async function getUsersPerformanceReport(req, res, next) {
         const where = {
             ispId,
             isDeleted: false,
+            NOT: [
+                { email: { endsWith: '@customer.portal' } },
+                { role: { is: { name: 'Customer' } } }
+            ],
             ...(branchId ? {
                 OR: [
                     { branchId: parseInt(branchId) },
@@ -2342,7 +2346,12 @@ async function getUserActivityLogsReport(req, res, next) {
             where.action = { contains: String(action).trim() };
         }
 
-        const userFilter = {};
+        const userFilter = {
+            NOT: [
+                { email: { endsWith: '@customer.portal' } },
+                { role: { is: { name: 'Customer' } } }
+            ]
+        };
         if (ispId) userFilter.ispId = Number(ispId);
         if (branchId && branchId !== 'ALL' && !isNaN(Number(branchId))) {
             userFilter.branchId = Number(branchId);
