@@ -484,29 +484,39 @@ class RadiusClient {
     return this.#apiRequest('get', `/api/radcheck/${id}`);
   }
 
-  // Get radcheck by username (direct query fast path + pagination fallback)
+  #invalidateRadcheckCache() {
+    for (const key of RadiusClient.#tableCache.keys()) {
+      if (key.includes(':user_index:radcheck:')) {
+        RadiusClient.#tableCache.delete(key);
+      }
+    }
+  }
+
+  // Get radcheck by username (direct query fast path + parallel cached index fallback)
   async getRadcheckByUsername(username) {
     try {
-      const direct = await this.#apiRequest('get', `/api/radcheck?username=${encodeURIComponent(username)}&limit=500`).catch(() => null);
-      if (Array.isArray(direct) && (direct.length === 0 || direct.every(entry => entry.username === username))) {
-        return direct;
-      }
-      const matches = [];
-      let offset = 0;
-      const limit = 1000;
-      const seen = new Set();
-      while (true) {
-        const page = await this.getRadcheck(limit, offset);
-        if (!Array.isArray(page) || page.length === 0) break;
-        for (const entry of page) {
-          if (entry.username === username) matches.push(entry);
+      const cleanUser = String(username || '').trim();
+      const targetLower = cleanUser.toLowerCase();
+      if (!targetLower) return [];
+
+      for (const ep of [
+        `/api/radcheck/username/${encodeURIComponent(cleanUser)}`,
+        `/api/radcheck/user/${encodeURIComponent(cleanUser)}`,
+        `/api/radcheck?username=${encodeURIComponent(cleanUser)}&limit=500`
+      ]) {
+        const raw = await this.#apiRequest('get', ep, undefined, true, { silent: true }).catch(() => null);
+        const rows = this.#unwrapRadiusRows(raw);
+        if (
+          Array.isArray(rows) &&
+          rows.length > 0 &&
+          rows.every((entry) => String(entry?.username || entry?.UserName || '').trim().toLowerCase() === targetLower)
+        ) {
+          return rows;
         }
-        const firstId = page[0]?.id;
-        if (firstId !== undefined && seen.has(firstId)) break;
-        if (firstId !== undefined) seen.add(firstId);
-        offset += page.length;
       }
-      return matches;
+
+      const radcheckIndex = await this.#getPaginatedUserIndex('radcheck', '/api/radcheck', 200000, 15000);
+      return radcheckIndex.get(targetLower) || [];
     } catch (error) {
       throw new Error(`Failed to get radcheck for username ${username}: ${error.message}`);
     }
@@ -521,17 +531,23 @@ class RadiusClient {
       throw new Error(`Missing required fields: ${missingFields.join(', ')}`);
     }
 
-    return this.#apiRequest('post', '/api/radcheck', data);
+    const res = await this.#apiRequest('post', '/api/radcheck', data);
+    this.#invalidateRadcheckCache();
+    return res;
   }
 
   // Update radcheck entry
   async updateRadcheck(id, data) {
-    return this.#apiRequest('put', `/api/radcheck/${id}`, data);
+    const res = await this.#apiRequest('put', `/api/radcheck/${id}`, data);
+    this.#invalidateRadcheckCache();
+    return res;
   }
 
   // Delete radcheck entry
   async deleteRadcheck(id) {
-    return this.#apiRequest('delete', `/api/radcheck/${id}`);
+    const res = await this.#apiRequest('delete', `/api/radcheck/${id}`);
+    this.#invalidateRadcheckCache();
+    return res;
   }
 
   // Get all radreply entries
