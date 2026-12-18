@@ -3101,11 +3101,12 @@ async function listCustomers(req, res, next) {
     await deactivateExpiredCustomers(req.prisma, req.ispId);
     const roleName = String(req.user?.role?.name || "").toLowerCase();
     const isFieldStaff = roleName.includes("field staff") || roleName.includes("field_staff");
-    if (isFieldStaff && (!req.query.search || !String(req.query.search).trim())) {
+    if (isFieldStaff && (!req.query.search || !String(req.query.search).trim()) && (!req.query.exactUsername || !String(req.query.exactUsername).trim())) {
       return res.json({ data: [], pagination: { total: 0, page: 1, limit: 20, totalPages: 0 } });
     }
     const {
       search,
+      exactUsername,
       status,
       onboardStatus,
       page = 1,
@@ -3310,6 +3311,18 @@ async function listCustomers(req, res, next) {
         });
       }
       andConditions.push({ OR: orList });
+    }
+
+    if (exactUsername && String(exactUsername).trim()) {
+      const cleanExactUser = String(exactUsername).trim();
+      andConditions.push({
+        connectionUsers: {
+          some: {
+            username: { equals: cleanExactUser },
+            isDeleted: false
+          }
+        }
+      });
     }
 
     if (planIds && planIds !== 'all') {
