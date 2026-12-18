@@ -6726,12 +6726,20 @@ async function getCustomerRadiusAuthLogs(req, res, next) {
       const sortedPostAuth = [...(Array.isArray(postAuth) ? postAuth : [])].sort((a, b) => new Date(b.authdate).getTime() - new Date(a.authdate).getTime());
       const filteredPostAuth = sortedPostAuth.slice(0, 20);
 
-      // Auto-lock first PPPoE MAC into radcheck (Calling-Station-Id) when no MAC is bound yet
+      // Auto-lock the TRUE FIRST (oldest) PPPoE MAC into radcheck (Calling-Station-Id) when no MAC is bound yet
       if (!boundMac) {
-        const firstRadAcctMac = (Array.isArray(radAcct) ? radAcct : [])
+        const oldestFirstRadAcct = [...(Array.isArray(radAcct) ? radAcct : [])].sort((a, b) => {
+          const aTime = getSessionStartMs(a) || Number.MAX_SAFE_INTEGER;
+          const bTime = getSessionStartMs(b) || Number.MAX_SAFE_INTEGER;
+          if (aTime !== bTime) return aTime - bTime;
+          return (Number(a?.radacctid ?? a?.id ?? 0) || 0) - (Number(b?.radacctid ?? b?.id ?? 0) || 0);
+        });
+        const oldestFirstPostAuth = [...sortedPostAuth].reverse();
+        const firstRadAcctMac = oldestFirstRadAcct
           .map(s => findMacAddress(s?.callingstationid || s?.callingStationId, eui64ToMac(s?.framedinterfaceid || s?.framedInterfaceId)))
           .find(m => m && m !== 'N/A');
-        const firstPostAuthMac = sortedPostAuth
+        const firstPostAuthMac = oldestFirstPostAuth
+          .filter(p => !p?.reply || String(p.reply).toLowerCase().includes('accept'))
           .map(p => findMacAddress(p?.callingstationid || p?.callingStationId, p?.mac))
           .find(m => m && m !== 'N/A');
         const firstPppMac = firstRadAcctMac || firstPostAuthMac || null;

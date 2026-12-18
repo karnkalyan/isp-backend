@@ -372,6 +372,9 @@ server.listen(PORT, '0.0.0.0', () => {
 
     const { startAutoRadiusPasswordPoller } = require('./services/radiusAutoPassword.service');
     startAutoRadiusPasswordPoller(prisma, 15000);
+
+    const { startAutoRadiusMacBindPoller } = require('./services/radiusAutoMacBind.service');
+    startAutoRadiusMacBindPoller(prisma, 20000);
 });
 
 // Graceful shutdown
