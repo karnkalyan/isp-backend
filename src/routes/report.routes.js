@@ -16,6 +16,7 @@ module.exports = (prisma) => {
     router.get('/drums', auth, canGeneral, reportController.getDrumsReport);
     router.get('/users', auth, canGeneral, reportController.getUsersPerformanceReport);
     router.get('/user-activity', auth, canGeneral, reportController.getUserActivityLogsReport);
+    router.get('/full-settlements', auth, canGeneral, reportController.getFullSettlementsReport);
     router.get('/branches', auth, canGeneral, reportController.getBranchesReport);
     router.get('/leads', auth, canGeneral, reportController.getLeadsReport);
     router.get('/customers', auth, canGeneral, reportController.getCustomersReport);

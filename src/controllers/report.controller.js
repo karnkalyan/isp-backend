@@ -2452,6 +2452,163 @@ async function getUserActivityLogsReport(req, res, next) {
     }
 }
 
+async function getFullSettlementsReport(req, res, next) {
+    try {
+        const { startDate, endDate, branchId, userId, search } = req.query;
+        const prisma = req.prisma;
+        const ispId = req.ispId;
+
+        const orderWhere = {
+            isDeleted: false,
+            paymentId: { contains: '100% Settlement' },
+            customer: { ispId: Number(ispId) }
+        };
+
+        if (startDate || endDate) {
+            orderWhere.updatedAt = {};
+            if (startDate) orderWhere.updatedAt.gte = new Date(`${String(startDate).slice(0, 10)}T00:00:00+05:45`);
+            if (endDate) orderWhere.updatedAt.lte = new Date(`${String(endDate).slice(0, 10)}T23:59:59.999+05:45`);
+        }
+
+        const effectiveBranchId = (branchId && branchId !== 'ALL' && !isNaN(Number(branchId)))
+            ? Number(branchId)
+            : (req.branchId ? Number(req.branchId) : null);
+        if (effectiveBranchId) {
+            orderWhere.customer.OR = [
+                { branchId: effectiveBranchId },
+                { subBranchId: effectiveBranchId }
+            ];
+        }
+
+        const [orders, auditLogs] = await Promise.all([
+            prisma.customerOrderManagement.findMany({
+                where: orderWhere,
+                include: {
+                    items: true,
+                    packagePrice: {
+                        select: {
+                            packageName: true,
+                            packageDuration: true,
+                            packagePlanDetails: { select: { planName: true } }
+                        }
+                    },
+                    customer: {
+                        select: {
+                            id: true,
+                            customerUniqueId: true,
+                            lead: { select: { firstName: true, middleName: true, lastName: true, phoneNumber: true } },
+                            branch: { select: { id: true, name: true, parent: { select: { name: true } } } },
+                            subBranch: { select: { id: true, name: true, parent: { select: { name: true } } } },
+                            connectionUsers: { take: 1, select: { username: true } }
+                        }
+                    }
+                },
+                orderBy: { updatedAt: 'desc' },
+                take: 10000
+            }),
+            prisma.auditLog.findMany({
+                where: { action: 'FIRST_INVOICE_100_PERCENT_SETTLEMENT' },
+                include: {
+                    user: { select: { id: true, name: true, email: true } }
+                },
+                orderBy: { timestamp: 'desc' },
+                take: 10000
+            })
+        ]);
+
+        const auditByOrderId = new Map();
+        for (const log of auditLogs) {
+            try {
+                const parsed = typeof log.details === 'string' ? JSON.parse(log.details) : log.details;
+                const oid = Number(parsed?.orderId);
+                if (oid && !auditByOrderId.has(oid)) {
+                    auditByOrderId.set(oid, {
+                        timestamp: log.timestamp,
+                        userId: log.userId,
+                        userName: log.user?.name || (log.userId ? `User #${log.userId}` : 'System'),
+                        userEmail: log.user?.email || '',
+                        previousTotal: parsed?.previousTotal ?? '',
+                        reason: parsed?.reason || ''
+                    });
+                }
+            } catch (_) {}
+        }
+
+        const filterUserId = userId && userId !== 'ALL' && !isNaN(Number(userId)) ? Number(userId) : null;
+        const searchLower = String(search || '').trim().toLowerCase();
+        const isSuperAdmin = Boolean(req.isSystemAdmin || req.user?.isSuperAdmin || String(req.user?.role?.name || '').toLowerCase().includes('super'));
+
+        const reportData = orders
+            .map(o => {
+                const audit = auditByOrderId.get(o.id) || null;
+                if (filterUserId && audit?.userId !== filterUserId) return null;
+
+                const l = o.customer?.lead;
+                const customerName = [l?.firstName, l?.middleName, l?.lastName].filter(Boolean).join(' ') || `Customer #${o.customerId}`;
+                const username = o.customer?.connectionUsers?.[0]?.username || o.customer?.customerUniqueId || '';
+                const branchObj = o.customer?.subBranch || o.customer?.branch;
+                const orgName = branchObj?.parent?.name || o.customer?.branch?.name || 'Head Office';
+                const branchName = branchObj?.name || 'Head Office';
+                const pkgLabel = [
+                    o.packagePrice?.packagePlanDetails?.planName || o.packagePrice?.packageName || '',
+                    o.packagePrice?.packageDuration || ''
+                ].filter(Boolean).join(' - ');
+                const itemsSummary = (o.items || []).map(it => it.itemName).filter(Boolean).join(', ');
+                const settledAt = audit?.timestamp || o.updatedAt || o.orderDate;
+
+                const row = {
+                    settledAt: settledAt ? new Date(settledAt).toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }) : '',
+                    invoiceNumber: o.invoiceId || `INV-${o.id}`,
+                    orderId: o.id,
+                    customerName,
+                    customerUniqueId: o.customer?.customerUniqueId || String(o.customerId),
+                    username,
+                    ...(isSuperAdmin ? { phone: l?.phoneNumber || '' } : {}),
+                    organization: orgName,
+                    branch: branchName,
+                    packageName: pkgLabel,
+                    previousAmount: audit?.previousTotal !== '' && audit?.previousTotal !== undefined ? Number(audit.previousTotal) : '',
+                    settledAmount: Number(o.totalAmount || 0),
+                    items: itemsSummary,
+                    reason: audit?.reason || '',
+                    settledBy: audit?.userName || 'N/A',
+                    settledByEmail: audit?.userEmail || '',
+                    accountingSync: 'Not Sent (100% Settlement)'
+                };
+
+                if (searchLower) {
+                    const hay = `${row.invoiceNumber} ${row.orderId} ${row.customerName} ${row.username} ${row.branch} ${row.reason} ${row.settledBy} ${row.items}`.toLowerCase();
+                    if (!hay.includes(searchLower)) return null;
+                }
+                return row;
+            })
+            .filter(Boolean);
+
+        const headers = [
+            { label: 'Settled Date & Time', key: 'settledAt', width: 22 },
+            { label: 'Invoice #', key: 'invoiceNumber', width: 16 },
+            { label: 'Order ID', key: 'orderId', width: 10 },
+            { label: 'Customer Name', key: 'customerName', width: 24 },
+            { label: 'Customer ID', key: 'customerUniqueId', width: 18 },
+            { label: 'Username', key: 'username', width: 18 },
+            ...(isSuperAdmin ? [{ label: 'Phone', key: 'phone', width: 15 }] : []),
+            { label: 'Organization', key: 'organization', width: 20 },
+            { label: 'Branch', key: 'branch', width: 20 },
+            { label: 'Package', key: 'packageName', width: 24 },
+            { label: 'Previous Amount (NPR)', key: 'previousAmount', width: 20 },
+            { label: 'Settled Amount (NPR)', key: 'settledAmount', width: 18 },
+            { label: 'Invoice Items', key: 'items', width: 42 },
+            { label: 'Reason / Note', key: 'reason', width: 38 },
+            { label: 'Settled By', key: 'settledBy', width: 20 },
+            { label: 'Accounting Sync', key: 'accountingSync', width: 24 }
+        ];
+
+        return exportRows(req, res, `100% First-Invoice Settlement Report (Total: ${reportData.length})`, 'full_settlements_report', reportData, headers);
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     getTasksReport,
     getTicketsReport,
@@ -2459,6 +2616,7 @@ module.exports = {
     getDrumsReport,
     getUsersPerformanceReport,
     getUserActivityLogsReport,
+    getFullSettlementsReport,
     getBranchesReport,
     getOverviewReport,
     getLeadsReport,
