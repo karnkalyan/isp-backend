@@ -392,6 +392,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'finance_discount_up_to_80', menuName: 'special_finance', legacy: [] },
   { name: 'finance_discount_up_to_90', menuName: 'special_finance', legacy: [] },
   { name: 'finance_discount_100_no_invoice', menuName: 'special_finance', legacy: [] },
+  { name: 'finance_first_invoice_full_settlement', menuName: 'special_finance', legacy: [] },
   { name: 'finance_disable_remove_invoice_rows', menuName: 'special_finance', legacy: [] },
   { name: 'finance_adjust_amount', menuName: 'special_finance', legacy: ['billing_update'] },
   { name: 'finance_approve_for_gateway', menuName: 'special_finance', legacy: ['billing_update'] },

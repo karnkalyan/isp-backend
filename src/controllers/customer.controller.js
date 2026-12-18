@@ -1196,9 +1196,14 @@ async function createCustomer(req, res, next) {
             const parsed = parseFloat(req.body.dropWireMeters);
             return !isNaN(parsed) && parsed > 0 ? parsed : null;
           }
-          const dwSum = parsedDevices
-            .filter(d => String(d.deviceType || d.type || '').toUpperCase() === 'DROPWIRE')
-            .reduce((sum, d) => sum + (Number(d.quantity) > 0 ? Number(d.quantity) : 0), 0);
+          const dwDevices = parsedDevices.filter(d => String(d.deviceType || d.type || '').toUpperCase() === 'DROPWIRE');
+          const dwSum = dwDevices.reduce((sum, d) => {
+            const q = Number(d.quantity || 0);
+            if (q > 1) return sum + q;
+            const m = String(d.accountingItemName || d.model || '').match(/(\d+(?:\.\d+)?)\s*(?:m|mtr|meter|meters)\b/i);
+            const fromName = m ? parseFloat(m[1]) : 0;
+            return sum + (fromName > 0 ? fromName : (q > 0 ? q : 0));
+          }, 0);
           return dwSum > 0 ? dwSum : null;
         })(),
         isDeleted: false,
@@ -1667,7 +1672,16 @@ async function createCustomer(req, res, next) {
         const { isDropWireCharge } = require('../utils/dropWireHelper');
         const initialTotal = Number(subscribedPackage.initialTotalWithTax ?? subscribedPackage.price ?? 0);
         const basePkgPrice = Number(subscribedPackage.price || 0);
-        const dropWireUsed = req.body.dropWireMeters ? Math.max(0, parseFloat(req.body.dropWireMeters) || 0) : 0;
+        const dropWireUsed = (() => {
+          if (req.body.dropWireMeters !== undefined && req.body.dropWireMeters !== '' && req.body.dropWireMeters !== null) {
+            const parsed = parseFloat(req.body.dropWireMeters);
+            if (!isNaN(parsed) && parsed > 0) return parsed;
+          }
+          if (createdCustomer?.dropWireMeters && Number(createdCustomer.dropWireMeters) > 0) {
+            return Number(createdCustomer.dropWireMeters);
+          }
+          return 0;
+        })();
         const tscSetting = await tx.iSPSettings.findFirst({
           where: { ispId: req.ispId ? Number(req.ispId) : undefined, key: 'tscPercentage' },
           select: { value: true }

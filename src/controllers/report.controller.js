@@ -2321,12 +2321,144 @@ async function getInvoicesReport(req, res, next) {
     }
 }
 
+async function getUserActivityLogsReport(req, res, next) {
+    try {
+        const { startDate, endDate, userId, branchId, action, search } = req.query;
+        const prisma = req.prisma;
+        const ispId = req.ispId;
+
+        const where = {};
+        if (startDate || endDate) {
+            where.timestamp = {};
+            if (startDate) where.timestamp.gte = new Date(`${String(startDate).slice(0, 10)}T00:00:00+05:45`);
+            if (endDate) where.timestamp.lte = new Date(`${String(endDate).slice(0, 10)}T23:59:59.999+05:45`);
+        }
+
+        if (userId && userId !== 'ALL' && !isNaN(Number(userId))) {
+            where.userId = Number(userId);
+        }
+
+        if (action && action !== 'ALL') {
+            where.action = { contains: String(action).trim() };
+        }
+
+        const userFilter = {};
+        if (ispId) userFilter.ispId = Number(ispId);
+        if (branchId && branchId !== 'ALL' && !isNaN(Number(branchId))) {
+            userFilter.branchId = Number(branchId);
+        } else if (req.branchId) {
+            userFilter.branchId = Number(req.branchId);
+        }
+        if (Object.keys(userFilter).length > 0) {
+            where.user = userFilter;
+        }
+
+        const logs = await prisma.auditLog.findMany({
+            where,
+            include: {
+                user: {
+                    select: {
+                        id: true,
+                        name: true,
+                        email: true,
+                        role: { select: { name: true } },
+                        branch: { select: { name: true } }
+                    }
+                }
+            },
+            orderBy: { timestamp: 'desc' },
+            take: 10000
+        });
+
+        const classifyCategory = (act) => {
+            const u = String(act || '').toUpperCase();
+            if (/RENEW|EXTEND|GRACE|PAUSE|SUBSCRIPTION/.test(u)) return 'Renewal / Subscription';
+            if (/PAY|INVOICE|ORDER|BILL|SETTLEMENT|DISCOUNT|CREDIT|WALLET|TOPUP|ADJUST|CANCEL/.test(u)) return 'Billing / Recharge';
+            if (/CUSTOMER|LEAD|DROP_WIRE|RADIUS|PPP|MAC/.test(u)) return 'Customer / Service';
+            if (/TICKET/.test(u)) return 'Support Ticket';
+            if (/TASK/.test(u)) return 'Field Task';
+            if (/INVENTORY|DRUM|STOCK|DEVICE/.test(u)) return 'Inventory';
+            if (/LOGIN|LOGOUT|AUTH|PASSWORD/.test(u)) return 'Auth';
+            if (/SETTING|ROLE|USER|BRANCH|PERMISSION/.test(u)) return 'Admin / Settings';
+            return 'Other';
+        };
+
+        const parseDetails = (raw) => {
+            if (!raw) return { obj: null, summary: '' };
+            if (typeof raw === 'object') return { obj: raw, summary: JSON.stringify(raw) };
+            try {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') {
+                    const parts = [];
+                    if (parsed.invoiceId) parts.push(`Invoice: ${parsed.invoiceId}`);
+                    if (parsed.orderId) parts.push(`Order #${parsed.orderId}`);
+                    if (parsed.customerId) parts.push(`Customer #${parsed.customerId}`);
+                    if (parsed.username) parts.push(`User: ${parsed.username}`);
+                    if (parsed.amount !== undefined) parts.push(`Amt: NPR ${parsed.amount}`);
+                    else if (parsed.totalAmount !== undefined) parts.push(`Amt: NPR ${parsed.totalAmount}`);
+                    else if (parsed.previousTotal !== undefined) parts.push(`Prev Amt: NPR ${parsed.previousTotal}`);
+                    if (parsed.paymentMethod || parsed.paymentMode) parts.push(`Mode: ${parsed.paymentMethod || parsed.paymentMode}`);
+                    if (parsed.reason) parts.push(`Reason: ${parsed.reason}`);
+                    else if (parsed.note) parts.push(`Note: ${parsed.note}`);
+                    return { obj: parsed, summary: parts.length ? parts.join(' | ') : String(raw).slice(0, 220) };
+                }
+            } catch (_) {}
+            return { obj: null, summary: String(raw).slice(0, 220) };
+        };
+
+        const searchLower = String(search || '').trim().toLowerCase();
+
+        const reportData = logs
+            .map(l => {
+                const { obj, summary } = parseDetails(l.details);
+                const target = obj?.invoiceId || (obj?.orderId ? `Order #${obj.orderId}` : (obj?.username || (obj?.customerId ? `Customer #${obj.customerId}` : '')));
+                const amt = obj?.amount ?? obj?.totalAmount ?? obj?.paidAmount ?? obj?.previousTotal ?? '';
+                return {
+                    timestamp: l.timestamp ? new Date(l.timestamp).toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }) : '',
+                    userName: l.user?.name || (l.userId ? `User #${l.userId}` : 'System'),
+                    userEmail: l.user?.email || '',
+                    role: l.user?.role?.name || '',
+                    branch: l.user?.branch?.name || 'Head Office',
+                    category: classifyCategory(l.action),
+                    action: String(l.action || '').replace(/_/g, ' '),
+                    target: String(target || ''),
+                    amount: amt !== '' && amt !== null && amt !== undefined ? String(amt) : '',
+                    details: summary,
+                    ip: l.ip || ''
+                };
+            })
+            .filter(r => {
+                if (!searchLower) return true;
+                return `${r.userName} ${r.userEmail} ${r.branch} ${r.category} ${r.action} ${r.target} ${r.details}`.toLowerCase().includes(searchLower);
+            });
+
+        const headers = [
+            { label: 'Date & Time', key: 'timestamp', width: 22 },
+            { label: 'User Name', key: 'userName', width: 22 },
+            { label: 'Email', key: 'userEmail', width: 26 },
+            { label: 'Role', key: 'role', width: 18 },
+            { label: 'Branch', key: 'branch', width: 20 },
+            { label: 'Category', key: 'category', width: 20 },
+            { label: 'Action', key: 'action', width: 28 },
+            { label: 'Target / Ref', key: 'target', width: 18 },
+            { label: 'Amount (NPR)', key: 'amount', width: 14 },
+            { label: 'Details', key: 'details', width: 45 },
+            { label: 'IP Address', key: 'ip', width: 16 }
+        ];
+
+        return exportRows(req, res, 'User Activity Logs Report', 'user_activity_logs', reportData, headers);
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     getTasksReport,
     getTicketsReport,
     getInventoryReport,
     getDrumsReport,
     getUsersPerformanceReport,
+    getUserActivityLogsReport,
     getBranchesReport,
     getOverviewReport,
     getLeadsReport,

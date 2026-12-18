@@ -1002,18 +1002,39 @@ async function updateCustomerDropWire(req, res, next) {
                     );
 
                 const effectiveMeters = Number(cleanMeters || 0);
+                const dwDevice = await tx.customerDevice.findFirst({
+                    where: { customerId: customer.id, deviceType: 'DROPWIRE' },
+                    orderBy: { id: 'desc' },
+                    select: { accountingItemName: true, model: true }
+                }).catch(() => null);
+                const selectedDwName = String(dwDevice?.accountingItemName || dwDevice?.model || '').trim();
+                const resolveDwBaseLabel = (existingItem, defaultChargeName) => {
+                    const existingClean = existingItem?.itemName
+                        ? String(existingItem.itemName).replace(/\s*\(\s*\d+(?:\.\d+)?\s*m\s*x\s*[^)]+\)\s*$/i, '').trim()
+                        : '';
+                    if (existingClean && existingClean.includes(' - ')) {
+                        return existingClean;
+                    }
+                    const base = String(defaultChargeName || 'Drop Wire').trim();
+                    if (selectedDwName && selectedDwName.toLowerCase() !== base.toLowerCase()) {
+                        return `${base} - ${selectedDwName}`;
+                    }
+                    return existingClean || base;
+                };
 
                 if ((nonTaxItems.length === 0 || isLegacySinglePackageRow) && linkedCharges.length > 0) {
+                    const prevDwItem = (targetOrder.items || []).find(it => isDropWireCharge(it));
                     await tx.orderDetail.deleteMany({ where: { orderId: targetOrder.id } });
                     for (const c of linkedCharges) {
                         const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
                         const isDw = isDropWireCharge(c);
                         const qty = isDw && effectiveMeters > 0 ? effectiveMeters : 1;
                         const lineTotal = Math.round(unitRate * qty * 100) / 100;
+                        const dwBase = isDw ? resolveDwBaseLabel(prevDwItem, c.name) : (c.name || 'One-Time Charge');
                         await tx.orderDetail.create({
                             data: {
                                 orderId: targetOrder.id,
-                                itemName: isDw && effectiveMeters > 0 ? `${c.name} (${effectiveMeters}m x ${unitRate})` : (c.name || 'One-Time Charge'),
+                                itemName: isDw && effectiveMeters > 0 ? `${dwBase} (${effectiveMeters}m x ${unitRate})` : dwBase,
                                 referenceId: c.referenceId || null,
                                 itemPrice: lineTotal
                             }
@@ -1029,9 +1050,10 @@ async function updateCustomerDropWire(req, res, next) {
                         if (unitRate > 0) {
                             const qty = effectiveMeters > 0 ? effectiveMeters : 1;
                             const expectedPrice = Math.round(unitRate * qty * 100) / 100;
+                            const dwBase = resolveDwBaseLabel(existingDwItem, dwCharge.name);
                             const expectedLabel = effectiveMeters > 0
-                                ? `${dwCharge.name || 'Drop Wire'} (${effectiveMeters}m x ${unitRate})`
-                                : (dwCharge.name || 'Drop Wire');
+                                ? `${dwBase} (${effectiveMeters}m x ${unitRate})`
+                                : dwBase;
                             if (existingDwItem) {
                                 await tx.orderDetail.update({
                                     where: { id: existingDwItem.id },
@@ -2546,6 +2568,139 @@ async function syncOrderBilling(req, res, next) {
             message: 'Customer status, package, expiration date, and FreeRADIUS synced successfully',
             order: syncRes.order,
             subscription: syncRes.subscription
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * 100% Settlement for First Invoice Only (sets all items & total to 0, activates subscription,
+ * requires mandatory note, and explicitly does NOT send invoice to Accounting).
+ * Default allowed for Admin/SuperAdmin; assignable via special permission `finance_first_invoice_full_settlement`.
+ */
+async function fullSettleFirstInvoice(req, res, next) {
+    const prisma = req.prisma;
+    const orderId = Number(req.params.orderId || req.body.orderId);
+    const reason = String(req.body.reason || req.body.note || '').trim();
+
+    if (isNaN(orderId)) {
+        return res.status(400).json({ error: 'Invalid orderId' });
+    }
+    if (reason.length < 3) {
+        return res.status(400).json({ error: 'A mandatory reason/note (at least 3 characters) is required for 100% settlement.' });
+    }
+
+    try {
+        const order = await prisma.customerOrderManagement.findFirst({
+            where: { id: orderId, isDeleted: false, customer: { ispId: Number(req.ispId) } },
+            include: {
+                items: true,
+                customer: {
+                    include: {
+                        branch: true,
+                        subBranch: true,
+                        lead: { select: { firstName: true, middleName: true, lastName: true } }
+                    }
+                }
+            }
+        });
+
+        if (!order) {
+            return res.status(404).json({ error: 'Invoice / order not found' });
+        }
+        if (order.isPaid) {
+            return res.status(400).json({ error: 'This invoice is already paid.' });
+        }
+        if (order.isActive === false) {
+            return res.status(400).json({ error: 'Cannot settle a cancelled or inactive invoice.' });
+        }
+
+        // Verify this is the customer's FIRST active non-deleted invoice (not a renewal)
+        const earlierOrder = await prisma.customerOrderManagement.findFirst({
+            where: {
+                customerId: order.customerId,
+                isDeleted: false,
+                isActive: true,
+                id: { lt: order.id }
+            },
+            select: { id: true }
+        });
+        if (earlierOrder) {
+            return res.status(400).json({
+                error: '100% Settlement is only allowed on the customer\'s first invoice (not on renewal invoices).'
+            });
+        }
+
+        const previousTotal = Number(order.totalAmount || 0);
+        const actorLabel = req.user?.name || req.user?.email || `User #${req.user?.id || 'system'}`;
+
+        const settledOrder = await prisma.$transaction(async (tx) => {
+            // Set all items to 0 (and remove Taxes & VAT line)
+            for (const item of (order.items || [])) {
+                if (isTaxLineItem(item.itemName)) {
+                    await tx.orderDetail.delete({ where: { id: item.id } });
+                } else {
+                    await tx.orderDetail.update({
+                        where: { id: item.id },
+                        data: { itemPrice: 0 }
+                    });
+                }
+            }
+
+            const updated = await tx.customerOrderManagement.update({
+                where: { id: order.id },
+                data: {
+                    totalAmount: 0,
+                    isPaid: true,
+                    paymentId: '100% Settlement (No Accounting)',
+                    accountingSyncError: 'Skipped: 100% First-Invoice Settlement (No Accounting Sync)'
+                },
+                include: { items: true }
+            });
+
+            if (tx.customerNote) {
+                await tx.customerNote.create({
+                    data: {
+                        customerId: order.customerId,
+                        ispId: Number(req.ispId),
+                        createdById: req.user?.id ? Number(req.user.id) : null,
+                        content: `[100% First-Invoice Settlement] Invoice #${order.invoiceId || order.id} settled to NPR 0 (Previous Total: NPR ${previousTotal.toLocaleString()}). Not sent to Accounting. Reason: ${reason} — Settled by: ${actorLabel}`
+                    }
+                }).catch(() => {});
+            }
+
+            await logAudit(tx, req.user?.id, 'FIRST_INVOICE_100_PERCENT_SETTLEMENT', {
+                orderId: order.id,
+                invoiceId: order.invoiceId || `INV-${order.id}`,
+                customerId: order.customerId,
+                previousTotal,
+                settledTotal: 0,
+                reason,
+                sentToAccounting: false
+            }, req);
+
+            return updated;
+        });
+
+        // Activate customer subscription & sync RADIUS (explicitly NO accounting sync!)
+        let activationResult = null;
+        try {
+            activationResult = await activateAndSyncPaidOrderBilling(prisma, {
+                ispId: req.ispId,
+                orderId: order.id,
+                contextLabel: 'first invoice 100% settlement'
+            });
+        } catch (actErr) {
+            console.warn('[100% SETTLEMENT] Activation/RADIUS sync warning:', actErr?.message);
+        }
+
+        return res.json({
+            success: true,
+            message: 'First invoice settled to NPR 0 (100% Settlement) and customer activated. Not sent to Accounting.',
+            order: settledOrder,
+            activation: activationResult,
+            sentToAccounting: false
         });
     } catch (err) {
         next(err);
@@ -4410,6 +4565,7 @@ module.exports = {
     getCancelInvoicePreview,
     updateOrderDates,
     applyDiscount,
+    fullSettleFirstInvoice,
     payOrder,
     syncOrderBilling,
     renewSubscription,

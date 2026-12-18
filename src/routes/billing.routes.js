@@ -13,6 +13,7 @@ const {
     getCancelInvoicePreview,
     updateOrderDates,
     applyDiscount,
+    fullSettleFirstInvoice,
     payOrder,
     syncOrderBilling,
     renewSubscription,
@@ -60,6 +61,7 @@ module.exports = (prisma) => {
     router.post('/customers/:customerId/drop-wire', checkAnyPermission(['billing_update', 'finance_adjust_amount', 'customer_update', 'customer_edit_profile']), updateCustomerDropWire);
     router.post('/adjustments/discount', checkAnyPermission(['finance_enable_discount_in_invoice', 'finance_discount_up_to_50', 'finance_discount_up_to_60', 'finance_discount_up_to_70', 'finance_discount_up_to_80', 'finance_discount_up_to_90', 'finance_discount_100_no_invoice']), applyDiscount);
     router.post('/invoices/discount', checkAnyPermission(['finance_enable_discount_in_invoice', 'finance_discount_up_to_50', 'finance_discount_up_to_60', 'finance_discount_up_to_70', 'finance_discount_up_to_80', 'finance_discount_up_to_90', 'finance_discount_100_no_invoice']), applyDiscount);
+    router.post('/orders/:orderId/full-settlement', checkPermission('finance_first_invoice_full_settlement'), fullSettleFirstInvoice);
     router.post('/pay', checkPermission('billing_update'), payOrder);
     router.post('/pay-order/:orderId', checkPermission('billing_update'), payOrder);
     router.get('/orders/:orderId/cancel-preview', checkAnyPermission(['billing_update', 'finance_cancel_invoice', 'sub_revert_cancel_invoice']), getCancelInvoicePreview);
