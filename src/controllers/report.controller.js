@@ -164,94 +164,110 @@ function withIspRows(reportData, headers, isp) {
 }
 
 function sendPDFResponse(res, title, data, headers, isp) {
-    const doc = new PDFDocument({ margin: 30, size: 'A4', layout: 'landscape' });
-    
+    const margin = 24;
+    const doc = new PDFDocument({ margin, size: 'A4', layout: 'landscape' });
+
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${title.toLowerCase().replace(/\s+/g, '_')}_report.pdf"`);
-    
+    res.setHeader('Content-Disposition', `attachment; filename="${title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_report.pdf"`);
+
     doc.pipe(res);
+
+    const pageWidth = doc.page.width;   // ~841.89
+    const pageHeight = doc.page.height; // ~595.28
+    const tableWidth = pageWidth - margin * 2;
+    const pageBottomY = pageHeight - margin - 10;
 
     // Document Header
     if (isp) {
-        doc.fontSize(15).font('Helvetica-Bold').text(isp.companyName || isp.name || 'ISP', { align: 'center' });
-        doc.fontSize(9).font('Helvetica').text(
-            [isp.address, isp.phoneNumber ? `Tel: ${isp.phoneNumber}` : null, isp.masterEmail ? `Email: ${isp.masterEmail}` : null, isp.panNo ? `PAN: ${isp.panNo}` : null].filter(Boolean).join('  '),
-            { align: 'center' }
-        );
-        doc.moveDown(0.6);
-    }
-    doc.fontSize(20).text(title, { align: 'center' });
-    doc.fontSize(10).text(`Generated on: ${new Date().toLocaleString()}`, { align: 'center' });
-    doc.moveDown(2);
-
-    const keys = Object.keys(headers);
-    const colCount = keys.length;
-    const tableWidth = 780; // A4 landscape width is ~842. Margins 30+30 = 60. Width = 782.
-    const colWidth = tableWidth / colCount;
-
-    // Draw Table Header
-    let startY = doc.y;
-    doc.fontSize(9).font('Helvetica-Bold');
-    
-    keys.forEach((key, i) => {
-        doc.text(headers[key], 30 + i * colWidth, startY, {
-            width: colWidth - 5,
-            lineBreak: true
-        });
-    });
-
-    // Draw header line
-    doc.moveTo(30, startY + 15).lineTo(810, startY + 15).stroke();
-    doc.moveDown(1.5);
-
-    // Draw Rows
-    doc.font('Helvetica').fontSize(8);
-    data.forEach((item, rowIndex) => {
-        if (doc.y > 500) { // page break
-            doc.addPage({ margin: 30, size: 'A4', layout: 'landscape' });
-            if (isp) {
-                doc.fontSize(11).font('Helvetica-Bold').text(isp.companyName || isp.name || 'ISP', { align: 'center' });
-                doc.fontSize(8).font('Helvetica').text(
-                    [isp.address, isp.phoneNumber ? `Tel: ${isp.phoneNumber}` : null, isp.masterEmail ? `Email: ${isp.masterEmail}` : null, isp.panNo ? `PAN: ${isp.panNo}` : null].filter(Boolean).join('  '),
-                    { align: 'center' }
-                );
-                doc.moveDown(0.4);
-            }
-            startY = doc.y;
-            // Redraw Header
-            doc.fontSize(9).font('Helvetica-Bold');
-            keys.forEach((key, i) => {
-                doc.text(headers[key], 30 + i * colWidth, startY, {
-                    width: colWidth - 5,
-                    lineBreak: true
-                });
-            });
-            doc.moveTo(30, startY + 15).lineTo(810, startY + 15).stroke();
-            doc.moveDown(1.5);
-            doc.font('Helvetica').fontSize(8);
+        doc.fillColor('#0f172a').fontSize(14).font('Helvetica-Bold').text(isp.companyName || isp.name || 'ISP', { align: 'center' });
+        const ispSub = [isp.address, isp.phoneNumber ? `Tel: ${isp.phoneNumber}` : null, isp.masterEmail ? `Email: ${isp.masterEmail}` : null, isp.panNo ? `PAN: ${isp.panNo}` : null].filter(Boolean).join('  |  ');
+        if (ispSub) {
+            doc.fillColor('#475569').fontSize(8.5).font('Helvetica').text(ispSub, { align: 'center' });
         }
+        doc.moveDown(0.4);
+    }
+    doc.fillColor('#0f172a').fontSize(16).font('Helvetica-Bold').text(title, { align: 'center' });
+    doc.fillColor('#475569').fontSize(8.5).font('Helvetica').text(`Generated on: ${new Date().toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' })}`, { align: 'center' });
+    doc.moveDown(1);
 
-        const currentY = doc.y;
-        let maxHeight = 10;
+    const keys = Object.keys(headers || {});
+    const colCount = Math.max(1, keys.length);
+    const colWidth = tableWidth / colCount;
+    const cellPadding = colCount >= 13 ? 3 : 5;
+    const cellWidth = Math.max(16, colWidth - cellPadding);
 
+    // Responsive font sizing so wide tables (14-18 columns) stay crisp and readable without overlap
+    const headerFontSize = colCount >= 14 ? 7 : (colCount >= 10 ? 8 : 9);
+    const bodyFontSize = colCount >= 14 ? 6.5 : (colCount >= 10 ? 7.5 : 8);
+
+    const drawTableHeader = (yPos) => {
+        doc.font('Helvetica-Bold').fontSize(headerFontSize);
+        let maxHeaderHeight = headerFontSize + 4;
+        keys.forEach((key) => {
+            const label = String(headers[key] ?? key);
+            const h = doc.heightOfString(label, { width: cellWidth });
+            if (h > maxHeaderHeight) maxHeaderHeight = h;
+        });
+
+        const bandHeight = maxHeaderHeight + 8;
+        doc.save();
+        doc.rect(margin, yPos, tableWidth, bandHeight).fill('#f1f5f9');
+        doc.restore();
+
+        doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(headerFontSize);
         keys.forEach((key, i) => {
-            let val = item[key];
-            if (val === null || val === undefined) val = '';
-            val = String(val);
-
-            // Estimate text height
-            const textHeight = doc.heightOfString(val, { width: colWidth - 5 });
-            if (textHeight > maxHeight) maxHeight = textHeight;
-
-            doc.text(val, 30 + i * colWidth, currentY, {
-                width: colWidth - 5,
+            const label = String(headers[key] ?? key);
+            doc.text(label, margin + i * colWidth + 2, yPos + 4, {
+                width: cellWidth,
                 lineBreak: true
             });
         });
 
-        // Draw row divider
-        doc.moveTo(30, currentY + maxHeight + 2).lineTo(810, currentY + maxHeight + 2).strokeColor('#dddddd').lineWidth(0.5).stroke();
-        doc.y = currentY + maxHeight + 6;
+        const lineY = yPos + bandHeight;
+        doc.save();
+        doc.moveTo(margin, lineY).lineTo(margin + tableWidth, lineY).strokeColor('#334155').lineWidth(0.8).stroke();
+        doc.restore();
+
+        doc.y = lineY + 5;
+    };
+
+    drawTableHeader(doc.y);
+
+    // Draw Rows
+    doc.font('Helvetica').fontSize(bodyFontSize).fillColor('#1e293b');
+    (data || []).forEach((item) => {
+        doc.font('Helvetica').fontSize(bodyFontSize);
+        let maxHeight = bodyFontSize + 4;
+        const values = keys.map((key) => {
+            const val = item && item[key] !== null && item[key] !== undefined ? String(item[key]) : '';
+            const h = doc.heightOfString(val, { width: cellWidth });
+            if (h > maxHeight) maxHeight = h;
+            return val;
+        });
+
+        if (doc.y + maxHeight + 8 > pageBottomY) {
+            doc.addPage({ margin, size: 'A4', layout: 'landscape' });
+            if (isp) {
+                doc.fillColor('#0f172a').fontSize(10).font('Helvetica-Bold').text(`${isp.companyName || isp.name || 'ISP'} — ${title}`, { align: 'center' });
+                doc.moveDown(0.4);
+            }
+            drawTableHeader(doc.y);
+            doc.font('Helvetica').fontSize(bodyFontSize).fillColor('#1e293b');
+        }
+
+        const currentY = doc.y;
+        keys.forEach((key, i) => {
+            doc.text(values[i], margin + i * colWidth + 2, currentY, {
+                width: cellWidth,
+                lineBreak: true
+            });
+        });
+
+        const dividerY = currentY + maxHeight + 3;
+        doc.save();
+        doc.moveTo(margin, dividerY).lineTo(margin + tableWidth, dividerY).strokeColor('#e2e8f0').lineWidth(0.5).stroke();
+        doc.restore();
+        doc.y = dividerY + 4;
     });
 
     doc.end();
