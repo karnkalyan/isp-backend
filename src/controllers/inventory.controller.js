@@ -160,7 +160,7 @@ async function listInventoryItems(req, res, next) {
             if (statusFilter === 'customer_assigned') {
                 where.AND = [
                     ...(where.AND || []),
-                    { OR: [{ customerId: { not: null } }, { status: { in: ['ASSIGNED_TO_CUSTOMER', 'INSTALLED_AT_CUSTOMER'] } }] }
+                    { OR: [{ customerId: { not: null } }, { status: 'ASSIGNED_TO_CUSTOMER' }] }
                 ];
             } else if (statusFilter === 'user_assigned') {
                 where.AND = [
@@ -402,7 +402,10 @@ async function listMyAssignedInventory(req, res, next) {
  */
 async function addInventoryItem(req, res, next) {
     try {
-        const { type, name, serialNumber, model, ponSerialNumber, ponVendorIdIncluded, macAddress, branchId, qty, vendorId } = req.body;
+        const {
+            type, name, serialNumber, model, ponSerialNumber, ponVendorIdIncluded, macAddress, branchId, qty, vendorId,
+            itemGroup, itemCode, accountingItemId, accountingItemKey, accountingProvider, unit, unitSymbol, salesRate, purchaseRate
+        } = req.body;
         const normalizedType = normalizeInventoryType(type) || 'ONT';
         const ispId = req.ispId;
 
@@ -454,6 +457,15 @@ async function addInventoryItem(req, res, next) {
                     status: initialStatus,
                     qty: itemQty,
                     availableQty: itemQty,
+                    ...(itemGroup ? { itemGroup: String(itemGroup) } : {}),
+                    ...(itemCode ? { itemCode: String(itemCode) } : {}),
+                    ...(accountingItemId ? { accountingItemId: String(accountingItemId) } : {}),
+                    ...(accountingItemKey ? { accountingItemKey: String(accountingItemKey) } : {}),
+                    ...(accountingProvider ? { accountingProvider: String(accountingProvider) } : {}),
+                    ...(unit ? { unit: String(unit) } : {}),
+                    ...(unitSymbol ? { unitSymbol: String(unitSymbol) } : {}),
+                    ...(salesRate !== undefined && salesRate !== null && salesRate !== '' ? { salesRate: Number(salesRate) } : {}),
+                    ...(purchaseRate !== undefined && purchaseRate !== null && purchaseRate !== '' ? { purchaseRate: Number(purchaseRate) } : {}),
                     updatedAt: new Date()
                 }
             });

@@ -371,36 +371,44 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     const devices = Array.isArray(order.customer?.devices) ? order.customer.devices : [];
     const cType = String(charge.itemType || '').toUpperCase();
 
-    // Extract selected item if order item was formatted like "Drop Wire - <Selected Item> (25m x 25)" or "Douplex Router - <Selected Item>"
+    // Extract selected item if order item was formatted like "Drop Wire - <Item Name> (25m x 25)" or "ONT - <Item Name> - <SerialNumber>"
     const dashMatch = finalName.match(/^(?:drop\s*wire|ont|douplex\s*router|duplex\s*router|router|set\s*top\s*box|stb)\s*-\s*(.+)$/i);
     if (dashMatch && dashMatch[1]?.trim()) {
-      finalName = cleanAccountingItemLabel(dashMatch[1].trim());
-      hasSelectedInventoryName = true;
+      let extracted = cleanAccountingItemLabel(dashMatch[1].trim());
+      // Strip trailing " - <Device Serial Number>" if it matches one of the customer's devices
+      for (const dev of devices) {
+        const sn = String(dev?.serialNumber || dev?.ponSerial || '').trim();
+        if (sn && extracted.toLowerCase().endsWith(` - ${sn.toLowerCase()}`)) {
+          extracted = extracted.slice(0, -(sn.length + 3)).trim();
+          break;
+        }
+      }
+      if (extracted) {
+        finalName = extracted;
+        hasSelectedInventoryName = true;
+      }
     }
 
-    if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(charge.name || '')) {
+    if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DW') {
       const dwDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
-      if (dwDev?.accountingItemName) {
-        finalName = cleanAccountingItemLabel(dwDev.accountingItemName);
+      const dwName = dwDev?.accountingItemName || dwDev?.model;
+      if (dwName) {
+        finalName = cleanAccountingItemLabel(dwName);
         hasSelectedInventoryName = true;
       }
-    } else if (cType === 'ONT' || /\bont\b/i.test(charge.name || '')) {
-      const ontDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ONT');
-      if (ontDev?.accountingItemName) {
-        finalName = cleanAccountingItemLabel(ontDev.accountingItemName);
-        hasSelectedInventoryName = true;
-      }
-    } else if (cType === 'ROUTER' || /router/i.test(charge.name || '')) {
-      const rDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER')
-        || devices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()));
-      if (rDev?.accountingItemName) {
-        finalName = cleanAccountingItemLabel(rDev.accountingItemName);
+    } else if (cType === 'ONT' || /\bont\b/i.test(charge.name || '') || cType === 'ROUTER' || /router/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DR') {
+      const ontDev = devices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()))
+        || devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
+      const ontName = ontDev?.accountingItemName || ontDev?.model;
+      if (ontName) {
+        finalName = cleanAccountingItemLabel(ontName);
         hasSelectedInventoryName = true;
       }
     } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(charge.name || '')) {
       const stbDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
-      if (stbDev?.accountingItemName) {
-        finalName = cleanAccountingItemLabel(stbDev.accountingItemName);
+      const stbName = stbDev?.accountingItemName || stbDev?.model;
+      if (stbName) {
+        finalName = cleanAccountingItemLabel(stbName);
         hasSelectedInventoryName = true;
       }
     }

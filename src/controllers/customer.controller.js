@@ -1458,6 +1458,15 @@ async function createCustomer(req, res, next) {
               // Admin & Global users (!reqBranchFilter) can provision any available device (stock, branch, or staff-assigned)
 
               inventoryItem = candidateItem;
+              if (candidateItem.name && !device.accountingItemName) {
+                device.accountingItemName = candidateItem.name;
+                if (savedCustomerDevice && !savedCustomerDevice.accountingItemName) {
+                  await tx.customerDevice.update({
+                    where: { id: savedCustomerDevice.id },
+                    data: { accountingItemName: candidateItem.name }
+                  }).catch(() => {});
+                }
+              }
             }
 
             if (inventoryItem) {
@@ -1706,24 +1715,46 @@ async function createCustomer(req, res, next) {
               taxableAmount += lineTotal + lineTsc;
             }
 
-            // Include selected inventory item name in our system invoice item (e.g. "Drop Wire - Cat6 (25m x 25)")
+            // Include selected inventory item name (and device SN for ONT/Router) in our system invoice item
             const cType = String(otc.itemType || '').toUpperCase();
             const baseOtcName = String(otc.name || 'One-Time Charge').trim();
             let matchedDev = null;
+            const isOntOtc = cType === 'ONT' || /\bont\b/i.test(baseOtcName);
+            const isRouterOtc = cType === 'ROUTER' || /router/i.test(baseOtcName);
+            const isStbOtc = cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName);
+
             if (isDropWire || cType === 'DROP_WIRE') {
               matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'DROPWIRE');
-            } else if (cType === 'ONT' || /\bont\b/i.test(baseOtcName)) {
-              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ONT');
-            } else if (cType === 'ROUTER' || /router/i.test(baseOtcName)) {
-              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ROUTER')
-                || parsedDevices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || d.type || '').toUpperCase()));
-            } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName)) {
+            } else if (isOntOtc) {
+              matchedDev = parsedDevices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || d.type || '').toUpperCase()));
+            } else if (isRouterOtc) {
+              matchedDev = parsedDevices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || d.type || '').toUpperCase()))
+                || parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ROUTER');
+            } else if (isStbOtc) {
               matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'STB');
             }
+
             const selectedDevName = String(matchedDev?.accountingItemName || matchedDev?.model || '').trim();
-            const labelWithSelected = selectedDevName && selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()
-              ? `${baseOtcName} - ${selectedDevName}`
-              : baseOtcName;
+            const matchedDevSerial = String(matchedDev?.serialNumber || matchedDev?.ponSerial || '').trim();
+            const matchedDevType = String(matchedDev?.deviceType || matchedDev?.type || '').toUpperCase();
+
+            let labelWithSelected = baseOtcName;
+            if (selectedDevName) {
+              if (isOntOtc || isRouterOtc) {
+                const typePrefix = ['ONT', 'ONU'].includes(matchedDevType) ? 'ONT' : (matchedDevType === 'ROUTER' ? 'Router' : 'ONT');
+                labelWithSelected = matchedDevSerial
+                  ? `${typePrefix} - ${selectedDevName} - ${matchedDevSerial}`
+                  : `${typePrefix} - ${selectedDevName}`;
+              } else if (isDropWire || cType === 'DROP_WIRE') {
+                labelWithSelected = selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()
+                  ? `Drop Wire - ${selectedDevName}`
+                  : baseOtcName;
+              } else if (selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
+                labelWithSelected = matchedDevSerial
+                  ? `${baseOtcName} - ${selectedDevName} - ${matchedDevSerial}`
+                  : `${baseOtcName} - ${selectedDevName}`;
+              }
+            }
 
             initialItems.push({
               itemName: isDropWire && dropWireUsed > 0 ? `${labelWithSelected} (${dropWireUsed}m x ${unitRate})` : labelWithSelected,

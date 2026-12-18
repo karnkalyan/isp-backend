@@ -2245,6 +2245,8 @@ enum InventoryLog_fromStatus {
   ASSIGNED_TO_ROLE
   RETURNED
   FAULTY
+  DAMAGED
+  REFURBISHED
   SCRAPPED
 }
 
@@ -2264,6 +2266,8 @@ enum InventoryLog_toStatus {
   ASSIGNED_TO_ROLE
   RETURNED
   FAULTY
+  DAMAGED
+  REFURBISHED
   SCRAPPED
 }
 
@@ -2316,6 +2320,8 @@ enum InventoryItem_status {
   ASSIGNED_TO_ROLE
   RETURNED
   FAULTY
+  DAMAGED
+  REFURBISHED
   SCRAPPED
 }
 

@@ -307,6 +307,18 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log(`CORS Client Origin: ${process.env.CLIENT_ORIGIN}`);
 
     // Seed default message templates for all ISPs
+    // Ensure MySQL inventory status ENUM columns include DAMAGED and REFURBISHED
+    (async () => {
+        try {
+            const enumVals = "'IN_STOCK','ASSIGNED_TO_BRANCH','ASSIGNED_TO_USER','ASSIGNED_TO_CUSTOMER','ASSIGNED_TO_ROLE','RETURNED','FAULTY','DAMAGED','REFURBISHED','SCRAPPED'";
+            await prisma.$executeRawUnsafe(`ALTER TABLE inventoryitem MODIFY COLUMN status ENUM(${enumVals}) NOT NULL DEFAULT 'IN_STOCK'`);
+            await prisma.$executeRawUnsafe(`ALTER TABLE inventorylog MODIFY COLUMN fromStatus ENUM(${enumVals}) NULL`);
+            await prisma.$executeRawUnsafe(`ALTER TABLE inventorylog MODIFY COLUMN toStatus ENUM(${enumVals}) NOT NULL`);
+        } catch (e) {
+            console.warn('[STARTUP] Inventory status ENUM sync skipped/warning:', e.message);
+        }
+    })();
+
     prisma.iSP.findMany({ select: { id: true } })
         .then(async (isps) => {
             const { seedDefaultTemplates } = require('./utils/templateHelper');
