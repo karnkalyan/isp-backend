@@ -358,6 +358,37 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     }
   }
 
+  // Preload linked InventoryItem names so devices without accountingItemName still resolve to their exact inventory item name (e.g. "XPON wifi 6")
+  const orderDevices = Array.isArray(order.customer?.devices) ? order.customer.devices : [];
+  const invIdsToLookup = [...new Set(orderDevices.map(d => Number(d?.inventoryItemId)).filter(id => Number.isFinite(id) && id > 0))];
+  const invNameById = new Map();
+  if (invIdsToLookup.length > 0 && prisma?.inventoryItem?.findMany) {
+    const invRows = await prisma.inventoryItem.findMany({
+      where: { id: { in: invIdsToLookup } },
+      select: { id: true, name: true }
+    }).catch(() => []);
+    for (const r of invRows) {
+      if (r?.id && r?.name) invNameById.set(Number(r.id), String(r.name).trim());
+    }
+  }
+  const resolveDeviceAccountingName = (dev) => {
+    if (!dev) return null;
+    const candidates = [
+      dev.accountingItemName,
+      dev.inventoryItemId ? invNameById.get(Number(dev.inventoryItemId)) : null,
+      dev.brand,
+      dev.model
+    ].map(v => cleanAccountingItemLabel(v || '')).filter(Boolean);
+    if (candidates.length === 0) return null;
+    if (Array.isArray(nepurixItems) && nepurixItems.length > 0) {
+      const exactNepurix = candidates.find(c =>
+        nepurixItems.some(ni => String(ni.Name || '').toUpperCase().trim() === c.toUpperCase().trim())
+      );
+      if (exactNepurix) return exactNepurix;
+    }
+    return candidates[0];
+  };
+
   let itemsToUse = charges.map(charge => {
     const cleanChargeName = (charge.name || '').split(' (')[0].trim().toUpperCase();
     const customVal = charge._fromOrderItem
@@ -368,7 +399,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
 
     let finalName = cleanAccountingItemLabel(charge.name || 'Package Item') || 'Package Item';
     let hasSelectedInventoryName = false;
-    const devices = Array.isArray(order.customer?.devices) ? order.customer.devices : [];
+    const devices = orderDevices;
     const cType = String(charge.itemType || '').toUpperCase();
 
     // Extract selected item if order item was formatted like "Drop Wire - <Item Name> (25m x 25)" or "ONT - <Item Name> - <SerialNumber>"
@@ -391,7 +422,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
 
     if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DW') {
       const dwDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
-      const dwName = dwDev?.accountingItemName || dwDev?.model;
+      const dwName = resolveDeviceAccountingName(dwDev);
       if (dwName) {
         finalName = cleanAccountingItemLabel(dwName);
         hasSelectedInventoryName = true;
@@ -399,14 +430,14 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     } else if (cType === 'ONT' || /\bont\b/i.test(charge.name || '') || cType === 'ROUTER' || /router/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DR') {
       const ontDev = devices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()))
         || devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
-      const ontName = ontDev?.accountingItemName || ontDev?.model;
+      const ontName = resolveDeviceAccountingName(ontDev);
       if (ontName) {
         finalName = cleanAccountingItemLabel(ontName);
         hasSelectedInventoryName = true;
       }
     } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(charge.name || '')) {
       const stbDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
-      const stbName = stbDev?.accountingItemName || stbDev?.model;
+      const stbName = resolveDeviceAccountingName(stbDev);
       if (stbName) {
         finalName = cleanAccountingItemLabel(stbName);
         hasSelectedInventoryName = true;
