@@ -1269,9 +1269,16 @@ async function syncItemsFromAccounting(req, res, next) {
 
                 const existing = orConds.length > 0
                     ? await req.prisma.inventoryItem.findFirst({
-                        where: { ispId: req.ispId, OR: orConds }
+                        where: { ispId: req.ispId, customerId: null, status: { not: 'ASSIGNED_TO_CUSTOMER' }, OR: orConds }
                     })
                     : null;
+
+                const anyExisting = existing || (orConds.length > 0
+                    ? await req.prisma.inventoryItem.findFirst({
+                        where: { ispId: req.ispId, OR: orConds },
+                        select: { id: true }
+                    })
+                    : null);
 
                 const metadataPayload = {
                     name: itemName,
@@ -1292,12 +1299,13 @@ async function syncItemsFromAccounting(req, res, next) {
                 };
 
                 if (existing) {
+                    // Only update unassigned stock/catalog rows; never overwrite customer-assigned device records
                     await req.prisma.inventoryItem.update({
                         where: { id: existing.id },
                         data: metadataPayload
                     });
                     updatedCount++;
-                } else {
+                } else if (!anyExisting) {
                     await req.prisma.inventoryItem.create({
                         data: {
                             ...metadataPayload,
