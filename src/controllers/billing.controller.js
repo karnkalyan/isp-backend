@@ -3402,7 +3402,7 @@ async function listInvoices(req, res, next) {
     const prisma = req.prisma;
     try {
         const branchFilter = await getBranchFilter(req);
-        const { search, status, startDate, endDate, page = 1, limit = 10 } = req.query;
+        const { search, status, accountingStatus, startDate, endDate, page = 1, limit = 10 } = req.query;
         const parsedLimit = Math.min(Math.max(Number(limit) || 10, 1), 5000);
         const skip = (Math.max(Number(page) || 1, 1) - 1) * parsedLimit;
 
@@ -3457,6 +3457,28 @@ async function listInvoices(req, res, next) {
             andConditions.push({ OR: [{ paymentId: null }, { paymentId: { not: 'CREDIT' } }] });
         } else if (status === 'cancelled') {
             andConditions.push({ OR: [{ isActive: false }, { paymentId: 'CANCELLED' }] });
+        }
+
+        const acctFilter = String(accountingStatus || '').trim().toLowerCase();
+        if (acctFilter === 'failed') {
+            andConditions.push(
+                { isActive: true },
+                { OR: [{ accountingInvoiceId: null }, { accountingInvoiceId: '' }] },
+                { accountingSyncError: { not: null } },
+                { NOT: { accountingSyncError: '' } }
+            );
+        } else if (acctFilter === 'not_synced') {
+            andConditions.push(
+                { isActive: true },
+                { isPaid: true },
+                { totalAmount: { gt: 0 } },
+                { OR: [{ accountingInvoiceId: null }, { accountingInvoiceId: '' }] }
+            );
+        } else if (acctFilter === 'synced') {
+            andConditions.push(
+                { accountingInvoiceId: { not: null } },
+                { NOT: { accountingInvoiceId: '' } }
+            );
         }
 
         if (search && String(search).trim()) {
