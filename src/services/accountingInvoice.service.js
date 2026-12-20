@@ -429,9 +429,13 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
         ? nepurixItems.find(ni => String(ni.Name || '').toUpperCase().trim() === selectedTargetName)
         : null;
 
-      if (!match && !hasSelectedInventoryName) {
+      if (match && match.Name) {
+        finalName = String(match.Name).trim();
+      } else if (!match) {
+        // Fallback to matching Nepurix catalog by code, referenceId (e.g. INT-DW / INT-DR), or base charge name
+        // so inventory variants not registered in Nepurix (e.g. "75M APC/APC", "cdata") still sync cleanly.
         const cleanedChargeName = cleanAccountingItemLabel(charge.name || '').toUpperCase().trim();
-        match = nepurixItems.find(ni => {
+        const fallbackMatch = nepurixItems.find(ni => {
           const niCode = String(ni.Code || '').toUpperCase().trim();
           const niRef = String(ni.ReferenceId || '').toUpperCase().trim();
           const niName = String(ni.Name || '').toUpperCase().trim();
@@ -441,13 +445,20 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
 
           return (chargeCode && niCode === chargeCode) ||
             (chargeRef && niRef === chargeRef) ||
+            (chargeRef && niCode === chargeRef) ||
             (cleanedChargeName && niName === cleanedChargeName);
         });
+        if (fallbackMatch) {
+          match = fallbackMatch;
+          if (hasSelectedInventoryName && fallbackMatch.Name) {
+            console.log(`[ACCOUNTING ITEM] "${finalName}" not found in Nepurix catalog; falling back to "${fallbackMatch.Name}" (${charge.referenceId || charge.name})`);
+            finalName = String(fallbackMatch.Name).trim();
+          }
+        }
       }
 
       if (match) {
-        // Prioritize logical OR combining so demo sandbox mismatch flags do not disable taxes,
-        // while preserving the local/updated item name rather than reverting to stale Nepurix catalog names.
+        // Prioritize logical OR combining so demo sandbox mismatch flags do not disable taxes.
         if (match.IsTaxable !== undefined) finalIsTaxable = match.IsTaxable === true || finalIsTaxable;
         if (match.IsExcisable !== undefined) finalIsTscApplicable = match.IsExcisable === true || finalIsTscApplicable;
         console.log(`[ACCOUNTING ITEM] "${finalName}" Nepurix match: IsTaxable=${match.IsTaxable}, IsExcisable=${match.IsExcisable} => final: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);

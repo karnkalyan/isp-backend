@@ -4146,14 +4146,53 @@ async function getCustomerById(req, res, next) {
           let itemsTsc = 0;
           let taxableAmount = 0;
           const nextDetails = [];
+          const customerDevicesList = Array.isArray(customer.devices) ? customer.devices : [];
           for (const pItem of effectivePackageItems) {
             const amt = Number(pItem.amount || 0);
             const itemTsc = pItem.isTscApplicable === true && amt > 0 ? (amt * tscRateForHeal) / 100 : 0;
             itemsSubtotal += amt;
             itemsTsc += itemTsc;
             if (pItem.isTaxable !== false) taxableAmount += amt + itemTsc;
+
+            const cType = String(pItem.itemType || '').toUpperCase();
+            const baseOtcName = String(pItem.name || 'One-Time Charge').trim();
+            const isDwOtc = cType === 'DROP_WIRE' || /drop\s*wire/i.test(baseOtcName) || String(pItem.referenceId || '').toUpperCase() === 'INT-DW';
+            const isOntOtc = cType === 'ONT' || /\bont\b/i.test(baseOtcName) || String(pItem.referenceId || '').toUpperCase() === 'INT-DR';
+            const isRouterOtc = cType === 'ROUTER' || /router/i.test(baseOtcName);
+            const isStbOtc = cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName);
+
+            let matchedDev = null;
+            if (isDwOtc) {
+              matchedDev = customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
+            } else if (isOntOtc || isRouterOtc) {
+              matchedDev = customerDevicesList.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()))
+                || customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
+            } else if (isStbOtc) {
+              matchedDev = customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
+            }
+
+            const selectedDevName = String(matchedDev?.accountingItemName || [matchedDev?.brand, matchedDev?.model].filter(Boolean).join(' ') || '').trim();
+            const matchedDevSerial = String(matchedDev?.serialNumber || matchedDev?.ponSerial || '').trim();
+            const matchedDevType = String(matchedDev?.deviceType || '').toUpperCase();
+
+            let resolvedItemName = baseOtcName;
+            if (selectedDevName) {
+              if (isOntOtc || isRouterOtc) {
+                const typePrefix = ['ONT', 'ONU'].includes(matchedDevType) ? 'ONT' : (matchedDevType === 'ROUTER' ? 'Router' : 'ONT');
+                resolvedItemName = matchedDevSerial
+                  ? `${typePrefix} - ${selectedDevName} - ${matchedDevSerial}`
+                  : `${typePrefix} - ${selectedDevName}`;
+              } else if (isDwOtc && selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
+                resolvedItemName = `Drop Wire - ${selectedDevName}`;
+              } else if (selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
+                resolvedItemName = matchedDevSerial
+                  ? `${baseOtcName} - ${selectedDevName} - ${matchedDevSerial}`
+                  : `${baseOtcName} - ${selectedDevName}`;
+              }
+            }
+
             nextDetails.push({
-              itemName: pItem.name || 'One-Time Charge',
+              itemName: resolvedItemName,
               referenceId: pItem.referenceId || null,
               itemPrice: amt
             });
