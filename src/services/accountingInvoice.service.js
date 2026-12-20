@@ -462,11 +462,11 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
 
       if (match && match.Name) {
         finalName = String(match.Name).trim();
-      } else if (!match) {
-        // Fallback to matching Nepurix catalog by code, referenceId (e.g. INT-DW / INT-DR), or base charge name
-        // so inventory variants not registered in Nepurix (e.g. "75M APC/APC", "cdata") still sync cleanly.
+      } else if (!match && !hasSelectedInventoryName) {
+        // Only match by code/referenceId/base name for non-inventory package items (Internet, Support, Service Charge, etc.)
+        // Never silently overwrite a user-selected inventory item with a generic fallback item.
         const cleanedChargeName = cleanAccountingItemLabel(charge.name || '').toUpperCase().trim();
-        const fallbackMatch = nepurixItems.find(ni => {
+        match = nepurixItems.find(ni => {
           const niCode = String(ni.Code || '').toUpperCase().trim();
           const niRef = String(ni.ReferenceId || '').toUpperCase().trim();
           const niName = String(ni.Name || '').toUpperCase().trim();
@@ -479,13 +479,6 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
             (chargeRef && niCode === chargeRef) ||
             (cleanedChargeName && niName === cleanedChargeName);
         });
-        if (fallbackMatch) {
-          match = fallbackMatch;
-          if (hasSelectedInventoryName && fallbackMatch.Name) {
-            console.log(`[ACCOUNTING ITEM] "${finalName}" not found in Nepurix catalog; falling back to "${fallbackMatch.Name}" (${charge.referenceId || charge.name})`);
-            finalName = String(fallbackMatch.Name).trim();
-          }
-        }
       }
 
       if (match) {
