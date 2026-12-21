@@ -231,10 +231,38 @@ function normalizeSnmpCurrent(rawVal) {
   return `${ma.toFixed(1)} mA`;
 }
 
-function extractPortFromIfDescr(descr, fallback) {
-  if (!descr) return fallback;
-  const m = String(descr).match(/(\d+\/\d+\/\d+(?::\d+)?)/);
-  return m ? m[1] : String(descr).trim();
+function decodeHuaweiIfIndex(ifIndex) {
+  const idx = Number(ifIndex);
+  if (!Number.isFinite(idx) || idx <= 0) return null;
+  // Standard Huawei MA5600/MA5608T/MA5800 GPON ifIndex: 0xFA000000 | (frame << 19) | (slot << 13) | (port << 8)
+  if (((idx >>> 24) & 0xff) === 0xfa) {
+    const frame = (idx >>> 19) & 0x1f;
+    const slot = (idx >>> 13) & 0x3f;
+    const port = (idx >>> 8) & 0x1f;
+    return `${frame}/${slot}/${port}`;
+  }
+  return null;
+}
+
+function normalizeHuaweiOltRxPower(rawVal) {
+  if (rawVal === undefined || rawVal === null) return null;
+  const n = Number(rawVal);
+  if (!Number.isFinite(n) || Math.abs(n) >= 100000 || n === 32767 || n === -32768) return null;
+  // Huawei .51.1.6 reports (dBm * 100) + 10000 (e.g. 7800 => -22.00 dBm), or signed 0.01 dBm on newer firmware
+  const dbm = n > 2000 && n < 20000 ? Math.round(((n - 10000) / 100) * 100) / 100 : Math.round(n * 0.01 * 100) / 100;
+  if (dbm < -50 || dbm > 20) return null;
+  return dbm;
+}
+
+function extractPortFromIfDescr(descr, fallback, ifIndex = null) {
+  if (descr) {
+    const m = String(descr).match(/(\d+\/\d+\/\d+(?::\d+)?)/);
+    if (m) return m[1];
+  }
+  const decoded = decodeHuaweiIfIndex(ifIndex);
+  if (decoded) return decoded;
+  if (descr && String(descr).trim().length <= 24) return String(descr).trim();
+  return fallback;
 }
 
 function parseSnmpResponse(buf) {
@@ -448,41 +476,38 @@ async function fetchOltSystemInfoViaSnmp(olt) {
 }
 
 async function fetchHuaweiOntsViaSnmp(host, community, port, ifDescrByIndex) {
-  const opts = { port, timeout: 5000, maxRows: 4096 };
-  const [
-    snRows,
-    descRows,
-    lineProfRows,
-    srvProfRows,
-    ctrlFlagRows,
-    statusRows,
-    distRows,
-    lastUpRows,
-    lastDownRows,
-    lastCauseRows,
-    tempRows,
-    voltRows,
-    currRows,
-    rxRows,
-    oltRxRows,
-    txRows
-  ] = await Promise.all([
+  // Run walks in small batches (2-3 at a time) so Huawei MA5600/MA5608T SNMP rate-limiter never drops packets
+  const opts = { port, timeout: 8000, maxRows: 4096 };
+  const [snRows, statusRows, descRows] = await Promise.all([
     snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.3', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.9', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.7', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.8', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.10', opts).catch(() => []),
     snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.15', opts).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.9', opts).catch(() => [])
+  ]);
+  if (!snRows.length) return [];
+
+  const [distRows, rxRows, txRows] = await Promise.all([
     snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.20', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.22', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.23', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.24', opts).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.4', opts).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.5', opts).catch(() => [])
+  ]);
+
+  const [oltRxRows, tempRows, ctrlFlagRows] = await Promise.all([
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.6', opts).catch(() => []),
     snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.1', opts).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.10', opts).catch(() => [])
+  ]);
+
+  const [voltRows, currRows, lineProfRows] = await Promise.all([
     snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.2', opts).catch(() => []),
     snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.3', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.4', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.5', opts).catch(() => []),
-    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.51.1.6', opts).catch(() => [])
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.7', opts).catch(() => [])
+  ]);
+
+  const [srvProfRows, lastUpRows, lastDownRows, lastCauseRows] = await Promise.all([
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.43.1.8', opts).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.22', opts).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.23', opts).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.4.1.2011.6.128.1.1.2.46.1.24', opts).catch(() => [])
   ]);
 
   const descMap = new Map(descRows.map(r => [r.suffix, String(r.value || '').trim()]));
@@ -498,8 +523,8 @@ async function fetchHuaweiOntsViaSnmp(host, community, port, ifDescrByIndex) {
   const voltMap = new Map(voltRows.map(r => [r.suffix, normalizeSnmpVoltage(r.value)]));
   const currMap = new Map(currRows.map(r => [r.suffix, normalizeSnmpCurrent(r.value)]));
   const rxMap = new Map(rxRows.map(r => [r.suffix, normalizeSnmpOpticalPower(r.value, 0.01)]));
-  const oltRxMap = new Map(oltRxRows.map(r => [r.suffix, normalizeSnmpOpticalPower(r.value, 0.01)]));
   const txMap = new Map(txRows.map(r => [r.suffix, normalizeSnmpOpticalPower(r.value, 0.01)]));
+  const oltRxMap = new Map(oltRxRows.map(r => [r.suffix, normalizeHuaweiOltRxPower(r.value)]));
 
   const onts = [];
   for (const r of snRows) {
@@ -507,7 +532,7 @@ async function fetchHuaweiOntsViaSnmp(host, community, port, ifDescrByIndex) {
     const ontId = String(parts[parts.length - 1] || '0');
     const ifIndex = parts[0];
     const ifLabel = ifDescrByIndex.get(ifIndex);
-    const servicePort = extractPortFromIfDescr(ifLabel, parts.slice(0, -1).join('/') || '0/0/0');
+    const servicePort = extractPortFromIfDescr(ifLabel, parts.slice(0, -1).join('/') || '0/0/0', ifIndex);
     const sn = formatOntSerialValue(r.rawBuf || r.value);
     if (!sn) continue;
 
@@ -708,8 +733,16 @@ async function fetchOntsViaSnmp(olt) {
   const port = Number(olt.snmpPort) || 161;
   const isHuawei = /huawei/i.test(String(olt.vendor || ''));
 
-  const ifDescrs = await snmpWalk(host, community, '1.3.6.1.2.1.2.2.1.2', { port, timeout: 4000, maxRows: 1024 }).catch(() => []);
-  const ifDescrByIndex = new Map(ifDescrs.map(r => [String(r.suffix), String(r.value || '').trim()]));
+  const [ifNames, ifDescrs] = await Promise.all([
+    snmpWalk(host, community, '1.3.6.1.2.1.31.1.1.1.1', { port, timeout: 4000, maxRows: 1024 }).catch(() => []),
+    snmpWalk(host, community, '1.3.6.1.2.1.2.2.1.2', { port, timeout: 4000, maxRows: 1024 }).catch(() => [])
+  ]);
+  const ifDescrByIndex = new Map();
+  for (const r of ifDescrs) ifDescrByIndex.set(String(r.suffix), String(r.value || '').trim());
+  for (const r of ifNames) {
+    const v = String(r.value || '').trim();
+    if (v) ifDescrByIndex.set(String(r.suffix), v);
+  }
 
   if (isHuawei) {
     const huaweiOnts = await fetchHuaweiOntsViaSnmp(host, community, port, ifDescrByIndex);
