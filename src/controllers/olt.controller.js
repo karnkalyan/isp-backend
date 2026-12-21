@@ -632,12 +632,11 @@ async function createOlt(req, res, next) {
     const existingOlt = await req.prisma.oLT.findFirst({
       where: {
         ipAddress,
-        ispId: req.ispId,
-        isDeleted: false
+        ispId: req.ispId
       }
     });
 
-    if (existingOlt) {
+    if (existingOlt && !existingOlt.isDeleted) {
       return res.status(409).json({ error: "OLT with this IP address already exists" });
     }
 
@@ -656,70 +655,84 @@ async function createOlt(req, res, next) {
       ? (branchId ? Number(branchId) : null) 
       : (req.user?.branchId || null);
 
-    const result = await req.prisma.oLT.create({
-      data: {
-        name,
-        ipAddress,
-        model,
-        vendor,
-        serialNumber: serialNumber || null,
-        firmwareVersion: firmwareVersion || null,
-        status,
-        totalPorts,
-        usedPorts,
-        availablePorts,
-        sshHost: sshConfig.host || ipAddress,
-        sshPort: sshConfig.port || 22,
-        sshUsername: sshConfig.username || 'admin',
-        sshPassword: sshConfig.password || '',
-        sshEnablePassword: sshConfig.enablePassword || '',
-        sshKey: sshConfig.sshKey || '',
-        telnetEnabled: telnetConfig.enabled || false,
-        telnetPort: telnetConfig.port || 23,
-        snmpEnabled: management.snmpEnabled ?? true,
-        snmpCommunity: management.snmpCommunity || 'public',
-        snmpVersion: management.snmpVersion || 'v2c',
-        webInterface: management.webInterface ?? true,
-        webPort: management.webPort || 80,
-        webSSL: management.webSSL || false,
-        apiEnabled: management.apiEnabled || false,
-        apiPort: management.apiPort || 8080,
-        region: location.region || '',
-        site: location.site || '',
-        rack: location.rack || 1,
-        position: location.position || 1,
-        latitude: location.latitude || 0,
-        longitude: location.longitude || 0,
-        locationNotes: location.notes || '',
-        capabilities: JSON.stringify(capabilities || []),
-        autoProvisioning,
-        redundancy,
-        powerSupply,
-        cooling,
-        backupSchedule,
-        notes: notes || '',
-        defaultTransport,
-        ispId: req.ispId,
-        branchId: finalBranchId,
-        serviceBoards: serviceBoards.length > 0 ? {
-          create: serviceBoards.map(board => ({
-            slot: board.slot,
-            type: board.type || 'GPON',
-            portCount: board.portCount || 16,
-            usedPorts: board.usedPorts || 0,
-            availablePorts: (board.portCount || 16) - (board.usedPorts || 0),
-            status: board.status || 'active',
-            temperature: board.temperature || null,
-            powerConsumption: board.powerConsumption || null,
-            firmwareVersion: board.firmwareVersion || null,
-            serialNumber: board.serialNumber || null
-          }))
-        } : undefined
-      },
-      include: {
-        serviceBoards: true
-      }
-    });
+    const oltDataPayload = {
+      name,
+      ipAddress,
+      model,
+      vendor,
+      serialNumber: serialNumber || null,
+      firmwareVersion: firmwareVersion || null,
+      status,
+      totalPorts,
+      usedPorts,
+      availablePorts,
+      sshHost: sshConfig.host || ipAddress,
+      sshPort: sshConfig.port || 22,
+      sshUsername: sshConfig.username || 'admin',
+      sshPassword: sshConfig.password || '',
+      sshEnablePassword: sshConfig.enablePassword || '',
+      sshKey: sshConfig.sshKey || '',
+      telnetEnabled: telnetConfig.enabled || false,
+      telnetPort: telnetConfig.port || 23,
+      snmpEnabled: management.snmpEnabled ?? true,
+      snmpCommunity: management.snmpCommunity || 'public',
+      snmpVersion: management.snmpVersion || 'v2c',
+      webInterface: management.webInterface ?? true,
+      webPort: management.webPort || 80,
+      webSSL: management.webSSL || false,
+      apiEnabled: management.apiEnabled || false,
+      apiPort: management.apiPort || 8080,
+      region: location.region || '',
+      site: location.site || '',
+      rack: location.rack || 1,
+      position: location.position || 1,
+      latitude: location.latitude || 0,
+      longitude: location.longitude || 0,
+      locationNotes: location.notes || '',
+      capabilities: JSON.stringify(capabilities || []),
+      autoProvisioning,
+      redundancy,
+      powerSupply,
+      cooling,
+      backupSchedule,
+      notes: notes || '',
+      defaultTransport,
+      ispId: req.ispId,
+      branchId: finalBranchId,
+      isDeleted: false,
+      updatedAt: new Date(),
+      serviceBoards: serviceBoards.length > 0 ? {
+        create: serviceBoards.map(board => ({
+          slot: board.slot,
+          type: board.type || 'GPON',
+          portCount: board.portCount || 16,
+          usedPorts: board.usedPorts || 0,
+          availablePorts: (board.portCount || 16) - (board.usedPorts || 0),
+          status: board.status || 'active',
+          temperature: board.temperature || null,
+          powerConsumption: board.powerConsumption || null,
+          firmwareVersion: board.firmwareVersion || null,
+          serialNumber: board.serialNumber || null
+        }))
+      } : undefined
+    };
+
+    // If a soft-deleted OLT with the same IP exists for this ISP, restore & overwrite it instead of hitting OLT_ispId_ipAddress_key
+    const result = existingOlt && existingOlt.isDeleted
+      ? await req.prisma.$transaction(async (tx) => {
+          await tx.serviceBoard.deleteMany({ where: { oltId: existingOlt.id } });
+          return tx.oLT.update({
+            where: { id: existingOlt.id },
+            data: oltDataPayload,
+            include: { serviceBoards: true }
+          });
+        })
+      : await req.prisma.oLT.create({
+          data: oltDataPayload,
+          include: {
+            serviceBoards: true
+          }
+        });
 
     return res.status(201).json({
       success: true,
