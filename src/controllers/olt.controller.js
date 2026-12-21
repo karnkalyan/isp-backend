@@ -4546,6 +4546,8 @@ async function syncOntsViaSnmp(req, res, next) {
     });
     if (!olt) return res.status(404).json({ error: "OLT not found" });
 
+    const { ensureFinanceSchemaOnce } = require("../utils/ensureFinanceSchema");
+    await ensureFinanceSchemaOnce(req.prisma);
     const { fetchOntsViaSnmp } = require("../services/snmpService");
     const discovered = await fetchOntsViaSnmp(olt);
 
@@ -4554,7 +4556,8 @@ async function syncOntsViaSnmp(req, res, next) {
     for (let idx = 0; idx < discovered.length; idx++) {
       const item = discovered[idx];
       const ontIdStr = String(item.ontId || idx + 1).slice(0, 50);
-      const servicePortStr = String(item.servicePort || "0/0/0").slice(0, 50);
+      const servicePortStr = String(item.servicePort || "0/0/0").trim().slice(0, 50);
+      const fspStr = servicePortStr.slice(0, 100);
       const serialStr = String(item.serialNumber || "").trim().slice(0, 100);
       if (!serialStr) continue;
 
@@ -4591,7 +4594,7 @@ async function syncOntsViaSnmp(req, res, next) {
         });
         const ontDetailsRecord = {
           ontId: ontIdStr,
-          fsp: servicePortStr,
+          fsp: fspStr,
           serialNumber: serialStr,
           description: item.description || existing.description,
           controlFlag: item.controlFlag || existing.serviceState || "active",
@@ -4642,7 +4645,7 @@ async function syncOntsViaSnmp(req, res, next) {
         await req.prisma.oNTDetails.create({
           data: {
             ontId: ontIdStr,
-            fsp: servicePortStr,
+            fsp: fspStr,
             serialNumber: serialStr,
             description: item.description || null,
             controlFlag: item.controlFlag || "active",

@@ -1004,7 +1004,7 @@ model ONT {
 model ONTDetails {
   id                 Int       @id @default(autoincrement())
   ontId              String    @db.VarChar(50)
-  fsp                String    @db.VarChar(20)
+  fsp                String    @db.VarChar(100)
   serialNumber       String    @db.VarChar(100)
   description        String?   @db.VarChar(255)
   controlFlag        String    @db.VarChar(20)

@@ -2395,63 +2395,264 @@ async function getUserActivityLogsReport(req, res, next) {
             take: 10000
         });
 
-        const classifyCategory = (act) => {
-            const u = String(act || '').toUpperCase();
+        const classifyCategory = (act, url = '') => {
+            const u = `${String(act || '')} ${String(url || '')}`.toUpperCase();
             if (/RENEW|EXTEND|GRACE|PAUSE|SUBSCRIPTION/.test(u)) return 'Renewal / Subscription';
             if (/PAY|INVOICE|ORDER|BILL|SETTLEMENT|DISCOUNT|CREDIT|WALLET|TOPUP|ADJUST|CANCEL/.test(u)) return 'Billing / Recharge';
-            if (/CUSTOMER|LEAD|DROP_WIRE|RADIUS|PPP|MAC/.test(u)) return 'Customer / Service';
             if (/TICKET/.test(u)) return 'Support Ticket';
             if (/TASK/.test(u)) return 'Field Task';
-            if (/INVENTORY|DRUM|STOCK|DEVICE/.test(u)) return 'Inventory';
-            if (/LOGIN|LOGOUT|AUTH|PASSWORD/.test(u)) return 'Auth';
+            if (/INVENTORY|DRUM|STOCK|DEVICE|OLT|ONT|SPLITTER/.test(u)) return 'Inventory / Network';
+            if (/LOGIN|LOGOUT|AUTH|PASSWORD/.test(u)) return 'Auth / Security';
+            if (/CUSTOMER|LEAD|DROP_WIRE|DROPWIRE|RADIUS|PPP|MAC|NOTE/.test(u)) return 'Customer / Service';
             if (/SETTING|ROLE|USER|BRANCH|PERMISSION/.test(u)) return 'Admin / Settings';
             return 'Other';
         };
 
-        const parseDetails = (raw) => {
-            if (!raw) return { obj: null, summary: '' };
-            if (typeof raw === 'object') return { obj: raw, summary: JSON.stringify(raw) };
+        const safeJsonParse = (raw) => {
+            if (!raw) return null;
+            if (typeof raw === 'object') return raw;
             try {
                 const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object') {
-                    const parts = [];
-                    if (parsed.invoiceId) parts.push(`Invoice: ${parsed.invoiceId}`);
-                    if (parsed.orderId) parts.push(`Order #${parsed.orderId}`);
-                    if (parsed.customerId) parts.push(`Customer #${parsed.customerId}`);
-                    if (parsed.username) parts.push(`User: ${parsed.username}`);
-                    if (parsed.amount !== undefined) parts.push(`Amt: NPR ${parsed.amount}`);
-                    else if (parsed.totalAmount !== undefined) parts.push(`Amt: NPR ${parsed.totalAmount}`);
-                    else if (parsed.previousTotal !== undefined) parts.push(`Prev Amt: NPR ${parsed.previousTotal}`);
-                    if (parsed.paymentMethod || parsed.paymentMode) parts.push(`Mode: ${parsed.paymentMethod || parsed.paymentMode}`);
-                    if (parsed.reason) parts.push(`Reason: ${parsed.reason}`);
-                    else if (parsed.note) parts.push(`Note: ${parsed.note}`);
-                    return { obj: parsed, summary: parts.length ? parts.join(' | ') : String(raw).slice(0, 220) };
+                return parsed && typeof parsed === 'object' ? parsed : null;
+            } catch (_) {
+                return null;
+            }
+        };
+
+        // Pre-parse logs, filter out noisy read-only lookups (like POST /customer/by-phone), and collect customerIds for friendly names
+        const parsedLogs = [];
+        const customerIdsToLookup = new Set();
+        for (const l of logs) {
+            const obj = safeJsonParse(l.details);
+            const urlStr = String(obj?.url || '').trim();
+            const actStr = String(l.action || '').trim();
+            const actUpper = actStr.toUpperCase();
+
+            // Skip noisy read-only lookup endpoints that are not real user modifications
+            if (
+                /^POST\s+BY[-_]?PHONE$/i.test(actStr) ||
+                /\/customer\/by-phone\b/i.test(urlStr) ||
+                /\/check-username\b/i.test(urlStr)
+            ) {
+                continue;
+            }
+
+            const custIdFromObj = obj?.customerId ? Number(obj.customerId) : null;
+            const custIdFromUrl = (() => {
+                const m = urlStr.match(/\/customers?\/(\d+)\b/i);
+                return m ? Number(m[1]) : null;
+            })();
+            const resolvedCustomerId = custIdFromObj || custIdFromUrl || null;
+            if (resolvedCustomerId && Number.isFinite(resolvedCustomerId)) {
+                customerIdsToLookup.add(resolvedCustomerId);
+            }
+
+            parsedLogs.push({ log: l, obj, urlStr, actStr, actUpper, resolvedCustomerId });
+        }
+
+        const customerMap = new Map();
+        if (customerIdsToLookup.size > 0) {
+            const custRows = await prisma.customer.findMany({
+                where: { id: { in: Array.from(customerIdsToLookup) } },
+                select: {
+                    id: true,
+                    customerUniqueId: true,
+                    lead: { select: { firstName: true, middleName: true, lastName: true } },
+                    connectionUsers: { where: { isDeleted: false }, take: 1, select: { username: true } }
                 }
-            } catch (_) {}
-            return { obj: null, summary: String(raw).slice(0, 220) };
+            }).catch(() => []);
+            for (const c of custRows) {
+                const fullName = [c.lead?.firstName, c.lead?.middleName, c.lead?.lastName].filter(Boolean).join(' ').trim();
+                const uname = c.connectionUsers?.[0]?.username || c.customerUniqueId || '';
+                const label = fullName
+                    ? `${fullName}${uname ? ` (${uname})` : ''}`
+                    : (uname || `Customer #${c.id}`);
+                customerMap.set(c.id, label);
+            }
+        }
+
+        const formatChangeSnippets = (obj) => {
+            if (!obj || typeof obj !== 'object') return [];
+            const changes = [];
+            if (obj.previousStatus && obj.newStatus && obj.previousStatus !== obj.newStatus) {
+                changes.push(`Status: ${obj.previousStatus} → ${obj.newStatus}`);
+            }
+            if (obj.oldStatus && obj.newStatus && obj.oldStatus !== obj.newStatus) {
+                changes.push(`Status: ${obj.oldStatus} → ${obj.newStatus}`);
+            }
+            if (obj.previousTotal !== undefined && obj.newTotal !== undefined && obj.previousTotal !== obj.newTotal) {
+                changes.push(`Total: NPR ${obj.previousTotal} → NPR ${obj.newTotal}`);
+            }
+            if (obj.previousAmount !== undefined && obj.newAmount !== undefined && obj.previousAmount !== obj.newAmount) {
+                changes.push(`Amount: NPR ${obj.previousAmount} → NPR ${obj.newAmount}`);
+            }
+            if (obj.oldUsername && obj.newUsername && obj.oldUsername !== obj.newUsername) {
+                changes.push(`Username: ${obj.oldUsername} → ${obj.newUsername}`);
+            }
+            if (obj.oldMac && obj.newMac && obj.oldMac !== obj.newMac) {
+                changes.push(`MAC: ${obj.oldMac} → ${obj.newMac}`);
+            }
+            if (obj.oldValue !== undefined && obj.newValue !== undefined && obj.oldValue !== obj.newValue) {
+                changes.push(`${obj.field || 'Value'}: ${obj.oldValue} → ${obj.newValue}`);
+            }
+            if (obj.changes && typeof obj.changes === 'object' && !Array.isArray(obj.changes)) {
+                for (const [k, v] of Object.entries(obj.changes).slice(0, 5)) {
+                    if (v && typeof v === 'object' && ('from' in v || 'old' in v || 'before' in v)) {
+                        const fromVal = v.from ?? v.old ?? v.before ?? '-';
+                        const toVal = v.to ?? v.new ?? v.after ?? '-';
+                        changes.push(`${k}: ${fromVal} → ${toVal}`);
+                    } else if (v !== undefined && v !== null && typeof v !== 'object') {
+                        changes.push(`${k}: ${v}`);
+                    }
+                }
+            }
+            if (obj.before && obj.after && typeof obj.before === 'object' && typeof obj.after === 'object') {
+                const keys = new Set([...Object.keys(obj.before), ...Object.keys(obj.after)]);
+                for (const k of keys) {
+                    if (['updatedAt', 'createdAt', 'password', 'passwordHash'].includes(k)) continue;
+                    const bv = obj.before[k];
+                    const av = obj.after[k];
+                    if (bv !== av && typeof bv !== 'object' && typeof av !== 'object') {
+                        changes.push(`${k}: ${bv ?? '-'} → ${av ?? '-'}`);
+                    }
+                    if (changes.length >= 5) break;
+                }
+            }
+            return changes;
+        };
+
+        const humanizeEntry = ({ log, obj, urlStr, actStr, actUpper, resolvedCustomerId }) => {
+            const custLabel = resolvedCustomerId ? (customerMap.get(resolvedCustomerId) || `Customer #${resolvedCustomerId}`) : (obj?.customerName || obj?.username || '');
+            const ticketMatch = urlStr.match(/\/tickets\/(\d+)\b/i);
+            const ticketId = obj?.ticketId || (ticketMatch ? ticketMatch[1] : null);
+            const taskMatch = urlStr.match(/\/tasks\/(\d+)\b/i);
+            const taskId = obj?.taskId || (taskMatch ? taskMatch[1] : null);
+            const orderMatch = urlStr.match(/\/orders\/(\d+)\b/i);
+            const orderId = obj?.orderId || (orderMatch ? orderMatch[1] : null);
+            const invoiceLabel = obj?.invoiceId ? `Invoice #${obj.invoiceId}` : (orderId ? `Order #${orderId}` : '');
+            const amt = obj?.amount ?? obj?.totalAmount ?? obj?.paidAmount ?? obj?.previousTotal ?? '';
+            const amtText = amt !== '' && amt !== null && amt !== undefined && !isNaN(Number(amt)) ? `NPR ${Number(amt).toLocaleString('en-IN')}` : '';
+            const modeText = obj?.paymentMethod || obj?.paymentMode || '';
+            const reasonText = obj?.reason || obj?.note || obj?.cancelReason || '';
+            const changeSnippets = formatChangeSnippets(obj);
+
+            let friendlyAction = actStr.replace(/_/g, ' ');
+            let target = invoiceLabel || (ticketId ? `Ticket #${ticketId}` : (taskId ? `Task #${taskId}` : custLabel));
+            let sentence = '';
+
+            // 1. Specific URL-based HTTP audit middleware logs
+            if (/\/connectionusers\/\d+\/password/i.test(urlStr)) {
+                friendlyAction = 'Changed RADIUS Password';
+                target = custLabel || target;
+                sentence = `Updated RADIUS login password for ${custLabel || 'customer'}`;
+            } else if (/\/connectionusers\/\d+\/username/i.test(urlStr)) {
+                friendlyAction = 'Changed RADIUS Username';
+                target = custLabel || target;
+                sentence = `Updated RADIUS username for ${custLabel || 'customer'}`;
+            } else if (/\/tickets\/\d+\/comments/i.test(urlStr)) {
+                friendlyAction = 'Commented on Ticket';
+                target = `Ticket #${ticketId}`;
+                sentence = `Added a comment on Support Ticket #${ticketId}`;
+            } else if (/\/customers?\/\d+\/notes/i.test(urlStr)) {
+                friendlyAction = 'Added Customer Note';
+                target = custLabel;
+                sentence = `Added a note on ${custLabel}`;
+            } else if (/\/customers?\/\d+\/devices/i.test(urlStr)) {
+                const verb = obj?.method === 'DELETE' ? 'Removed' : (obj?.method === 'PUT' ? 'Updated' : 'Assigned');
+                friendlyAction = `${verb} Customer Device`;
+                target = custLabel;
+                sentence = `${verb} hardware/device for ${custLabel}`;
+            } else if (/\/radius\/.*mac|unbind-mac|mac-reset/i.test(urlStr) || /MAC/.test(actUpper)) {
+                friendlyAction = 'Updated MAC Binding';
+                target = custLabel || obj?.username || target;
+                sentence = `Updated/reset RADIUS MAC binding for ${custLabel || obj?.username || 'customer'}`;
+            } else if (/disconnect/i.test(urlStr) || /DISCONNECT/.test(actUpper)) {
+                friendlyAction = 'Disconnected Session';
+                target = custLabel || obj?.username || target;
+                sentence = `Disconnected active RADIUS session for ${custLabel || obj?.username || 'customer'}`;
+            } else if (/FIRST_INVOICE_FULL_SETTLEMENT/i.test(actUpper) || /full-settle/i.test(urlStr)) {
+                friendlyAction = '100% First-Invoice Settlement';
+                sentence = `Settled ${invoiceLabel || 'first invoice'} to NPR 0${custLabel ? ` for ${custLabel}` : ''}${obj?.previousTotal ? ` (Previous: NPR ${obj.previousTotal})` : ''}`;
+            } else if (/RENEW/i.test(actUpper) || /\/renew\b/i.test(urlStr)) {
+                friendlyAction = 'Renewed Subscription';
+                sentence = `Renewed package${custLabel ? ` for ${custLabel}` : ''}${amtText ? ` (${amtText})` : ''}${modeText ? ` via ${modeText}` : ''}`;
+            } else if (/PAY|ORDER_PAID/i.test(actUpper) || /\/pay\b/i.test(urlStr)) {
+                friendlyAction = 'Collected Payment';
+                sentence = `Marked ${invoiceLabel || 'invoice'} as Paid${custLabel ? ` for ${custLabel}` : ''}${amtText ? ` (${amtText})` : ''}${modeText ? ` via ${modeText}` : ''}`;
+            } else if (/CANCEL/i.test(actUpper) || /\/cancel\b/i.test(urlStr)) {
+                friendlyAction = 'Cancelled Invoice';
+                sentence = `Cancelled ${invoiceLabel || 'invoice'}${custLabel ? ` for ${custLabel}` : ''}`;
+            } else if (/DISCOUNT|ADJUST/i.test(actUpper) || /\/adjustments\b|\/discount\b/i.test(urlStr)) {
+                friendlyAction = 'Adjusted / Discounted Invoice';
+                sentence = `Updated items or applied discount on ${invoiceLabel || 'invoice'}${custLabel ? ` for ${custLabel}` : ''}`;
+            } else if (/DROP_WIRE|drop-wire/i.test(actUpper + ' ' + urlStr)) {
+                friendlyAction = 'Updated Drop Wire';
+                target = custLabel || target;
+                sentence = `Updated Drop Wire length/billing for ${custLabel || 'customer'}`;
+            } else if (/^PUT\s+CUSTOMER/i.test(actStr) || (obj?.method === 'PUT' && /^\/customers?\/\d+$/i.test(urlStr))) {
+                friendlyAction = 'Updated Customer Profile';
+                target = custLabel;
+                sentence = `Updated profile details for ${custLabel}`;
+            } else if (/^POST\s+CUSTOMER/i.test(actStr) || (obj?.method === 'POST' && /^\/customers?$/i.test(urlStr))) {
+                friendlyAction = 'Created Customer';
+                target = custLabel || target;
+                sentence = `Created new customer${custLabel ? `: ${custLabel}` : ''}`;
+            } else if (ticketId && obj?.method) {
+                const verb = obj.method === 'DELETE' ? 'Deleted' : (obj.method === 'PUT' || obj.method === 'PATCH' ? 'Updated' : 'Created');
+                friendlyAction = `${verb} Ticket`;
+                target = `Ticket #${ticketId}`;
+                sentence = `${verb} Support Ticket #${ticketId}`;
+            } else if (taskId && obj?.method) {
+                const verb = obj.method === 'DELETE' ? 'Deleted' : (obj.method === 'PUT' || obj.method === 'PATCH' ? 'Updated' : 'Created');
+                friendlyAction = `${verb} Task`;
+                target = `Task #${taskId}`;
+                sentence = `${verb} Field Task #${taskId}`;
+            } else if (obj?.action && obj?.resource) {
+                // Clean generic HTTP audit middleware entry (never output raw JSON)
+                const cleanVerb = String(obj.action).trim();
+                const cleanRes = String(obj.resource).replace(/[-_]/g, ' ').trim();
+                friendlyAction = `${cleanVerb} ${cleanRes}`;
+                sentence = `${cleanVerb} ${cleanRes}${custLabel ? ` for ${custLabel}` : ''}${invoiceLabel ? ` (${invoiceLabel})` : ''}`;
+            } else {
+                // Named audit action (e.g. ORDER_BILLING_SYNCED, WALLET_TOPUP, etc.)
+                friendlyAction = actStr
+                    .toLowerCase()
+                    .replace(/_/g, ' ')
+                    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+                const parts = [];
+                if (custLabel) parts.push(`Customer: ${custLabel}`);
+                if (invoiceLabel) parts.push(invoiceLabel);
+                if (amtText) parts.push(`Amount: ${amtText}`);
+                if (modeText) parts.push(`Mode: ${modeText}`);
+                sentence = parts.length ? `${friendlyAction} — ${parts.join(', ')}` : friendlyAction;
+            }
+
+            const extraNotes = [];
+            if (changeSnippets.length > 0) extraNotes.push(`Changes: ${changeSnippets.join('; ')}`);
+            if (reasonText) extraNotes.push(`Note: ${reasonText}`);
+            if (extraNotes.length > 0) {
+                sentence = `${sentence} | ${extraNotes.join(' | ')}`;
+            }
+
+            return {
+                timestamp: log.timestamp ? new Date(log.timestamp).toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }) : '',
+                userName: log.user?.name || (log.userId ? `User #${log.userId}` : 'System'),
+                userEmail: log.user?.email || '',
+                role: log.user?.role?.name || '',
+                branch: log.user?.branch?.name || 'Head Office',
+                category: classifyCategory(actStr, urlStr),
+                action: friendlyAction,
+                target: String(target || ''),
+                amount: amt !== '' && amt !== null && amt !== undefined ? String(amt) : '',
+                details: sentence,
+                ip: log.ip || ''
+            };
         };
 
         const searchLower = String(search || '').trim().toLowerCase();
 
-        const reportData = logs
-            .map(l => {
-                const { obj, summary } = parseDetails(l.details);
-                const target = obj?.invoiceId || (obj?.orderId ? `Order #${obj.orderId}` : (obj?.username || (obj?.customerId ? `Customer #${obj.customerId}` : '')));
-                const amt = obj?.amount ?? obj?.totalAmount ?? obj?.paidAmount ?? obj?.previousTotal ?? '';
-                return {
-                    timestamp: l.timestamp ? new Date(l.timestamp).toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }) : '',
-                    userName: l.user?.name || (l.userId ? `User #${l.userId}` : 'System'),
-                    userEmail: l.user?.email || '',
-                    role: l.user?.role?.name || '',
-                    branch: l.user?.branch?.name || 'Head Office',
-                    category: classifyCategory(l.action),
-                    action: String(l.action || '').replace(/_/g, ' '),
-                    target: String(target || ''),
-                    amount: amt !== '' && amt !== null && amt !== undefined ? String(amt) : '',
-                    details: summary,
-                    ip: l.ip || ''
-                };
-            })
+        const reportData = parsedLogs
+            .map(humanizeEntry)
             .filter(r => {
                 if (!searchLower) return true;
                 return `${r.userName} ${r.userEmail} ${r.branch} ${r.category} ${r.action} ${r.target} ${r.details}`.toLowerCase().includes(searchLower);

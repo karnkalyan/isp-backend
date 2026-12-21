@@ -454,6 +454,26 @@ async function runEnsureFinanceSchema(prisma) {
     'gatewaySlug',
     "ALTER TABLE `payment_gateway_sessions` ADD COLUMN `gatewaySlug` VARCHAR(80) NOT NULL DEFAULT 'external' AFTER `credentialId`"
   );
+
+  // Widen ONTDetails.fsp from VARCHAR(20) to VARCHAR(100) so SNMP/OLT service ports never overflow
+  try {
+    const fspCol = await prisma.$queryRawUnsafe(
+      `SELECT TABLE_NAME, CHARACTER_MAXIMUM_LENGTH
+       FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE()
+         AND LOWER(TABLE_NAME) = 'ontdetails'
+         AND COLUMN_NAME = 'fsp'
+       LIMIT 1`
+    );
+    const maxLen = Number(fspCol?.[0]?.CHARACTER_MAXIMUM_LENGTH || 0);
+    const tableName = fspCol?.[0]?.TABLE_NAME;
+    if (tableName && maxLen > 0 && maxLen < 100) {
+      await prisma.$executeRawUnsafe(`ALTER TABLE \`${tableName}\` MODIFY COLUMN \`fsp\` VARCHAR(100) NOT NULL`);
+      console.log(`[FinanceSchema] Widened ${tableName}.fsp from VARCHAR(${maxLen}) to VARCHAR(100)`);
+    }
+  } catch (err) {
+    console.warn('[FinanceSchema] ONTDetails.fsp widen warning:', err.message);
+  }
 }
 
 function ensureFinanceSchemaOnce(prisma) {
