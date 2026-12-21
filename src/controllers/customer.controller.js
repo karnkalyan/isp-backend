@@ -8845,6 +8845,179 @@ async function restoreCustomer(req, res, next) {
   }
 }
 
+async function bulkUpdateCustomers(req, res, next) {
+  try {
+    const prisma = req.prisma;
+    const rawIds = Array.isArray(req.body?.customerIds) ? req.body.customerIds : [];
+    const customerIds = [...new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0))];
+    if (customerIds.length === 0) {
+      return res.status(400).json({ error: 'Please select at least one customer.' });
+    }
+    if (customerIds.length > 500) {
+      return res.status(400).json({ error: 'You can bulk update up to 500 customers at a time.' });
+    }
+
+    const {
+      subscribedPkgId,
+      branchId,
+      subBranchId,
+      status,
+      autoRenew,
+      syncRadius = true
+    } = req.body || {};
+
+    const hasPkg = subscribedPkgId !== undefined && subscribedPkgId !== null && subscribedPkgId !== '';
+    const hasBranch = branchId !== undefined && branchId !== null && branchId !== '';
+    const hasSubBranch = subBranchId !== undefined;
+    const hasStatus = status !== undefined && status !== null && String(status).trim() !== '';
+    const hasAutoRenew = typeof autoRenew === 'boolean';
+
+    if (!hasPkg && !hasBranch && !hasSubBranch && !hasStatus && !hasAutoRenew) {
+      return res.status(400).json({ error: 'Select at least one field to update (Plan, Branch, Status, or Auto-Renew).' });
+    }
+
+    const validStatuses = ['active', 'suspended', 'inactive', 'terminated', 'pending'];
+    const normalizedStatus = hasStatus ? String(status).trim().toLowerCase() : null;
+    if (hasStatus && !validStatuses.includes(normalizedStatus)) {
+      return res.status(400).json({ error: `Invalid status "${status}".` });
+    }
+
+    let targetPkg = null;
+    if (hasPkg) {
+      targetPkg = await prisma.packagePrice.findFirst({
+        where: { id: Number(subscribedPkgId), ispId: req.ispId, isDeleted: false },
+        include: { packagePlanDetails: { select: { id: true, planName: true } } }
+      });
+      if (!targetPkg) {
+        return res.status(404).json({ error: 'Selected package plan was not found.' });
+      }
+    }
+
+    const branchFilter = await getBranchFilter(req);
+    const customers = await prisma.customer.findMany({
+      where: {
+        id: { in: customerIds },
+        ispId: req.ispId,
+        isDeleted: false,
+        ...branchFilter
+      },
+      include: {
+        connectionUsers: { where: { isDeleted: false }, select: { id: true, username: true } },
+        customerSubscriptions: { where: { isActive: true }, orderBy: { id: 'desc' }, take: 1, select: { id: true } }
+      }
+    });
+
+    if (customers.length === 0) {
+      return res.status(404).json({ error: 'No matching customers found within your access scope.' });
+    }
+
+    const allowedIds = customers.map((c) => c.id);
+    const customerUpdateData = { updatedAt: new Date() };
+    const changeSummary = {};
+
+    if (hasPkg) {
+      customerUpdateData.subscribedPkgId = targetPkg.id;
+      changeSummary.package = `${targetPkg.packagePlanDetails?.planName ? `${targetPkg.packagePlanDetails.planName} - ` : ''}${targetPkg.packageName || `#${targetPkg.id}`}`;
+    }
+    if (hasBranch) {
+      customerUpdateData.branchId = Number(branchId);
+      changeSummary.branchId = Number(branchId);
+    }
+    if (hasSubBranch) {
+      customerUpdateData.subBranchId = (subBranchId === null || subBranchId === '' || subBranchId === 'none') ? null : Number(subBranchId);
+      changeSummary.subBranchId = customerUpdateData.subBranchId;
+    }
+    if (hasStatus) {
+      customerUpdateData.status = normalizedStatus;
+      changeSummary.status = normalizedStatus;
+    }
+    if (hasAutoRenew) {
+      changeSummary.autoRenew = autoRenew;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      if (Object.keys(customerUpdateData).length > 1) {
+        await tx.customer.updateMany({
+          where: { id: { in: allowedIds } },
+          data: customerUpdateData
+        });
+      }
+
+      if (hasPkg || hasAutoRenew) {
+        const subIds = customers
+          .map((c) => c.customerSubscriptions?.[0]?.id)
+          .filter((id) => Number.isFinite(Number(id)));
+        if (subIds.length > 0) {
+          await tx.customerSubscription.updateMany({
+            where: { id: { in: subIds } },
+            data: {
+              ...(hasPkg ? { package: targetPkg.id } : {}),
+              ...(hasAutoRenew ? { autoRenew } : {}),
+              updatedAt: new Date()
+            }
+          });
+        }
+      }
+    });
+
+    // Optional RADIUS group sync when changing plan in bulk
+    let radiusSyncedCount = 0;
+    let radiusFailedCount = 0;
+    if (hasPkg && syncRadius && targetPkg.packagePlanDetails?.planName) {
+      try {
+        const radius = await ServiceFactory.getClient(SERVICE_CODES.RADIUS, req.ispId);
+        const groupName = targetPkg.packagePlanDetails.planName;
+        for (const c of customers) {
+          for (const cu of (c.connectionUsers || [])) {
+            if (!cu?.username) continue;
+            try {
+              const existingGroups = await radius.getRadusergroupByUsername(cu.username).catch(() => []);
+              if (Array.isArray(existingGroups) && existingGroups.length > 0) {
+                for (const g of existingGroups) {
+                  if (g?.id) await radius.deleteRadusergroup(g.id).catch(() => {});
+                }
+              }
+              await radius.createRadusergroup({ username: cu.username, groupname: groupName, priority: 1 });
+              await radius.disconnectAllSessions(cu.username).catch(() => {});
+              radiusSyncedCount++;
+            } catch (_) {
+              radiusFailedCount++;
+            }
+          }
+        }
+      } catch (rErr) {
+        console.warn('[BULK UPDATE] RADIUS sync skipped:', rErr?.message);
+      }
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        ispId: req.ispId,
+        userId: req.user?.id || null,
+        action: 'BULK_CUSTOMER_UPDATE',
+        details: JSON.stringify({
+          customerCount: allowedIds.length,
+          customerIds: allowedIds.slice(0, 50),
+          changes: changeSummary,
+          radiusSyncedCount,
+          radiusFailedCount
+        }),
+        ip: req.ip || null
+      }
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      updatedCount: allowedIds.length,
+      radiusSyncedCount,
+      radiusFailedCount,
+      changes: changeSummary
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   findCustomerForAuthenticatedUser,
   createCustomer,
@@ -8899,5 +9072,6 @@ module.exports = {
   listCustomerNotes,
   createCustomerNote,
   updateCustomerNote,
-  deleteCustomerNote
+  deleteCustomerNote,
+  bulkUpdateCustomers
 };
