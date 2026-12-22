@@ -192,20 +192,40 @@ function sendPDFResponse(res, title, data, headers, isp) {
 
     const keys = Object.keys(headers || {});
     const colCount = Math.max(1, keys.length);
-    const colWidth = tableWidth / colCount;
     const cellPadding = colCount >= 13 ? 3 : 5;
-    const cellWidth = Math.max(16, colWidth - cellPadding);
 
     // Responsive font sizing so wide tables (14-18 columns) stay crisp and readable without overlap
-    const headerFontSize = colCount >= 14 ? 7 : (colCount >= 10 ? 8 : 9);
-    const bodyFontSize = colCount >= 14 ? 6.5 : (colCount >= 10 ? 7.5 : 8);
+    const headerFontSize = colCount >= 14 ? 7 : (colCount >= 10 ? 7.5 : 9);
+    const bodyFontSize = colCount >= 14 ? 6.5 : (colCount >= 10 ? 7 : 8);
+
+    // Proportional column widths based on header & sample values
+    const sampleRows = (data || []).slice(0, 60);
+    const weights = keys.map((key) => {
+        const headerLen = String(headers[key] ?? key).length;
+        let maxValLen = 0;
+        for (const row of sampleRows) {
+            const valStr = row && row[key] !== null && row[key] !== undefined ? String(row[key]) : '';
+            if (valStr.length > maxValLen) maxValLen = valStr.length;
+        }
+        const effectiveLen = Math.max(headerLen * 0.9, Math.min(34, maxValLen * 0.85));
+        return Math.max(6, Math.min(36, effectiveLen));
+    });
+    const totalWeight = weights.reduce((a, b) => a + b, 0) || colCount;
+    const colWidths = weights.map((w) => (w / totalWeight) * tableWidth);
+    const colOffsets = [];
+    let runningX = margin;
+    for (let i = 0; i < colWidths.length; i++) {
+        colOffsets.push(runningX);
+        runningX += colWidths[i];
+    }
+    const cellWidths = colWidths.map((w) => Math.max(16, w - cellPadding));
 
     const drawTableHeader = (yPos) => {
         doc.font('Helvetica-Bold').fontSize(headerFontSize);
         let maxHeaderHeight = headerFontSize + 4;
-        keys.forEach((key) => {
-            const label = String(headers[key] ?? key);
-            const h = doc.heightOfString(label, { width: cellWidth });
+        keys.forEach((key, i) => {
+            const label = String(headers[key] ?? key).replace(/\u2192/g, '->');
+            const h = doc.heightOfString(label, { width: cellWidths[i] });
             if (h > maxHeaderHeight) maxHeaderHeight = h;
         });
 
@@ -216,9 +236,9 @@ function sendPDFResponse(res, title, data, headers, isp) {
 
         doc.fillColor('#0f172a').font('Helvetica-Bold').fontSize(headerFontSize);
         keys.forEach((key, i) => {
-            const label = String(headers[key] ?? key);
-            doc.text(label, margin + i * colWidth + 2, yPos + 4, {
-                width: cellWidth,
+            const label = String(headers[key] ?? key).replace(/\u2192/g, '->');
+            doc.text(label, colOffsets[i] + 2, yPos + 4, {
+                width: cellWidths[i],
                 lineBreak: true
             });
         });
@@ -238,9 +258,10 @@ function sendPDFResponse(res, title, data, headers, isp) {
     (data || []).forEach((item) => {
         doc.font('Helvetica').fontSize(bodyFontSize);
         let maxHeight = bodyFontSize + 4;
-        const values = keys.map((key) => {
-            const val = item && item[key] !== null && item[key] !== undefined ? String(item[key]) : '';
-            const h = doc.heightOfString(val, { width: cellWidth });
+        const values = keys.map((key, i) => {
+            const rawVal = item && item[key] !== null && item[key] !== undefined ? String(item[key]) : '';
+            const val = rawVal.replace(/\u2192/g, '->');
+            const h = doc.heightOfString(val, { width: cellWidths[i] });
             if (h > maxHeight) maxHeight = h;
             return val;
         });
@@ -248,7 +269,7 @@ function sendPDFResponse(res, title, data, headers, isp) {
         if (doc.y + maxHeight + 8 > pageBottomY) {
             doc.addPage({ margin, size: 'A4', layout: 'landscape' });
             if (isp) {
-                doc.fillColor('#0f172a').fontSize(10).font('Helvetica-Bold').text(`${isp.companyName || isp.name || 'ISP'} — ${title}`, { align: 'center' });
+                doc.fillColor('#0f172a').fontSize(10).font('Helvetica-Bold').text(`${isp.companyName || isp.name || 'ISP'} - ${title}`, { align: 'center' });
                 doc.moveDown(0.4);
             }
             drawTableHeader(doc.y);
@@ -257,8 +278,8 @@ function sendPDFResponse(res, title, data, headers, isp) {
 
         const currentY = doc.y;
         keys.forEach((key, i) => {
-            doc.text(values[i], margin + i * colWidth + 2, currentY, {
-                width: cellWidth,
+            doc.text(values[i], colOffsets[i] + 2, currentY, {
+                width: cellWidths[i],
                 lineBreak: true
             });
         });
@@ -2997,7 +3018,7 @@ async function getWalletTransactionsReport(req, res, next) {
                 const custUsername = order?.customer?.connectionUsers?.[0]?.username || order?.customer?.customerUniqueId || '';
                 const customerDisplay = custName ? (custUsername ? `${custName} / ${custUsername}` : custName) : (custUsername || 'N/A');
 
-                const invRef = order?.invoiceId || (tx.orderId ? `Order #${tx.orderId}` : '');
+                const invRef = order?.invoiceId ? String(order.invoiceId) : (tx.orderId ? `#${tx.orderId}` : '');
                 const tType = String(tx.transactionType || '').toUpperCase();
                 let typeDisplay = tType;
                 let creditAmt = 0;
@@ -3006,12 +3027,12 @@ async function getWalletTransactionsReport(req, res, next) {
                 let balAfter = '';
 
                 if (tType === 'COMPANY_DEPOSIT') {
-                    typeDisplay = 'Deposit (Company Main)';
+                    typeDisplay = 'Company Deposit';
                     creditAmt = round2(tx.amount);
                     balBefore = round2(tx.toBalanceBefore);
                     balAfter = round2(tx.toBalanceAfter);
                 } else if (tType === 'COMPANY_TO_ORG' || tType === 'ORG_TO_BRANCH') {
-                    typeDisplay = tType === 'COMPANY_TO_ORG' ? 'Balance Load (Company → Org)' : 'Balance Load (Org → Branch)';
+                    typeDisplay = tType === 'COMPANY_TO_ORG' ? 'Balance Load (Company -> Org)' : 'Balance Load (Org -> Branch)';
                     creditAmt = round2(tx.amount);
                     // For branch/org view, show receiver balance; if filtering by sender, show sender balance
                     const viewingSender = branchScopeSet && fromBId && branchScopeSet.has(fromBId) && (!toBId || !branchScopeSet.has(toBId));
@@ -3025,12 +3046,12 @@ async function getWalletTransactionsReport(req, res, next) {
                         balAfter = round2(tx.toBalanceAfter);
                     }
                 } else if (tType === 'RECHARGE_DEDUCTION') {
-                    typeDisplay = invRef ? `Usage (Invoice '${invRef}')` : 'Usage (Customer Recharge)';
+                    typeDisplay = invRef ? `Invoice - ${invRef}` : 'Customer Recharge';
                     debitAmt = -round2(tx.amount);
                     balBefore = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceBefore);
                     balAfter = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceAfter);
                 } else if (tType === 'INVOICE_CANCEL_REFUND' || tType.includes('REFUND')) {
-                    typeDisplay = invRef ? `Refund (Invoice '${invRef}')` : 'Refund';
+                    typeDisplay = invRef ? `Refund - Invoice ${invRef}` : 'Refund';
                     creditAmt = round2(tx.amount);
                     balBefore = tx.toEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.toBalanceBefore);
                     balAfter = tx.toEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.toBalanceAfter);
@@ -3048,7 +3069,7 @@ async function getWalletTransactionsReport(req, res, next) {
                     dateTime: tx.createdAt ? new Date(tx.createdAt).toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }) : '',
                     transactionType: typeDisplay,
                     customer: customerDisplay,
-                    walletFlow: `${fromLabel} → ${toLabel}`,
+                    walletFlow: `${fromLabel} -> ${toLabel}`,
                     creditAmount: creditAmt || '',
                     debitAmount: debitAmt || '',
                     balanceBefore: balBefore,
@@ -3070,9 +3091,9 @@ async function getWalletTransactionsReport(req, res, next) {
 
         const headers = {
             dateTime: 'Date & Time',
-            transactionType: 'Transaction / Particulars',
+            transactionType: 'Particulars',
             customer: 'Customer / Username',
-            walletFlow: 'From → To Wallet',
+            walletFlow: 'From -> To Wallet',
             creditAmount: 'Credit (+)',
             debitAmount: 'Debit (-)',
             balanceBefore: 'Balance Before',

@@ -25,6 +25,35 @@ function formatEponMacAddress(value) {
     return `${hex.slice(0, 4)}.${hex.slice(4, 8)}.${hex.slice(8, 12)}`;
 }
 
+function isPrivilegedInventoryUser(req) {
+    const roleLower = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+    if (perms.includes('inventory_usage_approve')) return true;
+    return (
+        ['administrator', 'admin', 'super admin', 'superadmin', 'super_admin', 'isp_admin', 'isp admin', 'global manager', 'global support', 'branch admin'].includes(roleLower) ||
+        roleLower.startsWith('global') ||
+        roleLower.includes('inventory')
+    );
+}
+
+async function assertCanModifyApprovedUsageItem(req, itemIds) {
+    if (isPrivilegedInventoryUser(req)) return;
+    const ids = (Array.isArray(itemIds) ? itemIds : [itemIds]).map(Number).filter(id => !isNaN(id) && id > 0);
+    if (!ids.length) return;
+    const placeholders = ids.map(() => '?').join(',');
+    const approvedRows = await req.prisma.$queryRawUnsafe(
+        `SELECT id, inventoryItemId FROM \`inventory_usage_records\` WHERE ispId = ? AND status = 'APPROVED' AND inventoryItemId IN (${placeholders}) LIMIT 1`,
+        Number(req.ispId),
+        ...ids
+    ).catch(() => []);
+    if (Array.isArray(approvedRows) && approvedRows.length > 0) {
+        throw Object.assign(
+            new Error('Access denied: This item has an approved usage record. Only Admin, Global Support, Branch Admin, or Inventory users can edit, return, reassign, or change its status.'),
+            { statusCode: 403 }
+        );
+    }
+}
+
 async function listInventoryItems(req, res, next) {
     try {
         const { type, status, statusFilter, branchId, userId, customerId, serialNumber, search, forProvisioning, itemGroup, page, limit } = req.query;
@@ -507,7 +536,8 @@ async function updateInventoryItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
-        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+        await assertCanModifyApprovedUsageItem(req, item.id);
+        if ((item.status === 'DAMAGED' || item.status === 'FAULTY') && req.body?.status !== 'REFURBISHED') {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
@@ -579,7 +609,8 @@ async function deleteInventoryItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
-        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+        await assertCanModifyApprovedUsageItem(req, item.id);
+        if ((item.status === 'DAMAGED' || item.status === 'FAULTY') && req.body?.status !== 'REFURBISHED') {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
@@ -646,7 +677,8 @@ async function transferItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
-        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+        await assertCanModifyApprovedUsageItem(req, item.id);
+        if ((item.status === 'DAMAGED' || item.status === 'FAULTY') && req.body?.status !== 'REFURBISHED') {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
@@ -763,7 +795,8 @@ async function returnItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
-        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+        await assertCanModifyApprovedUsageItem(req, item.id);
+        if ((item.status === 'DAMAGED' || item.status === 'FAULTY') && req.body?.status !== 'REFURBISHED') {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
@@ -813,6 +846,9 @@ async function returnItem(req, res, next) {
                 customerId: null,
                 userId: null,
                 branchId: toBranchId ? Number(toBranchId) : item.branchId, // Keep in same branch unless specified
+                ...( ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'RETURNED', 'REFURBISHED'].includes(targetStatus) && Number(item.availableQty || 0) === 0
+                    ? { availableQty: Math.max(1, Number(item.qty || 1)) }
+                    : {} ),
                 updatedAt: new Date()
             }
         });
@@ -945,6 +981,8 @@ async function bulkTransferItems(req, res, next) {
             return res.status(404).json({ error: 'One or more items not found or access denied' });
         }
 
+        await assertCanModifyApprovedUsageItem(req, items.map(i => i.id));
+
         const resolvedStatus = status || (toCustomerId ? 'ASSIGNED_TO_CUSTOMER' : (toUserId ? 'ASSIGNED_TO_USER' : (toBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK')));
 
         const updateData = {
@@ -1042,7 +1080,8 @@ async function assignInventoryItem(req, res, next) {
         if (!item || item.ispId !== req.ispId) {
             return res.status(404).json({ error: 'Item not found' });
         }
-        if (item.status === 'DAMAGED' || item.status === 'FAULTY') {
+        await assertCanModifyApprovedUsageItem(req, item.id);
+        if ((item.status === 'DAMAGED' || item.status === 'FAULTY') && req.body?.status !== 'REFURBISHED') {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
