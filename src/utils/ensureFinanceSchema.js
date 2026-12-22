@@ -455,6 +455,38 @@ async function runEnsureFinanceSchema(prisma) {
     "ALTER TABLE `payment_gateway_sessions` ADD COLUMN `gatewaySlug` VARCHAR(80) NOT NULL DEFAULT 'external' AFTER `credentialId`"
   );
 
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`inventory_usage_records\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`ispId\` INT NOT NULL,
+        \`inventoryItemId\` INT NOT NULL,
+        \`branchId\` INT NULL,
+        \`submittedById\` INT NOT NULL,
+        \`quantity\` INT NOT NULL DEFAULT 1,
+        \`title\` VARCHAR(200) NOT NULL,
+        \`description\` TEXT NULL,
+        \`latitude\` DOUBLE NULL,
+        \`longitude\` DOUBLE NULL,
+        \`locationName\` VARCHAR(255) NULL,
+        \`imageUrl\` VARCHAR(500) NULL,
+        \`status\` VARCHAR(30) NOT NULL DEFAULT 'PENDING',
+        \`approvedById\` INT NULL,
+        \`approvedAt\` DATETIME(3) NULL,
+        \`approvalNote\` TEXT NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        INDEX \`inv_usage_isp_status_idx\` (\`ispId\`, \`status\`),
+        INDEX \`inv_usage_item_idx\` (\`inventoryItemId\`),
+        INDEX \`inv_usage_branch_idx\` (\`branchId\`),
+        INDEX \`inv_usage_submitter_idx\` (\`submittedById\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+  } catch (err) {
+    console.warn('[FinanceSchema] Table check warning (inventory_usage_records):', err.message);
+  }
+
   // Widen ONTDetails.fsp from VARCHAR(20) to VARCHAR(100) so SNMP/OLT service ports never overflow
   try {
     const fspCol = await prisma.$queryRawUnsafe(

@@ -26,6 +26,7 @@ module.exports = (prisma) => {
     router.get('/external-payments', auth, canGeneral, reportController.getExternalPaymentsReport);
     router.get('/collections', auth, canCollection, reportController.getCollectionsReport);
     router.get('/recharges', auth, canCollection, reportController.getCollectionsReport);
+    router.get('/wallet-transactions', auth, canCollection, reportController.getWalletTransactionsReport);
     router.get('/invoices', auth, canInvoices, reportController.getInvoicesReport);
     router.get('/overview', auth, canGeneral, reportController.getOverviewReport);
 

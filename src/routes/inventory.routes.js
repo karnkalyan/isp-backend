@@ -1,11 +1,45 @@
 const express = require('express');
 const router = express.Router();
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 const inventoryController = require('../controllers/inventory.controller');
+const inventoryUsageController = require('../controllers/inventoryUsage.controller');
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkPermission = require('../middlewares/checkPermission');
+const checkAnyPermission = require('../middlewares/checkAnyPermission');
+
+const usageUploadDir = path.resolve(__dirname, '../../uploads/item-usage');
+if (!fs.existsSync(usageUploadDir)) {
+    fs.mkdirSync(usageUploadDir, { recursive: true });
+}
+
+const usageUpload = multer({
+    storage: multer.diskStorage({
+        destination: (_req, _file, cb) => cb(null, usageUploadDir),
+        filename: (_req, file, cb) => {
+            const ext = path.extname(file.originalname || '').toLowerCase() || '.jpg';
+            cb(null, `usage-${Date.now()}-${Math.round(Math.random() * 1e6)}${ext}`);
+        }
+    }),
+    limits: { fileSize: 10 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        if (String(file.mimetype || '').startsWith('image/')) {
+            cb(null, true);
+        } else {
+            cb(new Error('Only image files are allowed'));
+        }
+    }
+});
 
 module.exports = (prisma) => {
     const auth = isAuthenticated(prisma);
+
+    router.get('/usage-records', auth, checkPermission('inventory_read'), inventoryUsageController.listUsageRecords);
+    router.get('/usage-records/eligible-items', auth, checkPermission('inventory_read'), inventoryUsageController.listEligibleUsageItems);
+    router.post('/usage-records', auth, checkAnyPermission(['inventory_read', 'inventory_manage']), usageUpload.single('image'), inventoryUsageController.createUsageRecord);
+    router.put('/usage-records/:id/approve', auth, checkPermission('inventory_manage'), inventoryUsageController.approveUsageRecord);
+    router.put('/usage-records/:id/reject', auth, checkPermission('inventory_manage'), inventoryUsageController.rejectUsageRecord);
 
     router.get('/', auth, checkPermission('inventory_read'), inventoryController.listInventoryItems);
     router.get('/item-groups', auth, checkPermission('inventory_read'), inventoryController.listInventoryItemGroups);

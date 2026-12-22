@@ -2835,6 +2835,261 @@ async function getFullSettlementsReport(req, res, next) {
     }
 }
 
+async function getWalletTransactionsReport(req, res, next) {
+    try {
+        const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+        const prisma = req.prisma;
+        const ispId = Number(req.ispId);
+        await ensureFinanceSchemaOnce(prisma);
+
+        const {
+            startDate,
+            endDate,
+            branchId,
+            organizationId,
+            status,
+            transactionType,
+            paymentMode,
+            userId,
+            search
+        } = req.query;
+
+        const txTypeFilter = String(transactionType || status || 'ALL').trim().toUpperCase();
+        const payModeFilter = String(paymentMode || 'ALL').trim().toUpperCase();
+        const filterUserId = userId && userId !== 'ALL' && !isNaN(Number(userId)) ? Number(userId) : null;
+        const searchLower = String(search || '').trim().toLowerCase();
+
+        // Branch isolation
+        const roleLower = String(req.user?.role || '').trim().toLowerCase();
+        const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+        const canSeeCompany = !req.branchId && (
+            ['administrator', 'admin', 'super admin', 'superadmin', 'isp_admin', 'isp admin', 'global manager', 'global finance', 'finance', 'account', 'accounts', 'accountant'].includes(roleLower) ||
+            perms.includes('nav_finance_company_wallet')
+        );
+
+        const branches = await prisma.branch.findMany({
+            where: { ispId, isDeleted: false },
+            select: { id: true, name: true, code: true, parentId: true }
+        });
+        const branchById = new Map(branches.map(b => [b.id, b]));
+
+        const collectDescendants = (rootId) => {
+            const set = new Set([Number(rootId)]);
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const b of branches) {
+                    if (b.parentId && set.has(b.parentId) && !set.has(b.id)) {
+                        set.add(b.id);
+                        changed = true;
+                    }
+                }
+            }
+            return set;
+        };
+
+        let allowedBranchIds = null;
+        if (req.branchId) {
+            allowedBranchIds = collectDescendants(req.branchId);
+        }
+
+        const effectiveBranchId = (branchId && branchId !== 'ALL' && !isNaN(Number(branchId)))
+            ? Number(branchId)
+            : null;
+        const effectiveOrgId = (organizationId && organizationId !== 'ALL' && !isNaN(Number(organizationId)))
+            ? Number(organizationId)
+            : null;
+
+        const whereClauses = ['ispId = ?'];
+        const params = [ispId];
+
+        if (startDate) {
+            whereClauses.push('createdAt >= ?');
+            params.push(new Date(`${String(startDate).slice(0, 10)}T00:00:00+05:45`));
+        }
+        if (endDate) {
+            whereClauses.push('createdAt <= ?');
+            params.push(new Date(`${String(endDate).slice(0, 10)}T23:59:59.999+05:45`));
+        }
+        if (txTypeFilter !== 'ALL') {
+            whereClauses.push('transactionType = ?');
+            params.push(txTypeFilter);
+        }
+        if (payModeFilter !== 'ALL') {
+            whereClauses.push('UPPER(paymentMethod) = ?');
+            params.push(payModeFilter);
+        }
+        if (filterUserId) {
+            whereClauses.push('performedById = ?');
+            params.push(filterUserId);
+        }
+
+        const rawTx = await prisma.$queryRawUnsafe(
+            `SELECT * FROM \`wallet_transactions\` WHERE ${whereClauses.join(' AND ')} ORDER BY createdAt DESC, id DESC LIMIT 10000`,
+            ...params
+        );
+
+        const orderIds = [...new Set((Array.isArray(rawTx) ? rawTx : []).map(t => Number(t.orderId)).filter(id => !isNaN(id) && id > 0))];
+        const orders = orderIds.length
+            ? await prisma.customerOrderManagement.findMany({
+                where: { id: { in: orderIds } },
+                select: {
+                    id: true,
+                    invoiceId: true,
+                    totalAmount: true,
+                    paymentId: true,
+                    customer: {
+                        select: {
+                            id: true,
+                            customerUniqueId: true,
+                            lead: { select: { firstName: true, middleName: true, lastName: true } },
+                            connectionUsers: { where: { isDeleted: false }, take: 1, select: { username: true } }
+                        }
+                    }
+                }
+            })
+            : [];
+        const orderById = new Map(orders.map(o => [o.id, o]));
+
+        const orgScopeSet = effectiveOrgId ? collectDescendants(effectiveOrgId) : null;
+        const branchScopeSet = effectiveBranchId ? collectDescendants(effectiveBranchId) : null;
+
+        const round2 = (v) => (v === null || v === undefined ? '' : Math.round(Number(v) * 100) / 100);
+
+        const reportData = (Array.isArray(rawTx) ? rawTx : [])
+            .map((tx) => {
+                if (!canSeeCompany && tx.transactionType === 'COMPANY_DEPOSIT') return null;
+
+                const fromBId = tx.fromBranchId ? Number(tx.fromBranchId) : null;
+                const toBId = tx.toBranchId ? Number(tx.toBranchId) : null;
+
+                if (allowedBranchIds) {
+                    const touchesAllowed = (fromBId && allowedBranchIds.has(fromBId)) || (toBId && allowedBranchIds.has(toBId));
+                    if (!touchesAllowed) return null;
+                }
+                if (orgScopeSet) {
+                    const touchesOrg = (fromBId && orgScopeSet.has(fromBId)) || (toBId && orgScopeSet.has(toBId));
+                    if (!touchesOrg) return null;
+                }
+                if (branchScopeSet) {
+                    const touchesBranch = (fromBId && branchScopeSet.has(fromBId)) || (toBId && branchScopeSet.has(toBId));
+                    if (!touchesBranch) return null;
+                }
+
+                const fromBranch = fromBId ? branchById.get(fromBId) : null;
+                const toBranch = toBId ? branchById.get(toBId) : null;
+                const fromLabel = tx.fromEntityType === 'COMPANY'
+                    ? (canSeeCompany ? 'Company Main Account' : 'Head Office')
+                    : tx.fromEntityType === 'EXTERNAL'
+                        ? 'External Deposit'
+                        : tx.fromEntityType === 'CUSTOMER'
+                            ? 'Customer'
+                            : (fromBranch?.name || (fromBId ? `Branch #${fromBId}` : '-'));
+                const toLabel = tx.toEntityType === 'COMPANY'
+                    ? 'Company Main Account'
+                    : tx.toEntityType === 'CUSTOMER'
+                        ? 'Customer'
+                        : (toBranch?.name || (toBId ? `Branch #${toBId}` : '-'));
+
+                const order = tx.orderId ? orderById.get(Number(tx.orderId)) : null;
+                const lead = order?.customer?.lead;
+                const custName = [lead?.firstName, lead?.middleName, lead?.lastName].filter(Boolean).join(' ').trim();
+                const custUsername = order?.customer?.connectionUsers?.[0]?.username || order?.customer?.customerUniqueId || '';
+                const customerDisplay = custName ? (custUsername ? `${custName} / ${custUsername}` : custName) : (custUsername || 'N/A');
+
+                const invRef = order?.invoiceId || (tx.orderId ? `Order #${tx.orderId}` : '');
+                const tType = String(tx.transactionType || '').toUpperCase();
+                let typeDisplay = tType;
+                let creditAmt = 0;
+                let debitAmt = 0;
+                let balBefore = '';
+                let balAfter = '';
+
+                if (tType === 'COMPANY_DEPOSIT') {
+                    typeDisplay = 'Deposit (Company Main)';
+                    creditAmt = round2(tx.amount);
+                    balBefore = round2(tx.toBalanceBefore);
+                    balAfter = round2(tx.toBalanceAfter);
+                } else if (tType === 'COMPANY_TO_ORG' || tType === 'ORG_TO_BRANCH') {
+                    typeDisplay = tType === 'COMPANY_TO_ORG' ? 'Balance Load (Company → Org)' : 'Balance Load (Org → Branch)';
+                    creditAmt = round2(tx.amount);
+                    // For branch/org view, show receiver balance; if filtering by sender, show sender balance
+                    const viewingSender = branchScopeSet && fromBId && branchScopeSet.has(fromBId) && (!toBId || !branchScopeSet.has(toBId));
+                    if (viewingSender) {
+                        creditAmt = 0;
+                        debitAmt = -round2(tx.amount);
+                        balBefore = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceBefore);
+                        balAfter = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceAfter);
+                    } else {
+                        balBefore = round2(tx.toBalanceBefore);
+                        balAfter = round2(tx.toBalanceAfter);
+                    }
+                } else if (tType === 'RECHARGE_DEDUCTION') {
+                    typeDisplay = invRef ? `Usage (Invoice '${invRef}')` : 'Usage (Customer Recharge)';
+                    debitAmt = -round2(tx.amount);
+                    balBefore = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceBefore);
+                    balAfter = tx.fromEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.fromBalanceAfter);
+                } else if (tType === 'INVOICE_CANCEL_REFUND' || tType.includes('REFUND')) {
+                    typeDisplay = invRef ? `Refund (Invoice '${invRef}')` : 'Refund';
+                    creditAmt = round2(tx.amount);
+                    balBefore = tx.toEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.toBalanceBefore);
+                    balAfter = tx.toEntityType === 'COMPANY' && !canSeeCompany ? '' : round2(tx.toBalanceAfter);
+                } else {
+                    creditAmt = round2(tx.amount);
+                    balBefore = round2(tx.toBalanceBefore ?? tx.fromBalanceBefore);
+                    balAfter = round2(tx.toBalanceAfter ?? tx.fromBalanceAfter);
+                }
+
+                const sourceLabel = order?.paymentId
+                    ? `${order.paymentId}`
+                    : (tx.paymentMethod || 'CASH');
+
+                const row = {
+                    dateTime: tx.createdAt ? new Date(tx.createdAt).toLocaleString('en-GB', { timeZone: 'Asia/Kathmandu' }) : '',
+                    transactionType: typeDisplay,
+                    customer: customerDisplay,
+                    walletFlow: `${fromLabel} → ${toLabel}`,
+                    creditAmount: creditAmt || '',
+                    debitAmount: debitAmt || '',
+                    balanceBefore: balBefore,
+                    balanceAfter: balAfter,
+                    invoiceAmount: order ? round2(order.totalAmount) : '',
+                    paymentSource: sourceLabel,
+                    referenceNumber: tx.referenceNumber || '',
+                    performedBy: tx.performedByName || 'System',
+                    notes: tx.notes || ''
+                };
+
+                if (searchLower) {
+                    const hay = `${row.dateTime} ${row.transactionType} ${row.customer} ${row.walletFlow} ${row.paymentSource} ${row.referenceNumber} ${row.performedBy} ${row.notes}`.toLowerCase();
+                    if (!hay.includes(searchLower)) return null;
+                }
+                return row;
+            })
+            .filter(Boolean);
+
+        const headers = {
+            dateTime: 'Date & Time',
+            transactionType: 'Transaction / Particulars',
+            customer: 'Customer / Username',
+            walletFlow: 'From → To Wallet',
+            creditAmount: 'Credit (+)',
+            debitAmount: 'Debit (-)',
+            balanceBefore: 'Balance Before',
+            balanceAfter: 'Balance After',
+            invoiceAmount: 'Invoice Amount',
+            paymentSource: 'Payment / Source',
+            referenceNumber: 'Reference No.',
+            performedBy: 'Performed By',
+            notes: 'Notes'
+        };
+
+        return exportRows(req, res, `Wallet Transactions Ledger Report (Total: ${reportData.length})`, 'wallet_transactions_report', reportData, headers);
+    } catch (err) {
+        return next(err);
+    }
+}
+
 module.exports = {
     getTasksReport,
     getTicketsReport,
@@ -2843,6 +3098,7 @@ module.exports = {
     getUsersPerformanceReport,
     getUserActivityLogsReport,
     getFullSettlementsReport,
+    getWalletTransactionsReport,
     getBranchesReport,
     getOverviewReport,
     getLeadsReport,
