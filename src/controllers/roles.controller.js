@@ -254,6 +254,10 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'nav_inventory_bulk', menuName: 'sidebar_access_networks', legacy: ['bulk_inventory_read'], apiDeps: ['bulk_inventory_read'] },
   { name: 'nav_inventory_import', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_manage'] },
   { name: 'nav_inventory_lifecycle', menuName: 'sidebar_access_networks', legacy: ['inventory_read'], apiDeps: ['inventory_read'] },
+  { name: 'nav_inventory_usage', menuName: 'sidebar_access_networks', legacy: ['inventory_read', 'inventory_manage'], apiDeps: ['inventory_usage_read'] },
+  { name: 'inventory_usage_read', menuName: 'inventory', legacy: ['inventory_read'] },
+  { name: 'inventory_usage_create', menuName: 'inventory', legacy: ['inventory_read', 'inventory_manage'] },
+  { name: 'inventory_usage_approve', menuName: 'inventory', legacy: ['inventory_manage'] },
   { name: 'nav_inventory_vendors', menuName: 'sidebar_access_networks', legacy: ['inventory_read', 'settings_read'] },
   { name: 'inventory_assigned', menuName: 'sidebar_access_networks', legacy: [] },
   { name: 'nav_drums_list', menuName: 'sidebar_access_networks', legacy: ['drums_read'], apiDeps: ['drums_read'] },
@@ -475,12 +479,16 @@ async function ensureUiPermissions(prisma) {
       roleLower === 'isp admin' ||
       roleLower === 'global admin' ||
       roleLower === 'global_admin';
-    const isFieldStaff = role.name.toLowerCase().includes('field staff');
+    const isFieldStaff = roleLower.includes('field staff') || roleLower.includes('field_staff');
+    const isGlobalSupport = roleLower === 'global support' || roleLower === 'global_support';
+    const isBranchAdmin = roleLower === 'branch admin' || roleLower === 'branch_admin';
+    const usageRecordPerms = new Set(['nav_inventory_usage', 'inventory_usage_read', 'inventory_usage_create', 'inventory_usage_approve']);
     const permissionIds = missing
       .filter(definition =>
         isAdministrator ||
         definition.legacy.some(name => legacyNames.has(name)) ||
-        (isFieldStaff && definition.name === 'inventory_assigned')
+        (isFieldStaff && (definition.name === 'inventory_assigned' || definition.name === 'nav_inventory_usage' || definition.name === 'inventory_usage_read' || definition.name === 'inventory_usage_create')) ||
+        ((isGlobalSupport || isBranchAdmin) && usageRecordPerms.has(definition.name))
       )
       .map(definition => createdByName.get(definition.name))
       .filter(Boolean);

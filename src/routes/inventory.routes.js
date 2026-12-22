@@ -35,11 +35,11 @@ const usageUpload = multer({
 module.exports = (prisma) => {
     const auth = isAuthenticated(prisma);
 
-    router.get('/usage-records', auth, checkPermission('inventory_read'), inventoryUsageController.listUsageRecords);
-    router.get('/usage-records/eligible-items', auth, checkPermission('inventory_read'), inventoryUsageController.listEligibleUsageItems);
-    router.post('/usage-records', auth, checkAnyPermission(['inventory_read', 'inventory_manage']), usageUpload.single('image'), inventoryUsageController.createUsageRecord);
-    router.put('/usage-records/:id/approve', auth, checkPermission('inventory_manage'), inventoryUsageController.approveUsageRecord);
-    router.put('/usage-records/:id/reject', auth, checkPermission('inventory_manage'), inventoryUsageController.rejectUsageRecord);
+    router.get('/usage-records', auth, checkAnyPermission(['inventory_usage_read', 'inventory_read', 'nav_inventory_usage']), inventoryUsageController.listUsageRecords);
+    router.get('/usage-records/eligible-items', auth, checkAnyPermission(['inventory_usage_read', 'inventory_usage_create', 'inventory_read']), inventoryUsageController.listEligibleUsageItems);
+    router.post('/usage-records', auth, checkAnyPermission(['inventory_usage_create', 'inventory_read', 'inventory_manage']), usageUpload.single('image'), inventoryUsageController.createUsageRecord);
+    router.put('/usage-records/:id/approve', auth, checkAnyPermission(['inventory_usage_approve', 'inventory_manage']), inventoryUsageController.approveUsageRecord);
+    router.put('/usage-records/:id/reject', auth, checkAnyPermission(['inventory_usage_approve', 'inventory_manage']), inventoryUsageController.rejectUsageRecord);
 
     router.get('/', auth, checkPermission('inventory_read'), inventoryController.listInventoryItems);
     router.get('/item-groups', auth, checkPermission('inventory_read'), inventoryController.listInventoryItemGroups);
