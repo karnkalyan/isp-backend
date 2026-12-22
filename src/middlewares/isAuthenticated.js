@@ -137,19 +137,14 @@ const isAuthenticatedMiddleware = (prisma) => {
     const parsedHeaderBranchId = headerBranchId && !isExplicitAll ? parseInt(headerBranchId) : null;
     let selectedBranchId = !isNaN(parsedHeaderBranchId) && parsedHeaderBranchId ? parsedHeaderBranchId : user.branchId;
 
-    // Only global roles bypass branch restrictions; non-global roles (e.g. Branch Support) are always branch-scoped
+    // Global roles and unscoped users (No Primary Branch + no assigned branches, except customer/branch/field roles) bypass branch restrictions
+    const { isGlobalUserContext } = require('../utils/branchHelper');
     const roleName = user.role?.name?.trim().toLowerCase() || '';
-    const isGlobal = [
-      'administrator',
-      'admin',
-      'super admin',
-      'superadmin',
-      'super_admin',
-      'isp_admin',
-      'isp admin',
-      'global',
-      'global manager'
-    ].includes(roleName) || roleName.startsWith('global ') || roleName.startsWith('global_');
+    const isGlobal = isGlobalUserContext({
+      role: user.role,
+      branchId: user.branchId,
+      userBranches: user.userBranches
+    });
     const isAllAccess = isGlobal;
     if (isAllAccess && (isExplicitAll || !parsedHeaderBranchId || isNaN(parsedHeaderBranchId))) {
       selectedBranchId = null;
