@@ -296,6 +296,7 @@ async function deleteOneTimeCharge(req, res, next) {
 async function syncOneTimeCharges(req, res, next) {
   try {
     const ispId = Number(req.ispId);
+    const { parseAccountingItemTaxFlags } = require('../services/accountingInvoice.service');
     const billingClients = await ServiceFactory.getActiveBillingClients(ispId, req.prisma);
     if (billingClients.length === 0) return res.status(400).json({ error: 'No active billing service available' });
 
@@ -354,12 +355,18 @@ async function syncOneTimeCharges(req, res, next) {
 
       const inferredInvGroup = itemGroupStr || (inferredType === 'DROP_WIRE' ? 'Drop Wire' : (['ONT', 'ROUTER'].includes(inferredType) ? 'router' : null));
 
-      // Check if a non-deleted OneTimeCharge already exists with this referenceId/code
+      const { isTaxable: parsedIsTaxable, isTscApplicable: parsedIsTsc } = parseAccountingItemTaxFlags(item, true, false);
+
+      // Check if a non-deleted OneTimeCharge already exists by referenceId, code, or name
+      const matchOr = [{ referenceId }];
+      if (itemCode) matchOr.push({ code: itemCode });
+      if (itemNameStr) matchOr.push({ name: itemNameStr });
+
       const existing = await req.prisma.OneTimeCharge.findFirst({
         where: {
-          referenceId,
           ispId,
-          isDeleted: false
+          isDeleted: false,
+          OR: matchOr
         }
       });
 
@@ -369,10 +376,11 @@ async function syncOneTimeCharges(req, res, next) {
           where: { id: existing.id },
           data: {
             name: item.Name || existing.name,
+            code: itemCode || existing.code,
             description: item.Description || existing.description,
             amount: item.SalesRate !== undefined ? parseFloat(item.SalesRate) : existing.amount,
-            isTaxable: item.IsTaxable !== undefined ? Boolean(item.IsTaxable) : existing.isTaxable,
-            isTscApplicable: item.IsTSCApplied !== undefined ? Boolean(item.IsTSCApplied) : existing.isTscApplicable,
+            isTaxable: parsedIsTaxable,
+            isTscApplicable: parsedIsTsc,
             ...(shouldUpgradeType ? { itemType: inferredType } : {}),
             ...(shouldUpgradeType && inferredDropWireDynamic ? { isDropWireDynamic: true } : {}),
             ...(!existing.inventoryItemGroup && inferredInvGroup ? { inventoryItemGroup: inferredInvGroup } : {}),
@@ -388,8 +396,8 @@ async function syncOneTimeCharges(req, res, next) {
             referenceId,
             description: item.Description || '',
             amount: item.SalesRate !== undefined ? parseFloat(item.SalesRate) : 0,
-            isTaxable: item.IsTaxable !== undefined ? Boolean(item.IsTaxable) : true,
-            isTscApplicable: item.IsTSCApplied !== undefined ? Boolean(item.IsTSCApplied) : false,
+            isTaxable: parsedIsTaxable,
+            isTscApplicable: parsedIsTsc,
             itemType: inferredType,
             isDropWireDynamic: inferredDropWireDynamic,
             inventoryItemGroup: inferredInvGroup,

@@ -3994,13 +3994,11 @@ async function getCustomerById(req, res, next) {
     let firstNonTrialOrderId = null;
     let earliestAnyNonZeroOrderId = null;
     for (const order of customer.orders || []) {
-      if (order.package && Number(order.totalAmount || 0) > 0) {
-        if (earliestAnyNonZeroOrderId === null || order.id < earliestAnyNonZeroOrderId) {
-          earliestAnyNonZeroOrderId = order.id;
-        }
-      }
       const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
       if (isCancelledOrder || !order.package || Number(order.totalAmount || 0) <= 0) continue;
+      if (earliestAnyNonZeroOrderId === null || order.id < earliestAnyNonZeroOrderId) {
+        earliestAnyNonZeroOrderId = order.id;
+      }
       if (firstNonTrialOrderId === null || order.id < firstNonTrialOrderId) {
         firstNonTrialOrderId = order.id;
       }
@@ -4017,7 +4015,9 @@ async function getCustomerById(req, res, next) {
       const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
       const cancelDetailItem = (order.items || []).find(it => String(it.referenceId || '').toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(it.itemName || '')));
       const isTrialOrder = !isCancelledOrder && Number(order.totalAmount || 0) === 0;
+      const hasEarlierNonTrialOrder = firstNonTrialOrderId !== null && order.id !== firstNonTrialOrderId;
       const matchesRenewPricing = Boolean(
+        hasEarlierNonTrialOrder &&
         customer.isRechargeable &&
         Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
         Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
@@ -4025,9 +4025,8 @@ async function getCustomerById(req, res, next) {
           Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
       );
       const isRenewalOrder = !isCancelledOrder && !isTrialOrder && Boolean(
-        (firstNonTrialOrderId !== null && order.id !== firstNonTrialOrderId) ||
+        hasEarlierNonTrialOrder ||
         (customer.isRechargeable && earliestAnyNonZeroOrderId !== null && order.id > earliestAnyNonZeroOrderId) ||
-        (customer.isRechargeable && !order.isPaid) ||
         matchesRenewPricing
       );
       const customPrices = order.packagePrice?.addonPricesJson

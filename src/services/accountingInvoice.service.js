@@ -125,21 +125,44 @@ function isStandardItemName(name) {
   return n.includes('INTERNET') || n.includes('SUPPORT') || n.includes('NETTV') || n.includes('NET TV') || n.includes('CHARGE') || n.includes('INSTALLATION') || n.includes('DEPOSIT') || n.includes('WIRE');
 }
 
+function parseAccountingItemTaxFlags(item, fallbackTaxable = true, fallbackTsc = false) {
+  if (!item || typeof item !== 'object') {
+    return { isTaxable: fallbackTaxable, isTscApplicable: fallbackTsc };
+  }
+  const hasTaxField = Object.prototype.hasOwnProperty.call(item, 'Tax') || Object.prototype.hasOwnProperty.call(item, 'tax');
+  if (hasTaxField) {
+    const rawTax = item.Tax !== undefined ? item.Tax : item.tax;
+    const taxStr = rawTax !== null && rawTax !== undefined ? String(rawTax).trim().toUpperCase() : '';
+    if (!taxStr) {
+      return { isTaxable: false, isTscApplicable: false };
+    }
+    return {
+      isTaxable: taxStr.includes('VAT'),
+      isTscApplicable: taxStr.includes('TSC')
+    };
+  }
+  const hasExplicitBool =
+    item.IsTaxable !== undefined ||
+    item.IsTSCApplied !== undefined ||
+    item.IsExcisable !== undefined;
+  if (hasExplicitBool) {
+    return {
+      isTaxable: item.IsTaxable !== undefined ? Boolean(item.IsTaxable) : fallbackTaxable,
+      isTscApplicable: Boolean(item.IsTSCApplied ?? item.IsExcisable ?? fallbackTsc)
+    };
+  }
+  return { isTaxable: fallbackTaxable, isTscApplicable: fallbackTsc };
+}
+
 async function detectOrderIsRenewal(prisma, order) {
   if (!order) return false;
-  const matchesRenewPricing = Boolean(
-    Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
-    Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
-    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
-    Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
-  );
-  if (matchesRenewPricing) return true;
   if (!order.customerId || !order.id) return false;
   const earlierNonZeroOrder = await prisma.customerOrderManagement.findFirst({
     where: {
       customerId: Number(order.customerId),
       isDeleted: false,
       isActive: true,
+      isPaid: true,
       id: { lt: Number(order.id) },
       totalAmount: { gt: 0 },
       NOT: { paymentId: 'CANCELLED' }
@@ -482,10 +505,10 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       }
 
       if (match) {
-        // Prioritize logical OR combining so demo sandbox mismatch flags do not disable taxes.
-        if (match.IsTaxable !== undefined) finalIsTaxable = match.IsTaxable === true || finalIsTaxable;
-        if (match.IsExcisable !== undefined) finalIsTscApplicable = match.IsExcisable === true || finalIsTscApplicable;
-        console.log(`[ACCOUNTING ITEM] "${finalName}" Nepurix match: IsTaxable=${match.IsTaxable}, IsExcisable=${match.IsExcisable} => final: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
+        const parsedTax = parseAccountingItemTaxFlags(match, finalIsTaxable, finalIsTscApplicable);
+        finalIsTaxable = parsedTax.isTaxable || finalIsTaxable;
+        finalIsTscApplicable = parsedTax.isTscApplicable || finalIsTscApplicable;
+        console.log(`[ACCOUNTING ITEM] "${finalName}" Nepurix match: Tax=${match.Tax ?? null}, IsTaxable=${match.IsTaxable}, IsExcisable=${match.IsExcisable} => final: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
       }
     }
 
@@ -676,7 +699,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     remarks: `Invoice of ${radiusUsername || order.customer?.customerUniqueId} - ${order.invoiceId || order.id}${packageLabel ? ` (${packageLabel})` : ''}`,
     subTotal,
     taxableAmount,
-    discount: effectiveDiscount > 0 ? effectiveDiscount : null,
+    discount: null,
     netAmount: finalNetAmount,
     package: packageLabel || packageName,
     packageAmount: finalNetAmount,
@@ -1526,6 +1549,7 @@ async function getCustomerAccountingProfile(prisma, ispId, customerId) {
 
 module.exports = {
   taxName,
+  parseAccountingItemTaxFlags,
   resolveCustomerReseller,
   formatPaymentModeLabel,
   getEnabledAccountingClient,

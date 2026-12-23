@@ -1261,6 +1261,7 @@ async function listInventoryItemGroups(req, res, next) {
 async function syncItemsFromAccounting(req, res, next) {
     try {
         const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+        const { parseAccountingItemTaxFlags } = require('../services/accountingInvoice.service');
         const billingClients = await ServiceFactory.getActiveBillingClients(req.ispId, req.prisma);
         if (!Array.isArray(billingClients) || billingClients.length === 0) {
             return res.status(400).json({ error: 'No active accounting integration (Tshul / Nepurix) is enabled for this ISP.' });
@@ -1292,14 +1293,13 @@ async function syncItemsFromAccounting(req, res, next) {
                 const unitSymbol = src.Symbol ?? src.symbol ?? src.UnitSymbol ?? src.unitSymbol ?? src.SalesUnitSymbol ?? src.PurchaseUnitSymbol ?? null;
                 const rawQty = src.Quantity ?? src.StockQty ?? src.AvailableQty ?? src.CurrentStock ?? src.ClosingQty ?? src.Qty;
                 const parsedQty = rawQty !== undefined && rawQty !== null && !isNaN(Number(rawQty)) ? Math.max(0, Math.round(Number(rawQty))) : null;
-                const isTaxable = src.IsTaxable !== undefined ? Boolean(src.IsTaxable) : true;
-                const isTscApplied = Boolean(src.IsTSCApplied ?? src.IsExcisable ?? false);
+                const { isTaxable, isTscApplicable: isTscApplied } = parseAccountingItemTaxFlags(src, true, false);
                 const salesRate = src.SalesRate !== undefined && src.SalesRate !== null ? Number(src.SalesRate) : null;
                 const purchaseRate = src.PurchaseRate !== undefined && src.PurchaseRate !== null ? Number(src.PurchaseRate) : null;
                 const mappedType = mapAccountingGroupToInventoryType(itemGroup, itemName);
                 if (itemGroup) syncedGroups.add(String(itemGroup));
 
-                const orConds = [];
+                const orConds = [{ name: itemName }];
                 if (extId !== undefined && extId !== null) {
                     orConds.push({ accountingItemId: String(extId), accountingProvider: code });
                 }
