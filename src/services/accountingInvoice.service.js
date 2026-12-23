@@ -617,17 +617,22 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
   const allocation = allocateOrderDiscountWithGuard(itemsToUse, order, tscRate, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
 
-  const detail = allocation.lines.map(line => ({
-    item: line.itemName,
-    quantity: line.quantity || 1,
-    rate: line.rate,
-    basicAmount: line.basicAmount,
-    discountAmount: line.discountAmount > 0 ? line.discountAmount : null,
-    amount: line.newAmount,
-    tax: taxName(line.isTaxable !== false, line.isTscApplicable === true)
-  })).filter(d => d.rate > 0 || isTrial);
+  const detail = allocation.lines.map(line => {
+    const qty = line.quantity || 1;
+    const netLineAmount = round(line.newAmount);
+    const netUnitRate = qty > 1 ? round(netLineAmount / qty) : netLineAmount;
+    return {
+      item: line.itemName,
+      quantity: qty,
+      rate: netUnitRate,
+      basicAmount: netLineAmount,
+      discountAmount: null,
+      amount: netLineAmount,
+      tax: taxName(line.isTaxable !== false, line.isTscApplicable === true)
+    };
+  }).filter(d => d.rate > 0 || d.amount > 0 || isTrial);
 
-  const subTotal = allocation.subTotal;
+  const subTotal = round(allocation.netSubTotal);
   const effectiveDiscount = allocation.totalPreTaxDiscount;
   const netSubTotal = allocation.netSubTotal;
   const taxableAmount = allocation.taxableAmount;
@@ -699,7 +704,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     remarks: `Invoice of ${radiusUsername || order.customer?.customerUniqueId} - ${order.invoiceId || order.id}${packageLabel ? ` (${packageLabel})` : ''}`,
     subTotal,
     taxableAmount,
-    discount: effectiveDiscount > 0 ? effectiveDiscount : null,
+    discount: null,
     netAmount: finalNetAmount,
     package: packageLabel || packageName,
     packageAmount: finalNetAmount,
