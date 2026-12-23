@@ -699,7 +699,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
     remarks: `Invoice of ${radiusUsername || order.customer?.customerUniqueId} - ${order.invoiceId || order.id}${packageLabel ? ` (${packageLabel})` : ''}`,
     subTotal,
     taxableAmount,
-    discount: null,
+    discount: effectiveDiscount > 0 ? effectiveDiscount : null,
     netAmount: finalNetAmount,
     package: packageLabel || packageName,
     packageAmount: finalNetAmount,
