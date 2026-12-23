@@ -157,11 +157,10 @@ async function getBranchLookup(prisma, ispId) {
 }
 
 async function buildCatalogItems(prisma, ispId, sourceBranchId = null) {
+    // Include every distinct item in the ISP so Stock Requisition can request even 0-stock items
     const items = await prisma.inventoryItem.findMany({
         where: {
-            ispId: Number(ispId),
-            customerId: null,
-            status: { in: ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'RETURNED', 'REFURBISHED'] }
+            ispId: Number(ispId)
         },
         select: {
             id: true,
@@ -174,6 +173,7 @@ async function buildCatalogItems(prisma, ispId, sourceBranchId = null) {
             qty: true,
             availableQty: true,
             branchId: true,
+            customerId: true,
             salesRate: true,
             purchaseRate: true,
             serialNumber: true,
@@ -183,6 +183,7 @@ async function buildCatalogItems(prisma, ispId, sourceBranchId = null) {
         orderBy: [{ name: 'asc' }, { id: 'desc' }]
     });
 
+    const AVAILABLE_STATUSES = new Set(['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'RETURNED', 'REFURBISHED']);
     const catalogMap = new Map();
     for (const item of items) {
         const cleanName = String(item.name || '').trim();
@@ -191,7 +192,8 @@ async function buildCatalogItems(prisma, ispId, sourceBranchId = null) {
             ? `code:${String(item.itemCode).trim().toLowerCase()}`
             : `name:${cleanName.toLowerCase()}`;
 
-        const available = Math.max(0, Number(item.availableQty ?? item.qty ?? 0));
+        const isCountable = item.customerId == null && AVAILABLE_STATUSES.has(item.status);
+        const available = isCountable ? Math.max(0, Number(item.availableQty ?? item.qty ?? 0)) : 0;
         const branchMatch = sourceBranchId
             ? Number(item.branchId || 0) === Number(sourceBranchId)
             : !item.branchId;
@@ -213,11 +215,13 @@ async function buildCatalogItems(prisma, ispId, sourceBranchId = null) {
             });
         }
         const entry = catalogMap.get(key);
-        entry.totalStockQty += available;
-        if (!item.branchId) entry.hqStockQty += available;
-        if (branchMatch) {
-            entry.sourceStockQty += available;
-            if (available > 0) entry.inventoryItemId = item.id;
+        if (isCountable) {
+            entry.totalStockQty += available;
+            if (!item.branchId) entry.hqStockQty += available;
+            if (branchMatch) {
+                entry.sourceStockQty += available;
+                if (available > 0) entry.inventoryItemId = item.id;
+            }
         }
         if (!entry.unit && item.unit) entry.unit = item.unit;
         if (!entry.unitSymbol && (item.unitSymbol || item.unit)) entry.unitSymbol = item.unitSymbol || item.unit;
