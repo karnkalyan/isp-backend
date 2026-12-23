@@ -156,11 +156,31 @@ async function getBranchLookup(prisma, ispId) {
     return { branches, branchMap, isp };
 }
 
-async function buildCatalogItems(prisma, ispId, sourceBranchId = null) {
-    // Include every distinct item in the ISP so Stock Requisition can request even 0-stock items
+async function isCatalogAccountingOnly(prisma, ispId) {
+    try {
+        const setting = await prisma.iSPSettings.findFirst({
+            where: { ispId: Number(ispId), key: 'inventoryCatalogAccountingOnly' },
+            select: { value: true }
+        });
+        if (!setting || setting.value === undefined || setting.value === null) return true; // default: Accounting only
+        return String(setting.value).trim().toLowerCase() !== 'false';
+    } catch {
+        return true;
+    }
+}
+
+async function buildCatalogItems(prisma, ispId, sourceBranchId = null, accountingOnlyOverride = null) {
+    const accountingOnly = accountingOnlyOverride !== null
+        ? Boolean(accountingOnlyOverride)
+        : await isCatalogAccountingOnly(prisma, ispId);
+
+    // Include every distinct item matching accountingOnly setting so Stock Requisition can request even 0-stock items
     const items = await prisma.inventoryItem.findMany({
         where: {
-            ispId: Number(ispId)
+            ispId: Number(ispId),
+            ...(accountingOnly
+                ? { OR: [{ accountingItemId: { not: null } }, { accountingProvider: { not: null } }] }
+                : {})
         },
         select: {
             id: true,
@@ -242,10 +262,11 @@ async function getStockFlowContext(req, res, next) {
             ? Number(req.query.sourceBranchId)
             : null;
 
+        const accountingOnly = await isCatalogAccountingOnly(req.prisma, req.ispId);
         const [nextRequisitionNo, nextIssueNo, catalogItems] = await Promise.all([
             generateNextDocNo(req.prisma, req.ispId, 'stock_requisitions', 'requisitionNo', 'SR', fiscalYear),
             generateNextDocNo(req.prisma, req.ispId, 'stock_issues', 'issueNo', 'STKISU', fiscalYear),
-            buildCatalogItems(req.prisma, req.ispId, sourceBranchId)
+            buildCatalogItems(req.prisma, req.ispId, sourceBranchId, accountingOnly)
         ]);
 
         const userBranchId = req.branchId || req.user?.branchId || null;
@@ -270,7 +291,8 @@ async function getStockFlowContext(req, res, next) {
             defaultTo: { entityType: 'GLOBAL_ADMIN', orgId: null, branchId: null },
             companyInfo: isp,
             branches,
-            catalogItems
+            catalogItems,
+            inventoryCatalogAccountingOnly: accountingOnly
         });
     } catch (err) {
         next(err);
@@ -454,7 +476,14 @@ async function listRequisitions(req, res, next) {
             combined = combined.filter(r => String(r.status || '').toLowerCase() === String(status).toLowerCase());
         }
         if (requestType && requestType !== 'ALL') {
-            combined = combined.filter(r => String(r.requestType || '').toUpperCase() === String(requestType).toUpperCase());
+            const rt = String(requestType).toUpperCase();
+            if (rt === 'STOCK') {
+                combined = combined.filter(r => ['STOCK', 'MIXED'].includes(String(r.requestType || '').toUpperCase()));
+            } else if (rt === 'BALANCE_TOPUP') {
+                combined = combined.filter(r => ['BALANCE_TOPUP', 'MIXED'].includes(String(r.requestType || '').toUpperCase()));
+            } else {
+                combined = combined.filter(r => String(r.requestType || '').toUpperCase() === rt);
+            }
         }
         if (search && String(search).trim()) {
             const q = String(search).trim().toLowerCase();
@@ -503,8 +532,9 @@ async function getRequisitionById(req, res, next) {
         const r = rows?.[0];
         if (!r) return res.status(404).json({ error: 'Stock requisition not found' });
 
+        const forIssue = req.query.forIssue === 'true';
         const items = await req.prisma.$queryRawUnsafe(
-            `SELECT * FROM \`stock_requisition_items\` WHERE requisitionId = ? ORDER BY lineOrder ASC, id ASC`,
+            `SELECT * FROM \`stock_requisition_items\` WHERE requisitionId = ?${forIssue ? ` AND (itemCode IS NULL OR itemCode != 'BAL-TOPUP')` : ''} ORDER BY lineOrder ASC, id ASC`,
             r.id
         );
         const catalog = await buildCatalogItems(req.prisma, req.ispId, r.toBranchId || null);
@@ -601,6 +631,7 @@ async function createRequisition(req, res, next) {
             const catByName = new Map(catalog.map(c => [c.name.toLowerCase(), c]));
 
             for (const row of rawItems) {
+                if (row.itemCode === 'BAL-TOPUP') continue;
                 const qty = Number(row.requestedQty || 0);
                 const name = String(row.itemName || '').trim();
                 if (!name && qty <= 0) continue;
@@ -623,10 +654,34 @@ async function createRequisition(req, res, next) {
                     urgency: ['Urgent', 'High', 'Standard'].includes(row.urgency) ? row.urgency : 'Standard'
                 });
             }
+
+            const extraBalanceAmt = Number(body.balanceTopupAmount || 0);
+            if (extraBalanceAmt > 0) {
+                normalizedItems.push({
+                    inventoryItemId: null,
+                    itemName: 'Balance Top Up',
+                    itemCode: 'BAL-TOPUP',
+                    itemGroup: 'Balance Top Up',
+                    unit: 'NPR',
+                    unitSymbol: 'NPR',
+                    narration: `${body.paymentMethod || 'BANK_TRANSFER'}${body.referenceNumber ? ` Ref:${body.referenceNumber}` : ''}`,
+                    inStockQty: 0,
+                    requestedQty: extraBalanceAmt,
+                    requiredByAd: body.balanceRequiredByAd || null,
+                    requiredByBs: body.balanceRequiredByBs || (body.balanceRequiredByAd ? convertToNepaliDate(body.balanceRequiredByAd, 'YYYY-MM-DD') : null),
+                    urgency: ['Urgent', 'High', 'Standard'].includes(body.balanceUrgency) ? body.balanceUrgency : 'Standard'
+                });
+            }
+
             if (normalizedItems.length === 0) {
-                return res.status(400).json({ error: 'Please add at least one item with quantity' });
+                return res.status(400).json({ error: 'Please add at least one item or balance top-up amount' });
             }
         }
+
+        const effectiveRequestType = (requestType === 'MIXED' || (requestType === 'STOCK' && Number(body.balanceTopupAmount || 0) > 0))
+            ? 'MIXED'
+            : requestType;
+        const hasBalanceComponent = effectiveRequestType === 'BALANCE_TOPUP' || effectiveRequestType === 'MIXED';
 
         const requisitionNo = body.requisitionNo
             ? String(body.requisitionNo).trim()
@@ -639,7 +694,7 @@ async function createRequisition(req, res, next) {
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
                 Number(req.ispId),
                 requisitionNo,
-                requestType,
+                effectiveRequestType,
                 dateAd,
                 dateBs,
                 fromSel.entityType,
@@ -649,9 +704,9 @@ async function createRequisition(req, res, next) {
                 toSel.orgId,
                 toSel.branchId,
                 status,
-                requestType === 'BALANCE_TOPUP' ? String(body.paymentMethod || 'BANK_TRANSFER').toUpperCase() : null,
-                requestType === 'BALANCE_TOPUP' ? (body.referenceNumber ? String(body.referenceNumber).trim() : null) : null,
-                requestType === 'BALANCE_TOPUP' ? (body.autoCreditWallet === false ? 0 : 1) : 0,
+                hasBalanceComponent ? String(body.paymentMethod || 'BANK_TRANSFER').toUpperCase() : null,
+                hasBalanceComponent ? (body.referenceNumber ? String(body.referenceNumber).trim() : null) : null,
+                hasBalanceComponent ? (body.autoCreditWallet === false ? 0 : 1) : 0,
                 remarks,
                 Number(req.user.id)
             );
@@ -763,6 +818,7 @@ async function updateRequisition(req, res, next) {
             });
         } else {
             for (const row of rawItems) {
+                if (row.itemCode === 'BAL-TOPUP') continue;
                 const name = String(row.itemName || '').trim();
                 const qty = Number(row.requestedQty || 0);
                 if (!name && qty <= 0) continue;
@@ -783,20 +839,43 @@ async function updateRequisition(req, res, next) {
                     urgency: ['Urgent', 'High', 'Standard'].includes(row.urgency) ? row.urgency : 'Standard'
                 });
             }
-            if (!normalizedItems.length) return res.status(400).json({ error: 'At least one item is required' });
+            const extraBalanceAmt = Number(body.balanceTopupAmount || 0);
+            if (extraBalanceAmt > 0) {
+                normalizedItems.push({
+                    inventoryItemId: null,
+                    itemName: 'Balance Top Up',
+                    itemCode: 'BAL-TOPUP',
+                    itemGroup: 'Balance Top Up',
+                    unit: 'NPR',
+                    unitSymbol: 'NPR',
+                    narration: `${body.paymentMethod || 'BANK_TRANSFER'}${body.referenceNumber ? ` Ref:${body.referenceNumber}` : ''}`,
+                    inStockQty: 0,
+                    requestedQty: extraBalanceAmt,
+                    requiredByAd: body.balanceRequiredByAd || null,
+                    requiredByBs: body.balanceRequiredByBs || (body.balanceRequiredByAd ? convertToNepaliDate(body.balanceRequiredByAd, 'YYYY-MM-DD') : null),
+                    urgency: ['Urgent', 'High', 'Standard'].includes(body.balanceUrgency) ? body.balanceUrgency : 'Standard'
+                });
+            }
+            if (!normalizedItems.length) return res.status(400).json({ error: 'At least one item or balance top-up amount is required' });
         }
+
+        const effectiveRequestType = (requestType === 'MIXED' || (requestType === 'STOCK' && Number(body.balanceTopupAmount || 0) > 0))
+            ? 'MIXED'
+            : requestType;
+        const hasBalanceComponent = effectiveRequestType === 'BALANCE_TOPUP' || effectiveRequestType === 'MIXED';
 
         await req.prisma.$transaction(async (tx) => {
             await tx.$executeRawUnsafe(
                 `UPDATE \`stock_requisitions\`
                  SET requestType = ?, dateAd = ?, dateBs = ?, fromEntityType = ?, fromOrgId = ?, fromBranchId = ?,
                      toEntityType = ?, toOrgId = ?, toBranchId = ?, status = ?, paymentMethod = ?, referenceNumber = ?,
-                     remarks = ?, updatedAt = NOW(3)
+                     autoCreditWallet = ?, remarks = ?, updatedAt = NOW(3)
                  WHERE id = ?`,
-                requestType, dateAd, dateBs, fromSel.entityType, fromSel.orgId, fromSel.branchId,
+                effectiveRequestType, dateAd, dateBs, fromSel.entityType, fromSel.orgId, fromSel.branchId,
                 toSel.entityType, toSel.orgId, toSel.branchId, status,
-                requestType === 'BALANCE_TOPUP' ? String(body.paymentMethod || 'BANK_TRANSFER').toUpperCase() : null,
-                requestType === 'BALANCE_TOPUP' ? (body.referenceNumber || null) : null,
+                hasBalanceComponent ? String(body.paymentMethod || 'BANK_TRANSFER').toUpperCase() : null,
+                hasBalanceComponent ? (body.referenceNumber || null) : null,
+                hasBalanceComponent ? (body.autoCreditWallet === false ? 0 : 1) : 0,
                 remarks, id
             );
             await tx.$executeRawUnsafe(`DELETE FROM \`stock_requisition_items\` WHERE requisitionId = ?`, id);
@@ -885,16 +964,19 @@ async function actionRequisition(req, res, next) {
             return res.status(400).json({ error: 'Invalid action status (expected APPROVED or REJECTED)' });
         }
 
-        if (requisition.requestType === 'BALANCE_TOPUP' && autoCreditWallet !== false) {
+        if (['BALANCE_TOPUP', 'MIXED'].includes(requisition.requestType) && autoCreditWallet !== false) {
             const items = await req.prisma.$queryRawUnsafe(
-                `SELECT requestedQty FROM \`stock_requisition_items\` WHERE requisitionId = ? ORDER BY id ASC LIMIT 1`,
+                `SELECT requestedQty FROM \`stock_requisition_items\` WHERE requisitionId = ? AND (itemCode = 'BAL-TOPUP' OR itemGroup = 'Balance Top Up') ORDER BY id ASC LIMIT 1`,
                 id
             );
             const amount = Number(items?.[0]?.requestedQty || 0);
             const targetBranchId = requisition.fromBranchId || requisition.fromOrgId;
             if (!amount || amount <= 0 || !targetBranchId) {
-                return res.status(400).json({ error: 'Invalid balance top-up amount or requester branch' });
+                if (requisition.requestType === 'BALANCE_TOPUP') {
+                    return res.status(400).json({ error: 'Invalid balance top-up amount or requester branch' });
+                }
             }
+            if (amount > 0 && targetBranchId) {
 
             const { ensureWalletSchemaBeforeTx } = require('../utils/walletHelper');
             await ensureWalletSchemaBeforeTx(req.prisma);
@@ -961,6 +1043,7 @@ async function actionRequisition(req, res, next) {
                     );
                 }
             });
+            }
         }
 
         await req.prisma.$executeRawUnsafe(
@@ -1148,7 +1231,7 @@ async function applyStockIssueTransitEffects(tx, ispId, userId, issueNo, requisi
             }
         }
         const reqItems = await tx.$queryRawUnsafe(
-            `SELECT requestedQty, issuedQty FROM \`stock_requisition_items\` WHERE requisitionId = ?`,
+            `SELECT requestedQty, issuedQty FROM \`stock_requisition_items\` WHERE requisitionId = ? AND (itemCode IS NULL OR itemCode != 'BAL-TOPUP')`,
             requisitionId
         );
         if (reqItems.length > 0) {
@@ -1490,7 +1573,7 @@ async function receiveStockIssue(req, res, next) {
 
             if (issue.requisitionId) {
                 const reqItems = await tx.$queryRawUnsafe(
-                    `SELECT requestedQty, receivedQty FROM \`stock_requisition_items\` WHERE requisitionId = ?`,
+                    `SELECT requestedQty, receivedQty FROM \`stock_requisition_items\` WHERE requisitionId = ? AND (itemCode IS NULL OR itemCode != 'BAL-TOPUP')`,
                     issue.requisitionId
                 );
                 if (reqItems.length > 0 && reqItems.every(r => Number(r.receivedQty || 0) >= Number(r.requestedQty || 0))) {
