@@ -253,6 +253,9 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'nav_inventory_add', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_manage'] },
   { name: 'nav_inventory_bulk', menuName: 'sidebar_access_networks', legacy: ['bulk_inventory_read'], apiDeps: ['bulk_inventory_read'] },
   { name: 'nav_inventory_import', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_manage'] },
+  { name: 'nav_inventory_requisition', menuName: 'sidebar_access_networks', legacy: ['nav_finance_requests', 'inventory_read', 'billing_read'], apiDeps: ['inventory_read', 'billing_read'] },
+  { name: 'nav_inventory_stock_out', menuName: 'sidebar_access_networks', legacy: ['inventory_manage'], apiDeps: ['inventory_read', 'inventory_manage'] },
+  { name: 'nav_inventory_stock_receive', menuName: 'sidebar_access_networks', legacy: ['inventory_read', 'inventory_manage'], apiDeps: ['inventory_read'] },
   { name: 'nav_inventory_lifecycle', menuName: 'sidebar_access_networks', legacy: ['inventory_read'], apiDeps: ['inventory_read'] },
   { name: 'nav_inventory_usage', menuName: 'sidebar_access_networks', legacy: ['inventory_read', 'inventory_manage'], apiDeps: ['inventory_usage_read'] },
   { name: 'inventory_usage_read', menuName: 'inventory', legacy: ['inventory_read'] },
@@ -482,13 +485,16 @@ async function ensureUiPermissions(prisma) {
     const isFieldStaff = roleLower.includes('field staff') || roleLower.includes('field_staff');
     const isGlobalSupport = roleLower === 'global support' || roleLower === 'global_support';
     const isBranchAdmin = roleLower === 'branch admin' || roleLower === 'branch_admin';
+    const isAccountOrInventory = roleLower.includes('account') || roleLower.includes('finance') || roleLower.includes('inventory');
     const usageRecordPerms = new Set(['nav_inventory_usage', 'inventory_usage_read', 'inventory_usage_create', 'inventory_usage_approve']);
+    const stockFlowPerms = new Set(['nav_inventory_requisition', 'nav_inventory_stock_out', 'nav_inventory_stock_receive']);
     const permissionIds = missing
       .filter(definition =>
         isAdministrator ||
         definition.legacy.some(name => legacyNames.has(name)) ||
         (isFieldStaff && (definition.name === 'inventory_assigned' || definition.name === 'nav_inventory_usage' || definition.name === 'inventory_usage_read' || definition.name === 'inventory_usage_create')) ||
-        ((isGlobalSupport || isBranchAdmin) && usageRecordPerms.has(definition.name))
+        ((isGlobalSupport || isBranchAdmin) && (usageRecordPerms.has(definition.name) || stockFlowPerms.has(definition.name))) ||
+        (isAccountOrInventory && stockFlowPerms.has(definition.name))
       )
       .map(definition => createdByName.get(definition.name))
       .filter(Boolean);

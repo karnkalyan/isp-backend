@@ -487,6 +487,129 @@ async function runEnsureFinanceSchema(prisma) {
     console.warn('[FinanceSchema] Table check warning (inventory_usage_records):', err.message);
   }
 
+  try {
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`stock_requisitions\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`ispId\` INT NOT NULL,
+        \`requisitionNo\` VARCHAR(80) NOT NULL,
+        \`requestType\` VARCHAR(40) NOT NULL DEFAULT 'STOCK',
+        \`dateAd\` VARCHAR(20) NOT NULL,
+        \`dateBs\` VARCHAR(20) NOT NULL,
+        \`fromEntityType\` VARCHAR(30) NOT NULL DEFAULT 'BRANCH',
+        \`fromOrgId\` INT NULL,
+        \`fromBranchId\` INT NULL,
+        \`toEntityType\` VARCHAR(30) NOT NULL DEFAULT 'GLOBAL_ADMIN',
+        \`toOrgId\` INT NULL,
+        \`toBranchId\` INT NULL,
+        \`status\` VARCHAR(40) NOT NULL DEFAULT 'Requested',
+        \`paymentMethod\` VARCHAR(40) NULL,
+        \`referenceNumber\` VARCHAR(120) NULL,
+        \`autoCreditWallet\` TINYINT(1) NOT NULL DEFAULT 1,
+        \`remarks\` TEXT NULL,
+        \`rejectionReason\` TEXT NULL,
+        \`legacyBranchRequestId\` INT NULL,
+        \`requestedById\` INT NOT NULL,
+        \`approvedById\` INT NULL,
+        \`approvedAt\` DATETIME(3) NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        INDEX \`sr_isp_no_idx\` (\`ispId\`, \`requisitionNo\`),
+        INDEX \`sr_isp_status_idx\` (\`ispId\`, \`status\`),
+        INDEX \`sr_from_branch_idx\` (\`fromBranchId\`),
+        INDEX \`sr_to_branch_idx\` (\`toBranchId\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`stock_requisition_items\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`requisitionId\` INT NOT NULL,
+        \`lineOrder\` INT NOT NULL DEFAULT 0,
+        \`inventoryItemId\` INT NULL,
+        \`itemName\` VARCHAR(255) NOT NULL,
+        \`itemCode\` VARCHAR(100) NULL,
+        \`itemGroup\` VARCHAR(120) NULL,
+        \`unit\` VARCHAR(60) NULL,
+        \`unitSymbol\` VARCHAR(40) NULL,
+        \`batchInfo\` VARCHAR(255) NULL,
+        \`narration\` VARCHAR(255) NULL,
+        \`inStockQty\` DOUBLE NOT NULL DEFAULT 0,
+        \`requestedQty\` DOUBLE NOT NULL DEFAULT 1,
+        \`issuedQty\` DOUBLE NOT NULL DEFAULT 0,
+        \`receivedQty\` DOUBLE NOT NULL DEFAULT 0,
+        \`requiredByAd\` VARCHAR(20) NULL,
+        \`requiredByBs\` VARCHAR(20) NULL,
+        \`urgency\` VARCHAR(30) NOT NULL DEFAULT 'Standard',
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        INDEX \`sri_req_idx\` (\`requisitionId\`),
+        INDEX \`sri_item_idx\` (\`inventoryItemId\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`stock_issues\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`ispId\` INT NOT NULL,
+        \`issueNo\` VARCHAR(80) NOT NULL,
+        \`requisitionId\` INT NULL,
+        \`requisitionNo\` VARCHAR(80) NULL,
+        \`dateAd\` VARCHAR(20) NOT NULL,
+        \`dateBs\` VARCHAR(20) NOT NULL,
+        \`fromEntityType\` VARCHAR(30) NOT NULL DEFAULT 'GLOBAL_ADMIN',
+        \`fromOrgId\` INT NULL,
+        \`fromBranchId\` INT NULL,
+        \`toEntityType\` VARCHAR(30) NOT NULL DEFAULT 'BRANCH',
+        \`toOrgId\` INT NULL,
+        \`toBranchId\` INT NULL,
+        \`status\` VARCHAR(40) NOT NULL DEFAULT 'InTransit',
+        \`remarks\` TEXT NULL,
+        \`issuedById\` INT NOT NULL,
+        \`receivedById\` INT NULL,
+        \`receivedByName\` VARCHAR(150) NULL,
+        \`receivedAt\` DATETIME(3) NULL,
+        \`receiveRemarks\` TEXT NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        INDEX \`si_isp_no_idx\` (\`ispId\`, \`issueNo\`),
+        INDEX \`si_isp_status_idx\` (\`ispId\`, \`status\`),
+        INDEX \`si_req_idx\` (\`requisitionId\`),
+        INDEX \`si_to_branch_idx\` (\`toBranchId\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`stock_issue_items\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`issueId\` INT NOT NULL,
+        \`requisitionItemId\` INT NULL,
+        \`lineOrder\` INT NOT NULL DEFAULT 0,
+        \`inventoryItemId\` INT NULL,
+        \`itemName\` VARCHAR(255) NOT NULL,
+        \`itemCode\` VARCHAR(100) NULL,
+        \`itemGroup\` VARCHAR(120) NULL,
+        \`batchInfo\` VARCHAR(255) NULL,
+        \`unit\` VARCHAR(60) NULL,
+        \`unitSymbol\` VARCHAR(40) NULL,
+        \`onHandQty\` DOUBLE NOT NULL DEFAULT 0,
+        \`requestedQty\` DOUBLE NOT NULL DEFAULT 0,
+        \`issueQty\` DOUBLE NOT NULL DEFAULT 0,
+        \`receivedQty\` DOUBLE NOT NULL DEFAULT 0,
+        \`unitPrice\` DOUBLE NOT NULL DEFAULT 0,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        INDEX \`sii_issue_idx\` (\`issueId\`),
+        INDEX \`sii_req_item_idx\` (\`requisitionItemId\`),
+        INDEX \`sii_item_idx\` (\`inventoryItemId\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+  } catch (err) {
+    console.warn('[FinanceSchema] Table check warning (stock_requisitions / stock_issues):', err.message);
+  }
+
   // Widen ONTDetails.fsp from VARCHAR(20) to VARCHAR(100) so SNMP/OLT service ports never overflow
   try {
     const fspCol = await prisma.$queryRawUnsafe(

@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const inventoryController = require('../controllers/inventory.controller');
 const inventoryUsageController = require('../controllers/inventoryUsage.controller');
+const stockFlowController = require('../controllers/stockFlow.controller');
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkPermission = require('../middlewares/checkPermission');
 const checkAnyPermission = require('../middlewares/checkAnyPermission');
@@ -40,6 +41,24 @@ module.exports = (prisma) => {
     router.post('/usage-records', auth, checkAnyPermission(['inventory_usage_create', 'inventory_read', 'inventory_manage']), usageUpload.single('image'), inventoryUsageController.createUsageRecord);
     router.put('/usage-records/:id/approve', auth, checkAnyPermission(['inventory_usage_approve', 'inventory_manage']), inventoryUsageController.approveUsageRecord);
     router.put('/usage-records/:id/reject', auth, checkAnyPermission(['inventory_usage_approve', 'inventory_manage']), inventoryUsageController.rejectUsageRecord);
+
+    // Stock Requisition, Stock Out / Issue, and Stock Receive routes (must appear before /:itemId routes)
+    router.get('/stock-flow/context', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_inventory_stock_out', 'nav_inventory_stock_receive', 'nav_finance_requests', 'inventory_read', 'billing_read']), stockFlowController.getStockFlowContext);
+    router.get('/requisitions', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_finance_requests', 'inventory_read', 'billing_read']), stockFlowController.listRequisitions);
+    router.get('/requisitions/:id', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_inventory_stock_out', 'nav_finance_requests', 'inventory_read', 'billing_read']), stockFlowController.getRequisitionById);
+    router.post('/requisitions', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_finance_requests', 'inventory_read', 'inventory_manage', 'billing_read', 'branches_read']), stockFlowController.createRequisition);
+    router.put('/requisitions/:id', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_finance_requests', 'inventory_read', 'inventory_manage', 'billing_read']), stockFlowController.updateRequisition);
+    router.delete('/requisitions/:id', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_finance_requests', 'inventory_manage', 'billing_update']), stockFlowController.deleteRequisition);
+    router.post('/requisitions/:id/action', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_finance_requests', 'finance_request_approvals', 'inventory_manage', 'billing_update']), stockFlowController.actionRequisition);
+
+    router.get('/stock-issues', auth, checkAnyPermission(['nav_inventory_stock_out', 'nav_inventory_stock_receive', 'inventory_read', 'inventory_manage']), stockFlowController.listStockIssues);
+    router.get('/stock-issues/:id', auth, checkAnyPermission(['nav_inventory_stock_out', 'nav_inventory_stock_receive', 'inventory_read', 'inventory_manage']), stockFlowController.getStockIssueById);
+    router.post('/stock-issues', auth, checkAnyPermission(['nav_inventory_stock_out', 'inventory_manage']), stockFlowController.createStockIssue);
+    router.get('/stock-receives', auth, checkAnyPermission(['nav_inventory_stock_receive', 'nav_inventory_stock_out', 'inventory_read']), (req, res, next) => {
+        req.query.direction = 'RECEIVE';
+        return stockFlowController.listStockIssues(req, res, next);
+    });
+    router.post('/stock-issues/:id/receive', auth, checkAnyPermission(['nav_inventory_stock_receive', 'inventory_read', 'inventory_manage']), stockFlowController.receiveStockIssue);
 
     router.get('/', auth, checkPermission('inventory_read'), inventoryController.listInventoryItems);
     router.get('/item-groups', auth, checkPermission('inventory_read'), inventoryController.listInventoryItemGroups);

@@ -528,7 +528,10 @@ async function addInventoryItem(req, res, next) {
 async function updateInventoryItem(req, res, next) {
     try {
         const { itemId } = req.params;
-        const { type, name, serialNumber, model, ponSerialNumber, ponVendorIdIncluded, macAddress, branchId, qty, condition, vendorId } = req.body;
+        const {
+            type, name, serialNumber, model, ponSerialNumber, ponVendorIdIncluded, macAddress, branchId, qty, condition, vendorId,
+            unit, unitSymbol, itemGroup, itemCode
+        } = req.body;
         const item = await req.prisma.InventoryItem.findUnique({
             where: { id: Number(itemId) }
         });
@@ -550,6 +553,10 @@ async function updateInventoryItem(req, res, next) {
             ...(ponVendorIdIncluded !== undefined && { ponVendorIdIncluded: Boolean(ponVendorIdIncluded) }),
             ...(macAddress !== undefined && { macAddress: macAddress ? formatEponMacAddress(macAddress) : null }),
             ...(condition !== undefined && { condition: condition || null }),
+            ...(unit !== undefined && { unit: unit ? String(unit) : null }),
+            ...(unitSymbol !== undefined && { unitSymbol: unitSymbol ? String(unitSymbol) : null }),
+            ...(itemGroup !== undefined && { itemGroup: itemGroup ? String(itemGroup) : null }),
+            ...(itemCode !== undefined && { itemCode: itemCode ? String(itemCode) : null }),
             ...(vendorId !== undefined && { vendorId: vendorId === null || vendorId === '' || vendorId === 'none' ? null : Number(vendorId) }),
             updatedAt: new Date()
         };
@@ -1352,8 +1359,8 @@ async function syncItemsFromAccounting(req, res, next) {
                             status: 'IN_STOCK',
                             condition: 'Good',
                             ispId: req.ispId,
-                            qty: 1,
-                            availableQty: 1
+                            qty: parsedQty !== null ? Math.max(1, parsedQty) : 1,
+                            availableQty: parsedQty !== null ? parsedQty : 1
                         }
                     });
                     createdCount++;
