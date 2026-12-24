@@ -1714,11 +1714,8 @@ async function createCustomer(req, res, next) {
           let itemsTsc = 0;
           let taxableAmount = 0;
 
-          const devInvIds = Array.from(new Set(parsedDevices.map(d => Number(d?.inventoryItemId)).filter(Boolean)));
-          const devInvRows = devInvIds.length
-            ? await tx.inventoryItem.findMany({ where: { id: { in: devInvIds } }, select: { id: true, itemCode: true, name: true } }).catch(() => [])
-            : [];
-          const devInvMap = new Map(devInvRows.map(r => [r.id, r]));
+          const { buildDeviceInventoryLookup, resolveChargeDeviceLine } = require('../utils/deviceChargeResolver');
+          const devInvLookup = await buildDeviceInventoryLookup(tx, parsedDevices);
 
           for (const otc of otcList) {
             const unitRate = Number(customPrices[String(otc.id)] !== undefined ? customPrices[String(otc.id)] : (otc.amount || 0));
@@ -1735,52 +1732,7 @@ async function createCustomer(req, res, next) {
               taxableAmount += lineTotal + lineTsc;
             }
 
-            // Include selected inventory item name (and device SN for ONT/Router) in our system invoice item
-            const cType = String(otc.itemType || '').toUpperCase();
-            const baseOtcName = String(otc.name || 'One-Time Charge').trim();
-            let matchedDev = null;
-            const isOntOtc = cType === 'ONT' || /\bont\b/i.test(baseOtcName);
-            const isRouterOtc = cType === 'ROUTER' || /router/i.test(baseOtcName);
-            const isStbOtc = cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName);
-
-            if (isDropWire || cType === 'DROP_WIRE') {
-              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'DROPWIRE');
-            } else if (isOntOtc) {
-              matchedDev = parsedDevices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || d.type || '').toUpperCase()));
-            } else if (isRouterOtc) {
-              matchedDev = parsedDevices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || d.type || '').toUpperCase()))
-                || parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'ROUTER');
-            } else if (isStbOtc) {
-              matchedDev = parsedDevices.find(d => String(d.deviceType || d.type || '').toUpperCase() === 'STB');
-            }
-
-            const selectedDevName = String(matchedDev?.accountingItemName || matchedDev?.model || '').trim();
-            const matchedDevSerial = String(matchedDev?.serialNumber || matchedDev?.ponSerial || '').trim();
-            const matchedDevType = String(matchedDev?.deviceType || matchedDev?.type || '').toUpperCase();
-
-            let labelWithSelected = baseOtcName;
-            if (selectedDevName) {
-              if (isOntOtc || isRouterOtc) {
-                const typePrefix = ['ONT', 'ONU'].includes(matchedDevType) ? 'ONT' : (matchedDevType === 'ROUTER' ? 'Router' : 'ONT');
-                labelWithSelected = matchedDevSerial
-                  ? `${typePrefix} - ${selectedDevName} - ${matchedDevSerial}`
-                  : `${typePrefix} - ${selectedDevName}`;
-              } else if (isDropWire || cType === 'DROP_WIRE') {
-                labelWithSelected = selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()
-                  ? `Drop Wire - ${selectedDevName}`
-                  : baseOtcName;
-              } else if (selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
-                labelWithSelected = matchedDevSerial
-                  ? `${baseOtcName} - ${selectedDevName} - ${matchedDevSerial}`
-                  : `${baseOtcName} - ${selectedDevName}`;
-              }
-            }
-
-            const matchedInv = matchedDev?.inventoryItemId ? devInvMap.get(Number(matchedDev.inventoryItemId)) : null;
-            const matchedInvCode = matchedInv?.itemCode ? String(matchedInv.itemCode).trim().toUpperCase() : '';
-            const resolvedOtcRef = ((isOntOtc || isRouterOtc || isStbOtc) && matchedInvCode && matchedInvCode !== 'INT-DR')
-              ? (matchedInvCode.startsWith('INT-') ? matchedInvCode : `INT-${matchedInvCode}`)
-              : (otc.referenceId || null);
+            const { itemName: labelWithSelected, referenceId: resolvedOtcRef } = resolveChargeDeviceLine(otc, parsedDevices, devInvLookup);
 
             initialItems.push({
               itemName: isDropWire && dropWireUsed > 0 ? `${labelWithSelected} (${dropWireUsed}m x ${unitRate})` : labelWithSelected,
@@ -4157,12 +4109,9 @@ async function getCustomerById(req, res, next) {
           let itemsTsc = 0;
           let taxableAmount = 0;
           const nextDetails = [];
+          const { buildDeviceInventoryLookup, resolveChargeDeviceLine } = require('../utils/deviceChargeResolver');
           const customerDevicesList = Array.isArray(customer.devices) ? customer.devices : [];
-          const healInvIds = Array.from(new Set(customerDevicesList.map(d => Number(d?.inventoryItemId)).filter(Boolean)));
-          const healInvRows = healInvIds.length
-            ? await req.prisma.inventoryItem.findMany({ where: { id: { in: healInvIds } }, select: { id: true, itemCode: true } }).catch(() => [])
-            : [];
-          const healInvMap = new Map(healInvRows.map(r => [r.id, r]));
+          const healInvLookup = await buildDeviceInventoryLookup(req.prisma, customerDevicesList);
           for (const pItem of effectivePackageItems) {
             const amt = Number(pItem.amount || 0);
             const itemTsc = pItem.isTscApplicable === true && amt > 0 ? (amt * tscRateForHeal) / 100 : 0;
@@ -4170,48 +4119,7 @@ async function getCustomerById(req, res, next) {
             itemsTsc += itemTsc;
             if (pItem.isTaxable !== false) taxableAmount += amt + itemTsc;
 
-            const cType = String(pItem.itemType || '').toUpperCase();
-            const baseOtcName = String(pItem.name || 'One-Time Charge').trim();
-            const isDwOtc = cType === 'DROP_WIRE' || /drop\s*wire/i.test(baseOtcName) || String(pItem.referenceId || '').toUpperCase() === 'INT-DW';
-            const isOntOtc = cType === 'ONT' || /\bont\b/i.test(baseOtcName) || String(pItem.referenceId || '').toUpperCase() === 'INT-DR';
-            const isRouterOtc = cType === 'ROUTER' || /router/i.test(baseOtcName);
-            const isStbOtc = cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(baseOtcName);
-
-            let matchedDev = null;
-            if (isDwOtc) {
-              matchedDev = customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
-            } else if (isOntOtc || isRouterOtc) {
-              matchedDev = customerDevicesList.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()))
-                || customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
-            } else if (isStbOtc) {
-              matchedDev = customerDevicesList.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
-            }
-
-            const selectedDevName = String(matchedDev?.accountingItemName || [matchedDev?.brand, matchedDev?.model].filter(Boolean).join(' ') || '').trim();
-            const matchedDevSerial = String(matchedDev?.serialNumber || matchedDev?.ponSerial || '').trim();
-            const matchedDevType = String(matchedDev?.deviceType || '').toUpperCase();
-
-            let resolvedItemName = baseOtcName;
-            if (selectedDevName) {
-              if (isOntOtc || isRouterOtc) {
-                const typePrefix = ['ONT', 'ONU'].includes(matchedDevType) ? 'ONT' : (matchedDevType === 'ROUTER' ? 'Router' : 'ONT');
-                resolvedItemName = matchedDevSerial
-                  ? `${typePrefix} - ${selectedDevName} - ${matchedDevSerial}`
-                  : `${typePrefix} - ${selectedDevName}`;
-              } else if (isDwOtc && selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
-                resolvedItemName = `Drop Wire - ${selectedDevName}`;
-              } else if (selectedDevName.toLowerCase() !== baseOtcName.toLowerCase()) {
-                resolvedItemName = matchedDevSerial
-                  ? `${baseOtcName} - ${selectedDevName} - ${matchedDevSerial}`
-                  : `${baseOtcName} - ${selectedDevName}`;
-              }
-            }
-
-            const healInv = matchedDev?.inventoryItemId ? healInvMap.get(Number(matchedDev.inventoryItemId)) : null;
-            const healInvCode = healInv?.itemCode ? String(healInv.itemCode).trim().toUpperCase() : '';
-            const resolvedHealRef = ((isOntOtc || isRouterOtc || isStbOtc) && healInvCode && healInvCode !== 'INT-DR')
-              ? (healInvCode.startsWith('INT-') ? healInvCode : `INT-${healInvCode}`)
-              : (pItem.referenceId || null);
+            const { itemName: resolvedItemName, referenceId: resolvedHealRef } = resolveChargeDeviceLine(pItem, customerDevicesList, healInvLookup);
 
             nextDetails.push({
               itemName: resolvedItemName,

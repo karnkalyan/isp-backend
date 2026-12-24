@@ -753,7 +753,7 @@ async function recalculateOrderTaxesAndTotal(tx, orderId, ispId, options = {}) {
     });
 }
 
-async function resolvePackageLineItemsFromConfig(txOrPrisma, pkgPrice, { isRenewal = false, dropWireMeters = 0, isFree = false } = {}) {
+async function resolvePackageLineItemsFromConfig(txOrPrisma, pkgPrice, { isRenewal = false, dropWireMeters = 0, isFree = false, customerDevices = [] } = {}) {
     if (!pkgPrice || !pkgPrice.id) return [];
     const pkgLinks = await findPackageChargeLinks(txOrPrisma, pkgPrice.id);
     const chargeIds = pkgLinks.map(r => Number(r.B)).filter(Boolean);
@@ -774,16 +774,19 @@ async function resolvePackageLineItemsFromConfig(txOrPrisma, pkgPrice, { isRenew
         }
     } catch {}
 
+    const { buildDeviceInventoryLookup, resolveChargeDeviceLine } = require('../utils/deviceChargeResolver');
+    const devInvLookup = customerDevices.length ? await buildDeviceInventoryLookup(txOrPrisma, customerDevices) : null;
     const meters = Number(dropWireMeters || 0);
     return charges.map(c => {
         const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
         const isDw = !isRenewal && meters > 0 && isDropWireCharge(c);
         const qty = isDw ? meters : 1;
         const lineTotal = isFree ? 0 : Math.round(unitRate * qty * 100) / 100;
+        const { itemName: resolvedName, referenceId: resolvedRef } = resolveChargeDeviceLine(c, customerDevices, devInvLookup);
         return {
             id: c.id,
-            itemName: isDw ? `${c.name || 'Drop Wire'} (${meters}m x ${unitRate})` : (c.name || 'Package Charge'),
-            referenceId: c.referenceId || null,
+            itemName: isDw ? `${resolvedName} (${meters}m x ${unitRate})` : resolvedName,
+            referenceId: resolvedRef,
             itemPrice: lineTotal,
             isTaxable: c.isTaxable !== false,
             isTscApplicable: c.isTscApplicable === true
@@ -853,11 +856,13 @@ async function recalculateOrder(req, res, next) {
                 }
             }
 
+            const customerDevices = await tx.customerDevice.findMany({ where: { customerId: order.customerId } }).catch(() => []);
             const pkgLineItems = targetPkgPrice
                 ? await resolvePackageLineItemsFromConfig(tx, targetPkgPrice, {
                     isRenewal: isRenewalOrder,
                     dropWireMeters,
-                    isFree: Boolean(order.customer?.isFree)
+                    isFree: Boolean(order.customer?.isFree),
+                    customerDevices
                 })
                 : [];
 
@@ -1024,18 +1029,22 @@ async function updateCustomerDropWire(req, res, next) {
 
                 if ((nonTaxItems.length === 0 || isLegacySinglePackageRow) && linkedCharges.length > 0) {
                     const prevDwItem = (targetOrder.items || []).find(it => isDropWireCharge(it));
+                    const { buildDeviceInventoryLookup, resolveChargeDeviceLine } = require('../utils/deviceChargeResolver');
+                    const allCustDevices = await tx.customerDevice.findMany({ where: { customerId: customer.id } }).catch(() => []);
+                    const custDevInvLookup = await buildDeviceInventoryLookup(tx, allCustDevices);
                     await tx.orderDetail.deleteMany({ where: { orderId: targetOrder.id } });
                     for (const c of linkedCharges) {
                         const unitRate = Number(customPrices[String(c.id)] !== undefined ? customPrices[String(c.id)] : (c.amount || 0));
                         const isDw = isDropWireCharge(c);
                         const qty = isDw && effectiveMeters > 0 ? effectiveMeters : 1;
                         const lineTotal = Math.round(unitRate * qty * 100) / 100;
-                        const dwBase = isDw ? resolveDwBaseLabel(prevDwItem, c.name) : (c.name || 'One-Time Charge');
+                        const { itemName: resolvedDevName, referenceId: resolvedDevRef } = resolveChargeDeviceLine(c, allCustDevices, custDevInvLookup);
+                        const dwBase = isDw ? resolveDwBaseLabel(prevDwItem, resolvedDevName) : resolvedDevName;
                         await tx.orderDetail.create({
                             data: {
                                 orderId: targetOrder.id,
                                 itemName: isDw && effectiveMeters > 0 ? `${dwBase} (${effectiveMeters}m x ${unitRate})` : dwBase,
-                                referenceId: c.referenceId || null,
+                                referenceId: resolvedDevRef || null,
                                 itemPrice: lineTotal
                             }
                         });
