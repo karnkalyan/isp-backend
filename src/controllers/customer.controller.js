@@ -3926,6 +3926,37 @@ async function getCustomerById(req, res, next) {
       }
     }
 
+    // Hydrate pauseReason / pausedById / pausedByName stored via ensureFinanceSchema
+    if (Array.isArray(customer.customerSubscriptions) && customer.customerSubscriptions.length > 0) {
+      try {
+        const subIds = customer.customerSubscriptions.map(s => Number(s.id)).filter(Boolean);
+        if (subIds.length > 0) {
+          const tblRows = await req.prisma.$queryRawUnsafe(
+            `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = 'customersubscription' LIMIT 1`
+          );
+          const subTbl = tblRows?.[0]?.TABLE_NAME;
+          if (subTbl) {
+            const placeholders = subIds.map(() => '?').join(',');
+            const metaRows = await req.prisma.$queryRawUnsafe(
+              `SELECT \`id\`, \`pauseReason\`, \`pausedById\`, \`pausedByName\` FROM \`${subTbl}\` WHERE \`id\` IN (${placeholders})`,
+              ...subIds
+            );
+            const metaById = new Map((metaRows || []).map(r => [Number(r.id), r]));
+            for (const sub of customer.customerSubscriptions) {
+              const meta = metaById.get(Number(sub.id));
+              if (meta) {
+                sub.pauseReason = meta.pauseReason ?? null;
+                sub.pausedById = meta.pausedById ?? null;
+                sub.pausedByName = meta.pausedByName ?? null;
+              }
+            }
+          }
+        }
+      } catch (subMetaErr) {
+        console.warn('[getCustomerById] Subscription pause metadata lookup warning:', subMetaErr.message);
+      }
+    }
+
     // Package creation stores its configured add-ons in the explicit join
     // table. Attach those definitions to every order so profile billing can
     // show the same itemized amounts, tax and TSC rules as the invoice.

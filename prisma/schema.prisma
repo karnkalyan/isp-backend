@@ -1212,6 +1212,9 @@ model CustomerSubscription {
   planEnd            DateTime
   isPaused           Boolean                   @default(false)
   pauseDate          DateTime?
+  pauseReason        String?                   @db.Text
+  pausedById         Int?
+  pausedByName       String?
   extensionCount     Int                       @default(0)
   graceDaysBalance   Int                       @default(0)
   compensationDays   Int                       @default(0)

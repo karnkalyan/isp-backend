@@ -511,18 +511,34 @@ async function extendSubscription(req, res, next) {
 /**
  * Pause / Play functionality
  */
+async function resolveCustomerSubscriptionTable(prisma) {
+    const rows = await prisma.$queryRawUnsafe(
+        `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = 'customersubscription' LIMIT 1`
+    ).catch(() => []);
+    return rows?.[0]?.TABLE_NAME || 'CustomerSubscription';
+}
+
 async function togglePause(req, res, next) {
     const prisma = req.prisma;
     const { customerId, action } = req.body; // action: 'pause' or 'play'
+    const rawComment = req.body?.comment ?? req.body?.reason ?? req.body?.pauseReason ?? '';
+    const pauseComment = String(rawComment || '').trim();
 
     try {
+        const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
+        await ensureFinanceSchemaOnce(prisma);
+
         console.log('[SUBSCRIPTION PAUSE/PLAY] Request received', {
             customerId: Number(customerId),
             ispId: req.ispId,
-            action
+            action,
+            hasComment: Boolean(pauseComment)
         });
         if (!['pause', 'play'].includes(action)) {
             return res.status(400).json({ error: "Action must be 'pause' or 'play'" });
+        }
+        if (action === 'pause' && !pauseComment) {
+            return res.status(400).json({ error: 'Pause comment is required when pausing service' });
         }
         const subscription = await prisma.customerSubscription.findFirst({
             where: { 
@@ -536,12 +552,16 @@ async function togglePause(req, res, next) {
 
         if (!subscription) return res.status(404).json({ error: 'Active subscription not found' });
 
+        const subTable = await resolveCustomerSubscriptionTable(prisma);
+        const actorName = [req.user?.firstName, req.user?.lastName].filter(Boolean).join(' ').trim() || req.user?.name || req.user?.email || null;
+        const actorId = req.user?.id ? Number(req.user.id) : null;
+
         if (action === 'pause') {
             if (!subscription.isPaused && new Date(subscription.planEnd) <= new Date()) {
                 return res.status(400).json({ error: 'Expired subscriptions cannot be paused' });
             }
             
-            const pausedAt = new Date();
+            const pausedAt = subscription.isPaused && subscription.pauseDate ? new Date(subscription.pauseDate) : new Date();
             if (!subscription.isPaused) {
                 await prisma.$transaction(async (tx) => {
                     await tx.customerSubscription.update({
@@ -550,11 +570,30 @@ async function togglePause(req, res, next) {
                     });
                 });
             }
+            await prisma.$executeRawUnsafe(
+                `UPDATE \`${subTable}\` SET \`pauseReason\` = ?, \`pausedById\` = ?, \`pausedByName\` = ? WHERE \`id\` = ?`,
+                pauseComment,
+                actorId,
+                actorName,
+                subscription.id
+            );
+            await prisma.customerNote.create({
+                data: {
+                    customerId: Number(customerId),
+                    title: 'Service Paused',
+                    content: pauseComment,
+                    color: 'amber',
+                    createdById: actorId
+                }
+            }).catch((err) => {
+                console.warn('[SUBSCRIPTION PAUSE/PLAY] CustomerNote create warning:', err.message);
+            });
             await syncRadiusExpirationAndDisconnect(req.ispId, subscription.customer.connectionUsers, pausedAt, 'service pause');
             console.log('[SUBSCRIPTION PAUSE/PLAY] Pause synchronized', {
                 customerId: Number(customerId),
                 subscriptionId: subscription.id,
                 alreadyPaused: subscription.isPaused,
+                pauseComment,
                 radiusExpiration: formatRadiusExpiration(pausedAt),
                 timezone: 'Asia/Kathmandu'
             });
@@ -573,6 +612,10 @@ async function togglePause(req, res, next) {
                     data: { isPaused: false, pauseDate: null, planEnd: newPlanEnd }
                 });
             });
+            await prisma.$executeRawUnsafe(
+                `UPDATE \`${subTable}\` SET \`pauseReason\` = NULL, \`pausedById\` = NULL, \`pausedByName\` = NULL WHERE \`id\` = ?`,
+                subscription.id
+            ).catch(() => {});
             await syncRadiusExpirationAndDisconnect(req.ispId, subscription.customer.connectionUsers, newPlanEnd, 'service resume');
             console.log('[SUBSCRIPTION PAUSE/PLAY] Resume synchronized', {
                 customerId: Number(customerId),
@@ -582,7 +625,13 @@ async function togglePause(req, res, next) {
         }
 
 
-        res.json({ success: true, action, isPaused: action === 'pause' });
+        res.json({
+            success: true,
+            action,
+            isPaused: action === 'pause',
+            pauseReason: action === 'pause' ? pauseComment : null,
+            pausedByName: action === 'pause' ? actorName : null
+        });
     } catch (err) {
         console.error('[SUBSCRIPTION PAUSE/PLAY] Failed', {
             customerId: Number(customerId),

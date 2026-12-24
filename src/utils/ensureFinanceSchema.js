@@ -629,6 +629,21 @@ async function runEnsureFinanceSchema(prisma) {
   } catch (err) {
     console.warn('[FinanceSchema] ONTDetails.fsp widen warning:', err.message);
   }
+
+  // Ensure CustomerSubscription has pauseReason / pausedById / pausedByName columns
+  try {
+    const subTblRows = await prisma.$queryRawUnsafe(
+      `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = 'customersubscription' LIMIT 1`
+    );
+    const subTbl = subTblRows?.[0]?.TABLE_NAME;
+    if (subTbl) {
+      await ensureColumnExists(prisma, subTbl, 'pauseReason', `ALTER TABLE \`${subTbl}\` ADD COLUMN \`pauseReason\` TEXT NULL`);
+      await ensureColumnExists(prisma, subTbl, 'pausedById', `ALTER TABLE \`${subTbl}\` ADD COLUMN \`pausedById\` INT NULL`);
+      await ensureColumnExists(prisma, subTbl, 'pausedByName', `ALTER TABLE \`${subTbl}\` ADD COLUMN \`pausedByName\` VARCHAR(150) NULL`);
+    }
+  } catch (err) {
+    console.warn('[FinanceSchema] CustomerSubscription pauseReason check warning:', err.message);
+  }
 }
 
 function ensureFinanceSchemaOnce(prisma) {
