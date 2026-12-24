@@ -3136,3 +3136,25 @@ model PlatformCustomization {
   @@index([ispId], map: "pc_isp_idx")
   @@map("platform_customizations")
 }
+
+model SoftwareSupportEmailSetting {
+  id            Int      @id @default(autoincrement())
+  configKey     String   @unique @default("SOFTWARE_SUPPORT") @db.VarChar(60)
+  isEnabled     Boolean  @default(true)
+  fromName      String   @default("Simulcast Software Support") @db.VarChar(255)
+  fromEmail     String   @default("support@simulcast.com.np") @db.VarChar(255)
+  replyToEmail  String?  @db.VarChar(255)
+  toEmailsJson  String   @db.Text
+  ccEmailsJson  String?  @db.Text
+  subjectPrefix String?  @default("[Software Support]") @db.VarChar(120)
+  smtpHost      String?  @db.VarChar(255)
+  smtpPort      Int?
+  smtpSecure    Boolean?
+  smtpUser      String?  @db.VarChar(255)
+  smtpPass      String?  @db.VarChar(255)
+  updatedById   Int?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("software_support_email_settings")
+}

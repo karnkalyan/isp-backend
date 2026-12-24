@@ -719,6 +719,29 @@ async function runEnsureFinanceSchema(prisma) {
         INDEX \`pc_isp_idx\` (\`ispId\`)
       ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
     `);
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`software_support_email_settings\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`configKey\` VARCHAR(60) NOT NULL DEFAULT 'SOFTWARE_SUPPORT',
+        \`isEnabled\` BOOLEAN NOT NULL DEFAULT TRUE,
+        \`fromName\` VARCHAR(255) NOT NULL DEFAULT 'Simulcast Software Support',
+        \`fromEmail\` VARCHAR(255) NOT NULL DEFAULT 'support@simulcast.com.np',
+        \`replyToEmail\` VARCHAR(255) NULL,
+        \`toEmailsJson\` TEXT NOT NULL,
+        \`ccEmailsJson\` TEXT NULL,
+        \`subjectPrefix\` VARCHAR(120) NULL DEFAULT '[Software Support]',
+        \`smtpHost\` VARCHAR(255) NULL,
+        \`smtpPort\` INT NULL,
+        \`smtpSecure\` BOOLEAN NULL,
+        \`smtpUser\` VARCHAR(255) NULL,
+        \`smtpPass\` VARCHAR(255) NULL,
+        \`updatedById\` INT NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        UNIQUE INDEX \`software_support_email_settings_configKey_key\` (\`configKey\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
   } catch (err) {
     console.warn('[FinanceSchema] Software support / customization check warning:', err.message);
   }

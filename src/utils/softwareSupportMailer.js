@@ -2,16 +2,55 @@ const nodemailer = require('nodemailer');
 const path = require('path');
 const fs = require('fs');
 const { enqueueJob } = require('./backgroundQueue');
+const { ensureFinanceSchemaOnce } = require('./ensureFinanceSchema');
 
 const SUPPORT_EMAIL_USER = 'support@simulcast.com.np';
 const SUPPORT_EMAIL_PASS = 'support@simulcast';
-const SUPPORT_EMAIL_FROM = `"Simulcast Software Support" <${SUPPORT_EMAIL_USER}>`;
+const SUPPORT_EMAIL_FROM_NAME = 'Simulcast Software Support';
+const SUPPORT_EMAIL_FROM = `"${SUPPORT_EMAIL_FROM_NAME}" <${SUPPORT_EMAIL_USER}>`;
 const SUPPORT_EMAIL_RECIPIENTS = [
   'karnkalyan@gmail.com',
   'support@simulcast.com.np',
   'bipin@simulcast.com.np',
   'kalyan@simulcast.com.np'
 ];
+const SUPPORT_SUBJECT_PREFIX = '[Software Support]';
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isValidEmail(email = '') {
+  return EMAIL_REGEX.test(String(email || '').trim());
+}
+
+function parseEmailList(raw) {
+  let list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) list = parsed;
+      } catch {
+        list = trimmed.split(/[\s,;]+/);
+      }
+    } else {
+      list = trimmed.split(/[\s,;]+/);
+    }
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const clean = String(item || '').trim().toLowerCase();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
 
 function escapeHtml(value = '') {
   return String(value || '')
@@ -20,6 +59,69 @@ function escapeHtml(value = '') {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function getDefaultEmailConfig() {
+  return {
+    configKey: 'SOFTWARE_SUPPORT',
+    isEnabled: true,
+    fromName: SUPPORT_EMAIL_FROM_NAME,
+    fromEmail: SUPPORT_EMAIL_USER,
+    replyToEmail: SUPPORT_EMAIL_USER,
+    toEmails: [...SUPPORT_EMAIL_RECIPIENTS],
+    ccEmails: [],
+    subjectPrefix: SUPPORT_SUBJECT_PREFIX,
+    smtpHost: '',
+    smtpPort: null,
+    smtpSecure: null,
+    smtpUser: SUPPORT_EMAIL_USER,
+    smtpPass: '',
+    hasSmtpPass: false,
+    updatedAt: null
+  };
+}
+
+/**
+ * Loads the dedicated Software Support Forum email configuration from DB (falling back to defaults).
+ * This configuration applies strictly to Software Support Forum notifications only.
+ */
+async function getSoftwareSupportEmailConfig(prisma) {
+  const defaults = getDefaultEmailConfig();
+  if (!prisma) return defaults;
+
+  try {
+    await ensureFinanceSchemaOnce(prisma);
+    const row = await prisma.softwareSupportEmailSetting.findUnique({
+      where: { configKey: 'SOFTWARE_SUPPORT' }
+    });
+    if (!row) return defaults;
+
+    const toEmails = parseEmailList(row.toEmailsJson);
+    const ccEmails = parseEmailList(row.ccEmailsJson);
+
+    return {
+      configKey: row.configKey || 'SOFTWARE_SUPPORT',
+      isEnabled: row.isEnabled !== undefined ? Boolean(row.isEnabled) : true,
+      fromName: String(row.fromName || '').trim() || SUPPORT_EMAIL_FROM_NAME,
+      fromEmail: String(row.fromEmail || '').trim().toLowerCase() || SUPPORT_EMAIL_USER,
+      replyToEmail: String(row.replyToEmail || '').trim().toLowerCase(),
+      toEmails: toEmails.length > 0 ? toEmails : [...SUPPORT_EMAIL_RECIPIENTS],
+      ccEmails,
+      subjectPrefix: row.subjectPrefix !== null && row.subjectPrefix !== undefined
+        ? String(row.subjectPrefix).trim()
+        : SUPPORT_SUBJECT_PREFIX,
+      smtpHost: String(row.smtpHost || '').trim(),
+      smtpPort: row.smtpPort ? Number(row.smtpPort) : null,
+      smtpSecure: row.smtpSecure !== null && row.smtpSecure !== undefined ? Boolean(row.smtpSecure) : null,
+      smtpUser: String(row.smtpUser || '').trim(),
+      smtpPass: row.smtpPass ? String(row.smtpPass) : '',
+      hasSmtpPass: Boolean(row.smtpPass),
+      updatedAt: row.updatedAt || null
+    };
+  } catch (err) {
+    console.warn('[SoftwareSupportMailer] Failed to load DB email config, using defaults:', err.message);
+    return defaults;
+  }
 }
 
 function getTransportCandidates(fallbackHost = null, fallbackPort = null) {
@@ -52,61 +154,131 @@ function getTransportCandidates(fallbackHost = null, fallbackPort = null) {
 }
 
 /**
- * Send email using the hardcoded Simulcast support@simulcast.com.np credentials via Nodemailer.
+ * Send Software Support Forum email using the dedicated Super Admin Software Support Email configuration.
  */
-async function sendWithSupportCredentials({ subject, html, text, attachments = [], prisma = null, ispId = null }) {
-  let fallbackHost = null;
-  let fallbackPort = null;
-  if (prisma && ispId) {
-    try {
-      const smtpSettings = await prisma.iSPSettings.findMany({
-        where: { ispId: Number(ispId), key: { in: ['smtpHost', 'smtpPort'] } },
-        select: { key: true, value: true }
-      });
-      const map = Object.fromEntries(smtpSettings.map((s) => [s.key, s.value]));
-      fallbackHost = map.smtpHost || null;
-      fallbackPort = map.smtpPort || null;
-    } catch (_) {
-      // Ignore optional fallback lookup failure
-    }
+async function sendWithSupportCredentials({
+  subject,
+  html,
+  text,
+  attachments = [],
+  prisma = null,
+  ispId = null,
+  configOverride = null
+}) {
+  const savedCfg = await getSoftwareSupportEmailConfig(prisma);
+  const cfg = configOverride
+    ? {
+        ...savedCfg,
+        ...configOverride,
+        smtpPass: configOverride.clearSmtpPass
+          ? ''
+          : (String(configOverride.smtpPass || '').trim() || savedCfg.smtpPass || '')
+      }
+    : savedCfg;
+
+  if (!cfg.isEnabled && !configOverride?.forceSend) {
+    return {
+      success: false,
+      skipped: true,
+      error: 'Software Support email notifications are currently disabled.'
+    };
   }
 
-  const candidates = getTransportCandidates(fallbackHost, fallbackPort);
+  const toList = parseEmailList(cfg.toEmails).filter(isValidEmail);
+  if (toList.length === 0) {
+    return {
+      success: false,
+      error: 'No valid To recipients configured for Software Support emails.'
+    };
+  }
+  const ccList = parseEmailList(cfg.ccEmails).filter(isValidEmail);
+
+  const fromEmail = isValidEmail(cfg.fromEmail) ? String(cfg.fromEmail).trim() : SUPPORT_EMAIL_USER;
+  const fromName = String(cfg.fromName || SUPPORT_EMAIL_FROM_NAME).trim().replace(/"/g, '');
+  const fromHeader = fromName ? `"${fromName}" <${fromEmail}>` : fromEmail;
+  const replyTo = isValidEmail(cfg.replyToEmail) ? String(cfg.replyToEmail).trim() : fromEmail;
+
+  const authUser = String(cfg.smtpUser || fromEmail || SUPPORT_EMAIL_USER).trim();
+  const authPass = cfg.smtpPass || (authUser.toLowerCase() === SUPPORT_EMAIL_USER ? SUPPORT_EMAIL_PASS : '');
+
+  let candidates = [];
+  if (cfg.smtpHost && String(cfg.smtpHost).trim()) {
+    const port = Number(cfg.smtpPort || 465);
+    const secure = cfg.smtpSecure !== null && cfg.smtpSecure !== undefined
+      ? Boolean(cfg.smtpSecure)
+      : port === 465;
+    candidates = [{ host: String(cfg.smtpHost).trim(), port, secure }];
+  } else {
+    let fallbackHost = null;
+    let fallbackPort = null;
+    if (prisma && ispId) {
+      try {
+        const smtpSettings = await prisma.iSPSettings.findMany({
+          where: { ispId: Number(ispId), key: { in: ['smtpHost', 'smtpPort'] } },
+          select: { key: true, value: true }
+        });
+        const map = Object.fromEntries(smtpSettings.map((s) => [s.key, s.value]));
+        fallbackHost = map.smtpHost || null;
+        fallbackPort = map.smtpPort || null;
+      } catch (_) {
+        // Ignore optional fallback lookup failure
+      }
+    }
+    candidates = getTransportCandidates(fallbackHost, fallbackPort);
+  }
+
   let lastError = null;
 
   for (const candidate of candidates) {
     try {
-      const transporter = nodemailer.createTransport({
+      const transportConfig = {
         host: candidate.host,
         port: candidate.port,
         secure: candidate.secure,
-        auth: {
-          user: SUPPORT_EMAIL_USER,
-          pass: SUPPORT_EMAIL_PASS
-        },
         connectionTimeout: 10000,
         greetingTimeout: 10000,
         socketTimeout: 15000,
         tls: { rejectUnauthorized: false }
-      });
+      };
+      if (authUser && authPass) {
+        transportConfig.auth = { user: authUser, pass: authPass };
+      }
 
-      const info = await transporter.sendMail({
-        from: SUPPORT_EMAIL_FROM,
-        replyTo: SUPPORT_EMAIL_USER,
-        to: SUPPORT_EMAIL_RECIPIENTS.join(', '),
+      const transporter = nodemailer.createTransport(transportConfig);
+
+      const mailOptions = {
+        from: fromHeader,
+        replyTo,
+        to: toList.join(', '),
         subject,
         text,
         html,
         attachments
-      });
+      };
+      if (ccList.length > 0) {
+        mailOptions.cc = ccList.join(', ');
+      }
+
+      const info = await transporter.sendMail(mailOptions);
 
       console.log('[SoftwareSupportMailer] Email dispatched:', {
         host: candidate.host,
         port: candidate.port,
+        from: fromHeader,
+        to: toList,
+        cc: ccList,
         messageId: info.messageId,
         accepted: info.accepted
       });
-      return { success: true, messageId: info.messageId, host: candidate.host };
+      return {
+        success: true,
+        messageId: info.messageId,
+        host: candidate.host,
+        port: candidate.port,
+        resolvedFrom: fromHeader,
+        resolvedTo: toList,
+        resolvedCc: ccList
+      };
     } catch (err) {
       lastError = err;
       console.warn(`[SoftwareSupportMailer] Failed via ${candidate.host}:${candidate.port}: ${err.message}`);
@@ -115,7 +287,7 @@ async function sendWithSupportCredentials({ subject, html, text, attachments = [
 
   return {
     success: false,
-    error: lastError?.message || 'Unable to connect to mail server for support@simulcast.com.np'
+    error: lastError?.message || `Unable to connect to mail server for ${fromEmail}`
   };
 }
 
@@ -137,12 +309,26 @@ function buildScreenshotAttachments(screenshots = []) {
 }
 
 /**
- * Queues a Software Support Forum notification email to all designated Simulcast engineering recipients.
+ * Queues a Software Support Forum notification email using Super Admin Software Support Email settings.
  */
 function queueSoftwareSupportEmail(prisma, { eventType = 'CREATED', issue, comment = null, actor = null }) {
   if (!issue) return;
 
   enqueueJob(`software support email ${issue.ticketNumber} (${eventType})`, async () => {
+    const cfg = await getSoftwareSupportEmailConfig(prisma);
+    if (!cfg.isEnabled) {
+      if (eventType === 'CREATED' && prisma?.softwareSupportIssue) {
+        await prisma.softwareSupportIssue.update({
+          where: { id: issue.id },
+          data: {
+            emailSent: false,
+            emailError: 'Software Support email delivery disabled in Super Admin setup.'
+          }
+        }).catch(() => {});
+      }
+      return;
+    }
+
     const screenshots = (() => {
       try {
         return JSON.parse(issue.screenshotsJson || '[]');
@@ -170,13 +356,14 @@ function queueSoftwareSupportEmail(prisma, { eventType = 'CREATED', issue, comme
     const orgLabel = issue.isp?.companyName || `ISP #${issue.ispId}`;
     const branchLabel = issue.branch?.name ? ` / ${issue.branch.name}` : '';
 
-    const subjectPrefix = eventType === 'STATUS'
+    const eventTag = eventType === 'STATUS'
       ? `[Status: ${statusBadge}]`
       : eventType === 'COMMENT'
         ? `[Forum Reply]`
         : `[${typeBadge}]`;
 
-    const subject = `[Software Support ${issue.ticketNumber}] ${subjectPrefix} ${issue.title}`;
+    const prefixPart = cfg.subjectPrefix ? `${cfg.subjectPrefix} ` : '';
+    const subject = `${prefixPart}${issue.ticketNumber} ${eventTag} ${issue.title}`.trim();
 
     const html = `
       <div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;margin:0 auto;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;color:#0f172a;">
@@ -273,7 +460,14 @@ function queueSoftwareSupportEmail(prisma, { eventType = 'CREATED', issue, comme
 
 module.exports = {
   SUPPORT_EMAIL_USER,
+  SUPPORT_EMAIL_FROM_NAME,
+  SUPPORT_EMAIL_FROM,
   SUPPORT_EMAIL_RECIPIENTS,
+  SUPPORT_SUBJECT_PREFIX,
+  isValidEmail,
+  parseEmailList,
+  getDefaultEmailConfig,
+  getSoftwareSupportEmailConfig,
   sendWithSupportCredentials,
   queueSoftwareSupportEmail
 };

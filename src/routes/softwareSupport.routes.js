@@ -46,6 +46,10 @@ module.exports = (prisma) => {
     'support_software_forum_status'
   ]);
 
+  router.get('/email-config', auth, controller.getEmailConfig);
+  router.put('/email-config', auth, controller.updateEmailConfig);
+  router.post('/email-config/test', auth, controller.sendTestEmail);
+
   router.get('/', auth, canView, controller.listIssues);
   router.get('/:id', auth, canView, controller.getIssueById);
   router.post('/', auth, canCreateOrReply, upload.array('screenshots', 10), controller.createIssue);

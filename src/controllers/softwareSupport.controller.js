@@ -1,7 +1,18 @@
 const path = require('path');
 const fs = require('fs');
-const { ensureFinanceSchemaOnce } = require('../utils/ensureFinanceSchema');
-const { queueSoftwareSupportEmail } = require('../utils/softwareSupportMailer');
+const {
+  ensureFinanceSchemaOnce
+} = require('../utils/ensureFinanceSchema');
+const {
+  SUPPORT_EMAIL_FROM_NAME,
+  SUPPORT_SUBJECT_PREFIX,
+  isValidEmail,
+  parseEmailList,
+  getDefaultEmailConfig,
+  getSoftwareSupportEmailConfig,
+  sendWithSupportCredentials,
+  queueSoftwareSupportEmail
+} = require('../utils/softwareSupportMailer');
 const { logAudit } = require('../utils/auditLogger');
 
 const VALID_STATUSES = ['OPENED', 'ON_PROGRESS', 'REVIEW', 'CLOSED'];
@@ -452,6 +463,279 @@ async function deleteIssue(req, res) {
   });
 }
 
+function sanitizeEmailConfigResponse(cfg) {
+  return {
+    configKey: cfg.configKey || 'SOFTWARE_SUPPORT',
+    isEnabled: Boolean(cfg.isEnabled),
+    fromName: cfg.fromName || SUPPORT_EMAIL_FROM_NAME,
+    fromEmail: cfg.fromEmail || '',
+    replyToEmail: cfg.replyToEmail || '',
+    toEmails: Array.isArray(cfg.toEmails) ? cfg.toEmails : [],
+    ccEmails: Array.isArray(cfg.ccEmails) ? cfg.ccEmails : [],
+    subjectPrefix: cfg.subjectPrefix ?? SUPPORT_SUBJECT_PREFIX,
+    smtpHost: cfg.smtpHost || '',
+    smtpPort: cfg.smtpPort ? Number(cfg.smtpPort) : null,
+    smtpSecure: cfg.smtpSecure !== null && cfg.smtpSecure !== undefined ? Boolean(cfg.smtpSecure) : null,
+    smtpUser: cfg.smtpUser || '',
+    hasSmtpPass: Boolean(cfg.hasSmtpPass || cfg.smtpPass),
+    updatedAt: cfg.updatedAt || null
+  };
+}
+
+/**
+ * Super Admin ONLY: Get dedicated Software Support Forum email setup (From / To / CC / SMTP).
+ */
+async function getEmailConfig(req, res, next) {
+  try {
+    if (!req.user?.isPlatformSuperAdmin) {
+      return res.status(403).json({
+        error: 'Access denied: Software Support Email Setup is restricted to Software Team Super Admin.'
+      });
+    }
+    const cfg = await getSoftwareSupportEmailConfig(req.prisma);
+    return res.json({
+      success: true,
+      data: sanitizeEmailConfigResponse(cfg),
+      defaults: sanitizeEmailConfigResponse(getDefaultEmailConfig())
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Super Admin ONLY: Update dedicated Software Support Forum email setup (From / To / CC / SMTP).
+ */
+async function updateEmailConfig(req, res, next) {
+  try {
+    if (!req.user?.isPlatformSuperAdmin) {
+      return res.status(403).json({
+        error: 'Access denied: Software Support Email Setup is restricted to Software Team Super Admin.'
+      });
+    }
+
+    await ensureFinanceSchemaOnce(req.prisma);
+
+    const body = req.body || {};
+    const fromEmail = String(body.fromEmail || '').trim().toLowerCase();
+    if (!fromEmail || !isValidEmail(fromEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid From Email address.' });
+    }
+
+    const fromName = String(body.fromName || '').trim() || SUPPORT_EMAIL_FROM_NAME;
+    const replyToEmail = String(body.replyToEmail || '').trim().toLowerCase();
+    if (replyToEmail && !isValidEmail(replyToEmail)) {
+      return res.status(400).json({ error: `Invalid Reply-To email address: ${replyToEmail}` });
+    }
+
+    const toEmails = parseEmailList(body.toEmails);
+    if (toEmails.length === 0) {
+      return res.status(400).json({ error: 'At least one To recipient email address is required.' });
+    }
+    const invalidTo = toEmails.filter((e) => !isValidEmail(e));
+    if (invalidTo.length > 0) {
+      return res.status(400).json({ error: `Invalid To email address(es): ${invalidTo.join(', ')}` });
+    }
+
+    const ccEmails = parseEmailList(body.ccEmails);
+    const invalidCc = ccEmails.filter((e) => !isValidEmail(e));
+    if (invalidCc.length > 0) {
+      return res.status(400).json({ error: `Invalid CC email address(es): ${invalidCc.join(', ')}` });
+    }
+
+    let smtpPort = null;
+    if (body.smtpPort !== undefined && body.smtpPort !== null && String(body.smtpPort).trim() !== '') {
+      smtpPort = Number(body.smtpPort);
+      if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535) {
+        return res.status(400).json({ error: 'SMTP Port must be an integer between 1 and 65535.' });
+      }
+    }
+
+    let smtpSecure = null;
+    if (body.smtpSecure === true || body.smtpSecure === 'true') {
+      smtpSecure = true;
+    } else if (body.smtpSecure === false || body.smtpSecure === 'false') {
+      smtpSecure = false;
+    }
+
+    const existing = await req.prisma.softwareSupportEmailSetting.findUnique({
+      where: { configKey: 'SOFTWARE_SUPPORT' }
+    }).catch(() => null);
+
+    let nextSmtpPass = existing?.smtpPass || null;
+    if (body.clearSmtpPass === true) {
+      nextSmtpPass = null;
+    } else if (typeof body.smtpPass === 'string' && body.smtpPass.trim() !== '') {
+      nextSmtpPass = body.smtpPass;
+    }
+
+    const isEnabled = body.isEnabled !== undefined ? Boolean(body.isEnabled) : true;
+    const subjectPrefix = body.subjectPrefix !== undefined && body.subjectPrefix !== null
+      ? String(body.subjectPrefix).trim()
+      : SUPPORT_SUBJECT_PREFIX;
+    const smtpHost = String(body.smtpHost || '').trim() || null;
+    const smtpUser = String(body.smtpUser || '').trim() || null;
+
+    await req.prisma.softwareSupportEmailSetting.upsert({
+      where: { configKey: 'SOFTWARE_SUPPORT' },
+      create: {
+        configKey: 'SOFTWARE_SUPPORT',
+        isEnabled,
+        fromName,
+        fromEmail,
+        replyToEmail: replyToEmail || null,
+        toEmailsJson: JSON.stringify(toEmails),
+        ccEmailsJson: JSON.stringify(ccEmails),
+        subjectPrefix,
+        smtpHost,
+        smtpPort,
+        smtpSecure,
+        smtpUser,
+        smtpPass: nextSmtpPass,
+        updatedById: Number(req.user.id)
+      },
+      update: {
+        isEnabled,
+        fromName,
+        fromEmail,
+        replyToEmail: replyToEmail || null,
+        toEmailsJson: JSON.stringify(toEmails),
+        ccEmailsJson: JSON.stringify(ccEmails),
+        subjectPrefix,
+        smtpHost,
+        smtpPort,
+        smtpSecure,
+        smtpUser,
+        smtpPass: nextSmtpPass,
+        updatedById: Number(req.user.id)
+      }
+    });
+
+    await logAudit(req.prisma, req.user.id, 'SOFTWARE_SUPPORT_EMAIL_CONFIG_UPDATE', {
+      isEnabled,
+      fromEmail,
+      toEmails,
+      ccEmails
+    }, req);
+
+    const freshCfg = await getSoftwareSupportEmailConfig(req.prisma);
+    return res.json({
+      success: true,
+      message: 'Software Support email settings saved successfully.',
+      data: sanitizeEmailConfigResponse(freshCfg)
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * Super Admin ONLY: Send a test email for Software Support Forum configuration.
+ */
+async function sendTestEmail(req, res, next) {
+  try {
+    if (!req.user?.isPlatformSuperAdmin) {
+      return res.status(403).json({
+        error: 'Access denied: Software Support Email Setup is restricted to Software Team Super Admin.'
+      });
+    }
+
+    const body = req.body || {};
+    const saved = await getSoftwareSupportEmailConfig(req.prisma);
+
+    const overrideTo = body.testRecipient
+      ? parseEmailList(body.testRecipient)
+      : (body.toEmails !== undefined ? parseEmailList(body.toEmails) : saved.toEmails);
+
+    if (overrideTo.length === 0 || overrideTo.some((e) => !isValidEmail(e))) {
+      return res.status(400).json({ error: 'Please specify valid recipient email address(es) to send a test email.' });
+    }
+
+    const overrideCc = body.testRecipient
+      ? []
+      : (body.ccEmails !== undefined ? parseEmailList(body.ccEmails) : saved.ccEmails);
+
+    if (overrideCc.some((e) => !isValidEmail(e))) {
+      return res.status(400).json({ error: 'One or more CC email addresses are invalid.' });
+    }
+
+    const fromEmail = String(body.fromEmail ?? saved.fromEmail).trim().toLowerCase();
+    if (!isValidEmail(fromEmail)) {
+      return res.status(400).json({ error: 'Invalid From Email address.' });
+    }
+
+    const replyToEmail = String(body.replyToEmail ?? saved.replyToEmail ?? '').trim().toLowerCase();
+    if (replyToEmail && !isValidEmail(replyToEmail)) {
+      return res.status(400).json({ error: 'Invalid Reply-To Email address.' });
+    }
+
+    const subjectPrefix = String(body.subjectPrefix ?? saved.subjectPrefix ?? SUPPORT_SUBJECT_PREFIX).trim();
+    const subject = `${subjectPrefix ? `${subjectPrefix} ` : ''}Test Email Notification`.trim();
+
+    const dispatchRes = await sendWithSupportCredentials({
+      subject,
+      text: [
+        'This is a test email from the Software Support Forum Email Setup (Super Admin).',
+        `From: ${String(body.fromName || saved.fromName)} <${fromEmail}>`,
+        `To: ${overrideTo.join(', ')}`,
+        overrideCc.length > 0 ? `CC: ${overrideCc.join(', ')}` : '',
+        `Triggered by: ${req.user?.name || req.user?.email || 'Software Team'}`,
+        `Timestamp: ${new Date().toISOString()}`
+      ].filter(Boolean).join('\n'),
+      html: `
+        <div style="font-family:Segoe UI,Arial,sans-serif;max-width:600px;margin:0 auto;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;">
+          <div style="background:#0f172a;color:#ffffff;padding:16px 20px;">
+            <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:#94a3b8;">Software Support Forum</div>
+            <h2 style="margin:4px 0 0;font-size:16px;">Test Email Configuration Verified</h2>
+          </div>
+          <div style="padding:18px 20px;font-size:13px;color:#0f172a;background:#ffffff;">
+            <p style="margin-top:0;">This is a verification email from the <strong>Super Admin Software Support Email Setup</strong>.</p>
+            <table style="width:100%;border-collapse:collapse;font-size:13px;">
+              <tr><td style="padding:5px 0;color:#64748b;width:120px;"><strong>From</strong></td><td>${String(body.fromName || saved.fromName)} &lt;${fromEmail}&gt;</td></tr>
+              <tr><td style="padding:5px 0;color:#64748b;"><strong>To</strong></td><td>${overrideTo.join(', ')}</td></tr>
+              ${overrideCc.length > 0 ? `<tr><td style="padding:5px 0;color:#64748b;"><strong>CC</strong></td><td>${overrideCc.join(', ')}</td></tr>` : ''}
+              <tr><td style="padding:5px 0;color:#64748b;"><strong>Scope</strong></td><td>Software Support Forum Only</td></tr>
+            </table>
+          </div>
+        </div>
+      `,
+      prisma: req.prisma,
+      ispId: req.ispId,
+      configOverride: {
+        forceSend: true,
+        fromName: String(body.fromName ?? saved.fromName).trim() || SUPPORT_EMAIL_FROM_NAME,
+        fromEmail,
+        replyToEmail,
+        toEmails: overrideTo,
+        ccEmails: overrideCc,
+        smtpHost: body.smtpHost !== undefined ? String(body.smtpHost || '').trim() : saved.smtpHost,
+        smtpPort: body.smtpPort !== undefined && body.smtpPort !== '' && body.smtpPort !== null
+          ? Number(body.smtpPort)
+          : (body.smtpHost !== undefined ? null : saved.smtpPort),
+        smtpSecure: body.smtpSecure !== undefined ? body.smtpSecure : saved.smtpSecure,
+        smtpUser: body.smtpUser !== undefined ? String(body.smtpUser || '').trim() : saved.smtpUser,
+        smtpPass: typeof body.smtpPass === 'string' ? body.smtpPass : '',
+        clearSmtpPass: Boolean(body.clearSmtpPass)
+      }
+    });
+
+    if (!dispatchRes.success) {
+      return res.status(400).json({
+        success: false,
+        error: dispatchRes.error || 'Failed to send test email.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: `Test email sent successfully via ${dispatchRes.host}:${dispatchRes.port}`,
+      data: dispatchRes
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   listIssues,
   getIssueById,
@@ -459,6 +743,9 @@ module.exports = {
   addComment,
   updateStatus,
   deleteIssue,
+  getEmailConfig,
+  updateEmailConfig,
+  sendTestEmail,
   VALID_STATUSES,
   VALID_TYPES
 };
