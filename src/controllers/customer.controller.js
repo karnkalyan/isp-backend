@@ -4009,17 +4009,16 @@ async function getCustomerById(req, res, next) {
     for (const order of (customer.orders || [])) {
       const isCancelledOrder = !order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED';
       const cancelDetailItem = (order.items || []).find(it => String(it.referenceId || '').toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(it.itemName || '')));
-      const isTrialOrder = !isCancelledOrder && Number(order.totalAmount || 0) === 0;
-      const hasEarlierNonTrialOrder = firstNonTrialOrderId !== null && order.id !== firstNonTrialOrderId;
+      const isTrialOrder = Number(order.totalAmount || 0) === 0;
+      const hasEarlierNonTrialOrder = firstNonTrialOrderId !== null && order.id > firstNonTrialOrderId;
       const matchesRenewPricing = Boolean(
-        hasEarlierNonTrialOrder &&
         customer.isRechargeable &&
         Number(order.packagePrice?.renewAmountWithTax || 0) > 0 &&
         Number(order.packagePrice?.initialTotalWithTax || 0) > Number(order.packagePrice?.renewAmountWithTax || 0) &&
         Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.renewAmountWithTax)) <
           Math.abs(Number(order.totalAmount || 0) - Number(order.packagePrice.initialTotalWithTax))
       );
-      const isRenewalOrder = !isCancelledOrder && !isTrialOrder && Boolean(
+      const isRenewalOrder = !isTrialOrder && Boolean(
         hasEarlierNonTrialOrder ||
         (customer.isRechargeable && earliestAnyNonZeroOrderId !== null && order.id > earliestAnyNonZeroOrderId) ||
         matchesRenewPricing
@@ -4065,8 +4064,8 @@ async function getCustomerById(req, res, next) {
           return (rKey && nonRecurringRefs.has(rKey)) || (nKey && nonRecurringNames.has(nKey)) || isDropWireOtc(it);
         };
         const strayNonRecurring = order.items.filter(isNonRecurringChargeItem);
-        if (strayNonRecurring.length > 0 && (matchesRenewPricing || !order.isPaid)) {
-          const keptItems = order.items.filter(it => !isNonRecurringChargeItem(it));
+        const keptItems = order.items.filter(it => !isNonRecurringChargeItem(it));
+        if (strayNonRecurring.length > 0 && keptItems.some(it => !isTaxItemName(it.itemName)) && (matchesRenewPricing || !order.isPaid)) {
           hydratedOrder = { ...order, items: keptItems };
         }
       }
