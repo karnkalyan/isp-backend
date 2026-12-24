@@ -25,7 +25,7 @@ async function recalculateOltPortUsage(prisma, oltId) {
   const [oltRecord, onts] = await Promise.all([
     prisma.oLT.findUnique({
       where: { id: numericOltId },
-      include: { serviceBoards: { where: { isDeleted: false, status: 'active' } } }
+      include: { serviceBoards: { where: { status: 'active' } } }
     }),
     prisma.oNT.findMany({
       where: { oltId: numericOltId, isDeleted: false },
