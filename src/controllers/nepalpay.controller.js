@@ -356,11 +356,12 @@ async function getNepalPayStatus(req, res) {
     const isCustomer = roleStr === 'customer';
     const isGlobal = isGlobalAdminRole(req.user);
 
+    const effectiveBranchId = req.branchId ? Number(req.branchId) : (req.user?.branchId ? Number(req.user.branchId) : null);
     let showInBranch = false;
     let branchInfo = null;
-    if (!isCustomer && req.user?.branchId) {
+    if (!isCustomer && effectiveBranchId) {
       branchInfo = await prisma.branch.findUnique({
-        where: { id: Number(req.user.branchId) },
+        where: { id: effectiveBranchId },
         select: { id: true, name: true, isReseller: true, showNepalPayQr: true }
       }).catch(() => null);
       showInBranch = Boolean(branchInfo?.showNepalPayQr);
@@ -372,7 +373,7 @@ async function getNepalPayStatus(req, res) {
         ...status,
         showInCustomerPortal,
         showInBranch,
-        branchId: branchInfo?.id || req.user?.branchId || null,
+        branchId: branchInfo?.id || effectiveBranchId || null,
         branchName: branchInfo?.name || null,
         isReseller: Boolean(branchInfo?.isReseller)
       }
@@ -416,7 +417,7 @@ async function generateDynamicQr(req, res) {
 
       const targetBranchId = bodyBranchId
         ? Number(bodyBranchId)
-        : (req.user?.branchId ? Number(req.user.branchId) : null);
+        : (req.branchId ? Number(req.branchId) : (req.user?.branchId ? Number(req.user.branchId) : null));
 
       if (!targetBranchId) {
         return res.status(403).json({ success: false, error: 'Branch, organization, or reseller context is required for wallet top-up.' });
