@@ -328,7 +328,10 @@ class NepalPayQrClient {
       token
     };
 
-    const url = `${this.baseUrl}${this.generateQrPath}`;
+    const cleanBase = String(this.baseUrl || '').replace(/\/+$/, '');
+    const cleanPath = String(this.generateQrPath || '/qr/generateQR/gateway').trim();
+    const normalizedPath = cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`;
+    const url = cleanBase.endsWith(normalizedPath) ? cleanBase : `${cleanBase}${normalizedPath}`;
     const basicAuth = Buffer.from(`${this.username}:${this.password}`).toString('base64');
 
     let response;
@@ -337,14 +340,28 @@ class NepalPayQrClient {
         timeout: Number(this.config.timeout || 15000),
         headers: {
           'Content-Type': 'application/json',
+          Accept: 'application/json, text/plain, */*',
+          'User-Agent': 'ISP-Billing-NepalPay/1.0',
           Authorization: `Basic ${basicAuth}`
         }
       });
     } catch (httpErr) {
       const status = httpErr?.response?.status;
       const errBody = httpErr?.response?.data;
+      console.error('[NEPALPAY_QR] NCHL HTTP error:', { url, status, errBody });
       const code = errBody?.responseCode || '';
-      const msg = errBody?.responseMessage || errBody?.message || httpErr.message;
+      const rawText = typeof errBody === 'string'
+        ? errBody.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220)
+        : '';
+      const msg =
+        errBody?.responseMessage ||
+        errBody?.responseDescription ||
+        errBody?.responseDesc ||
+        errBody?.message ||
+        errBody?.error_description ||
+        errBody?.error ||
+        rawText ||
+        httpErr.message;
       throw new Error(`NCHL Gateway QR error${status ? ` (${status})` : ''}: ${code ? `${code} - ` : ''}${msg}`);
     }
 
@@ -373,7 +390,10 @@ class NepalPayQrClient {
       return null;
     }
 
-    const url = `${this.baseUrl}${this.statusCheckPath}`;
+    const cleanBase = String(this.baseUrl || '').replace(/\/+$/, '');
+    const cleanPath = String(this.statusCheckPath || '').trim();
+    const normalizedPath = cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`;
+    const url = cleanBase.endsWith(normalizedPath) ? cleanBase : `${cleanBase}${normalizedPath}`;
     const basicAuth = Buffer.from(`${this.username}:${this.password}`).toString('base64');
 
     const payload = {
@@ -386,6 +406,8 @@ class NepalPayQrClient {
       timeout: Number(this.config.timeout || 15000),
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json, text/plain, */*',
+        'User-Agent': 'ISP-Billing-NepalPay/1.0',
         Authorization: `Basic ${basicAuth}`
       }
     });

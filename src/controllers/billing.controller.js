@@ -1250,6 +1250,7 @@ async function cancelInvoice(req, res, next) {
         reason,
         releaseInvoiceNumber = true,
         deductionAmount = 0,
+        refundableAmount,
         adjustNextInvoiceDates = true,
         nextOrderId,
         nextPackageStart,
@@ -1635,6 +1636,7 @@ async function cancelInvoice(req, res, next) {
                 ispId: req.ispId,
                 order,
                 deductionAmount: Number(deductionAmount || 0),
+                ...(refundableAmount !== undefined ? { refundableAmount } : {}),
                 performedById: req.user?.id || null,
                 performedByName: req.user?.name || req.user?.email || `User #${req.user?.id || 0}`,
                 reason: cleanReason
@@ -1713,6 +1715,7 @@ async function getCancelInvoicePreview(req, res, next) {
         const {
             ensureWalletSchemaBeforeTx,
             findWalletDeductionForOrder,
+            resolveOrderWalletTarget,
             roundMoney
         } = require('../utils/walletHelper');
         await ensureWalletSchemaBeforeTx(prisma);
@@ -1731,7 +1734,10 @@ async function getCancelInvoicePreview(req, res, next) {
         });
         if (!order) return res.status(404).json({ error: 'Invoice not found or access denied' });
 
-        const walletDeduction = await findWalletDeductionForOrder(prisma, { ispId: req.ispId, order });
+        const [walletDeduction, walletTarget] = await Promise.all([
+            findWalletDeductionForOrder(prisma, { ispId: req.ispId, order }),
+            resolveOrderWalletTarget(prisma, { ispId: req.ispId, order })
+        ]);
         const originalDeducted = roundMoney(walletDeduction?.amount || 0);
 
         const startRaw = order.packageStart || order.orderDate;
@@ -1822,7 +1828,10 @@ async function getCancelInvoicePreview(req, res, next) {
         res.json({
             orderId: order.id,
             originalDeducted,
-            entityType: walletDeduction?.fromEntityType || null,
+            hasLedgerDeduction: Boolean(walletDeduction && originalDeducted > 0),
+            entityType: walletDeduction?.fromEntityType || walletTarget?.entityType || null,
+            branchId: walletDeduction?.fromBranchId || walletTarget?.branchId || null,
+            entityName: walletTarget?.entityName || null,
             usedDays,
             totalDays,
             suggestedDeduction,
