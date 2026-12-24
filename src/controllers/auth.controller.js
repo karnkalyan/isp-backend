@@ -422,10 +422,14 @@ async function me(req, res) {
     }
 
     const safeUser = serializeAuthUser(user);
+    safeUser.platformDisabledPermissions = safeUser.isPlatformSuperAdmin
+      ? []
+      : (req.user?.platformDisabledPermissions || []);
     res.json({
       user: safeUser,
       impersonating: Boolean(req.cookies?.impersonator_token),
-      defaultReadPermissions: Boolean(req.defaultReadPermissions)
+      defaultReadPermissions: Boolean(req.defaultReadPermissions),
+      platformDisabledPermissions: safeUser.platformDisabledPermissions
     });
   } catch (error) {
     console.error('Error fetching user profile:', error);

@@ -165,6 +165,7 @@ model ISP {
   walletTransactions   WalletTransaction[]
   softwareSupportIssues SoftwareSupportIssue[]
   platformCustomization PlatformCustomization?
+  customReportTemplates CustomReportTemplate[]
 }
 
 // ==================== USER MODEL ====================
@@ -3157,4 +3158,27 @@ model SoftwareSupportEmailSetting {
   updatedAt     DateTime @updatedAt
 
   @@map("software_support_email_settings")
+}
+
+model CustomReportTemplate {
+  id                   Int      @id @default(autoincrement())
+  ispId                Int
+  name                 String   @db.VarChar(180)
+  description          String?  @db.Text
+  dataSource           String   @db.VarChar(60)
+  conditionsJson       String   @db.Text
+  columnsJson          String   @db.Text
+  dashboardWidgetsJson String?  @db.Text
+  sortField            String?  @db.VarChar(80)
+  sortDirection        String?  @default("desc") @db.VarChar(10)
+  isActive             Boolean  @default(true)
+  isVisibleToIsp       Boolean  @default(true)
+  createdById          Int?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "crt_isp_fkey")
+
+  @@index([ispId, isActive], map: "crt_isp_active_idx")
+  @@map("custom_report_templates")
 }

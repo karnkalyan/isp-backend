@@ -54,8 +54,27 @@ module.exports = (prisma) => {
   router.put('/:id', checkPermission('lead_update'), updateLead);
   router.delete('/:id', checkPermission('lead_delete'), deleteLead);
   router.post('/:id/convert', checkPermission('customer_create'), convertLeadToCustomer);
-  router.get('/reports/data', checkPermission('lead_read'), getLeadReports);
-  router.get('/reports/export', checkPermission('lead_read'), exportLeadReport);
+  const checkLeadReportAllowed = async (req, res, next) => {
+    if (req.user?.isPlatformSuperAdmin) return next();
+    try {
+      const { getStoredCustomizationCached } = require('../controllers/platformCustomization.controller');
+      const cfg = await getStoredCustomizationCached(prisma, req.ispId);
+      if (Array.isArray(cfg?.hiddenPages) && cfg.hiddenPages.includes('/leads/reports')) {
+        return res.status(403).json({ error: 'Lead Reports page has been disabled by Platform Setup.' });
+      }
+      const disabledPerms = new Set((cfg?.disabledPermissions || []).map((p) => String(p).toLowerCase()));
+      if (disabledPerms.has('nav_leads_reports')) {
+        return res.status(403).json({ error: 'Lead Reports permission has been disabled by Platform Setup.' });
+      }
+      if (req.path.includes('/export') && disabledPerms.has('export_data')) {
+        return res.status(403).json({ error: 'Data export has been disabled by Platform Setup.' });
+      }
+    } catch (_) {}
+    return next();
+  };
+
+  router.get('/reports/data', checkPermission('lead_read'), checkLeadReportAllowed, getLeadReports);
+  router.get('/reports/export', checkPermission('lead_read'), checkLeadReportAllowed, exportLeadReport);
 
   // Bulk import endpoint
   router.post('/import',

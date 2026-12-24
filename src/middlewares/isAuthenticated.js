@@ -202,14 +202,34 @@ const isAuthenticatedMiddleware = (prisma) => {
       isPlatformSuperAdmin ? [] : user.userPermissions
     );
 
+    let platformDisabledPermissions = [];
+    if (!isPlatformSuperAdmin && user.ispId) {
+      try {
+        const { getStoredCustomizationCached } = require('../controllers/platformCustomization.controller');
+        const cfg = await getStoredCustomizationCached(prisma, user.ispId);
+        if (Array.isArray(cfg?.disabledPermissions)) {
+          platformDisabledPermissions = cfg.disabledPermissions;
+        }
+      } catch (_) {}
+    }
+
+    const disabledSet = new Set(platformDisabledPermissions.map((p) => String(p).toLowerCase()));
+    const finalPermissions = isPlatformSuperAdmin
+      ? resolvedPermissions.permissionNames
+      : resolvedPermissions.permissionNames.filter((p) => !disabledSet.has(String(p).toLowerCase()));
+    const finalDenied = isPlatformSuperAdmin
+      ? []
+      : [...new Set([...resolvedPermissions.deniedPermissionNames, ...platformDisabledPermissions])];
+
     // 5) Attach normalized auth context
     req.user = {
       id: user.id,
       email: user.email,
       role: user.role?.name ?? null,
       isPlatformSuperAdmin,
-      permissions: resolvedPermissions.permissionNames,
-      deniedPermissions: isPlatformSuperAdmin ? [] : resolvedPermissions.deniedPermissionNames,
+      permissions: finalPermissions,
+      deniedPermissions: finalDenied,
+      platformDisabledPermissions,
       ispId: user.ispId,
       branchId: user.branchId, // User's primary branch
       departmentId: user.departmentId || null,

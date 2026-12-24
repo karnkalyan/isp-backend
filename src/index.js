@@ -206,6 +206,7 @@ app.use('/reports', require('./routes/report.routes')(prisma));
 app.use('/import', importRouter(prisma));
 app.use('/software-support', require('./routes/softwareSupport.routes')(prisma));
 app.use('/platform-customization', require('./routes/platformCustomization.routes')(prisma));
+app.use('/custom-reports', require('./routes/dynamicReports.routes')(prisma));
 
 app.use('/api/users', usersRouter(prisma));
 app.use('/api/auth', authRouter(prisma));
@@ -274,6 +275,7 @@ app.use('/api/reports', require('./routes/report.routes')(prisma));
 app.use('/api/import', importRouter(prisma));
 app.use('/api/software-support', require('./routes/softwareSupport.routes')(prisma));
 app.use('/api/platform-customization', require('./routes/platformCustomization.routes')(prisma));
+app.use('/api/custom-reports', require('./routes/dynamicReports.routes')(prisma));
 
 
 // JSON 404 handler for unmatched API routes

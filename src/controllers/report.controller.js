@@ -355,19 +355,7 @@ async function getTasksReport(req, res, next) {
             createdAt: 'Created Date'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="tasks_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'tasks_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Tasks Enhancement Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Tasks Enhancement Report', 'tasks_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -432,19 +420,7 @@ async function getTicketsReport(req, res, next) {
             resolvedAt: 'Resolved At'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="tickets_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'tickets_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Tickets Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Tickets Report', 'tickets_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -486,19 +462,7 @@ async function getInventoryReport(req, res, next) {
             usedQuantity: 'Used Qty'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="inventory_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'inventory_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Bulk Stock Inventory Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Bulk Stock Inventory Report', 'inventory_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -553,19 +517,7 @@ async function getDrumsReport(req, res, next) {
             manufacturer: 'Manufacturer'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="drums_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'drums_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Fiber Cable Drums Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Fiber Cable Drums Report', 'drums_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -634,19 +586,7 @@ async function getUsersPerformanceReport(req, res, next) {
             ticketsResolved: 'Tickets Resolved'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="users_performance_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'users_performance_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'User Productivity Performance Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'User Productivity Performance Report', 'users_performance_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -689,19 +629,7 @@ async function getBranchesReport(req, res, next) {
             ticketsClosed: 'Tickets Closed/Resolved'
         };
 
-        const isp = await getIspInfo(req);
-        if (format === 'csv') {
-            const csv = convertToCSV(withIspRows(reportData, headers, isp), headers);
-            res.setHeader('Content-Type', 'text/csv');
-            res.setHeader('Content-Disposition', 'attachment; filename="branches_report.csv"');
-            return res.send(csv);
-        } else if (format === 'excel' || format === 'xlsx') {
-            return await sendExcelResponse(res, 'branches_report', withIspRows(reportData, headers, isp), headers);
-        } else if (format === 'pdf') {
-            return sendPDFResponse(res, 'Branch Performance Statistics Report', reportData, headers, isp);
-        }
-
-        res.json({ isp, data: reportData });
+        return exportRows(req, res, 'Branch Performance Statistics Report', 'branches_report', reportData, headers);
     } catch (err) {
         next(err);
     }
@@ -742,20 +670,47 @@ async function getOverviewReport(req, res, next) {
 }
 
 function isSuperAdminRole(req) {
+    if (req.user?.isPlatformSuperAdmin) return true;
     const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
     return ['super_admin', 'super admin', 'superadmin'].includes(roleStr);
+}
+
+function getPermittedReportColumns(req, reportKeyOverride = null) {
+    if (req.user?.isPlatformSuperAdmin) return null;
+    const reportKey = reportKeyOverride || req.reportKey;
+    const cols = req.platformCustomization?.reportColumns?.[reportKey];
+    return Array.isArray(cols) && cols.length > 0 ? cols : null;
 }
 
 async function exportRows(req, res, title, filename, reportData, headers) {
     const isp = await getIspInfo(req);
     const format = req.query.format;
-    let safeHeaders = headers;
-    let safeData = reportData;
+    let safeHeaders = headers || {};
+    let safeData = Array.isArray(reportData) ? reportData : [];
+
+    const allowedCols = getPermittedReportColumns(req);
+    if (allowedCols) {
+        const allowedSet = new Set(allowedCols);
+        const filteredEntries = Object.entries(safeHeaders).filter(([k]) => allowedSet.has(k));
+        if (filteredEntries.length > 0) {
+            safeHeaders = Object.fromEntries(filteredEntries);
+            const activeKeys = new Set(Object.keys(safeHeaders));
+            safeData = safeData.map((row) => {
+                if (!row || typeof row !== 'object') return row;
+                const copy = {};
+                for (const key of activeKeys) {
+                    if (Object.prototype.hasOwnProperty.call(row, key)) copy[key] = row[key];
+                }
+                return copy;
+            });
+        }
+    }
+
     if (format && format !== 'json' && !isSuperAdminRole(req)) {
         safeHeaders = Object.fromEntries(
-            Object.entries(headers || {}).filter(([k]) => !['phone', 'phoneNumber', 'mobile', 'primaryMobile'].includes(k))
+            Object.entries(safeHeaders).filter(([k]) => !['phone', 'phoneNumber', 'mobile', 'primaryMobile'].includes(k))
         );
-        safeData = (reportData || []).map(row => {
+        safeData = safeData.map(row => {
             if (!row || typeof row !== 'object') return row;
             const copy = { ...row };
             delete copy.phone;
@@ -777,7 +732,7 @@ async function exportRows(req, res, title, filename, reportData, headers) {
     if (format === 'pdf') {
         return sendPDFResponse(res, title, safeData, safeHeaders, isp);
     }
-    return res.json({ isp, data: reportData });
+    return res.json({ isp, data: safeData, allowedColumns: allowedCols });
 }
 
 async function getLeadsReport(req, res, next) {
@@ -1793,6 +1748,7 @@ async function getCollectionsReport(req, res, next) {
             success: true,
             data: {
                 isGlobal: !req.branchId,
+                allowedColumns: getPermittedReportColumns(req, 'collections'),
                 summary,
                 rows: paginatedRows,
                 pagination: {
@@ -2340,6 +2296,7 @@ async function getInvoicesReport(req, res, next) {
             success: true,
             data: {
                 isGlobal: !req.branchId,
+                allowedColumns: getPermittedReportColumns(req, 'invoices'),
                 summary,
                 rows: paginatedRows,
                 pagination: { page: safePage, limit: pageSize, total, totalPages },
@@ -3129,5 +3086,11 @@ module.exports = {
     getSmsLogsReport,
     getExternalPaymentsReport,
     getCollectionsReport,
-    getInvoicesReport
+    getInvoicesReport,
+    exportRows,
+    convertToCSV,
+    sendExcelResponse,
+    sendPDFResponse,
+    getIspInfo,
+    withIspRows
 };

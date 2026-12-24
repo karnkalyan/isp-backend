@@ -3,13 +3,16 @@ const router = express.Router();
 const reportController = require('../controllers/report.controller');
 const isAuthenticated = require('../middlewares/isAuthenticated');
 const checkAnyPermission = require('../middlewares/checkAnyPermission');
-const { getStoredCustomization } = require('../controllers/platformCustomization.controller');
+const { getStoredCustomizationCached } = require('../controllers/platformCustomization.controller');
 
 function checkPermittedReport(prisma, reportKey, pagePaths = ['/reports']) {
     return async (req, res, next) => {
         try {
+            req.reportKey = reportKey;
             if (req.user?.isPlatformSuperAdmin) return next();
-            const cfg = await getStoredCustomization(prisma, req.ispId);
+            const cfg = await getStoredCustomizationCached(prisma, req.ispId);
+            req.platformCustomization = cfg;
+
             const hiddenPages = Array.isArray(cfg.hiddenPages) ? cfg.hiddenPages : [];
             if (pagePaths.some((p) => hiddenPages.includes(p))) {
                 return res.status(403).json({ error: 'This report page has been disabled by Platform Setup.' });
@@ -17,6 +20,13 @@ function checkPermittedReport(prisma, reportKey, pagePaths = ['/reports']) {
             const permitted = cfg.permittedPageItems?.reports;
             if (Array.isArray(permitted) && permitted.length > 0 && reportKey !== 'overview' && !permitted.includes(reportKey)) {
                 return res.status(403).json({ error: `Report type '${reportKey}' is not permitted.` });
+            }
+            const fmt = String(req.query?.format || '').toLowerCase();
+            if (fmt && fmt !== 'json') {
+                const disabledPerms = new Set((cfg.disabledPermissions || []).map((p) => String(p).toLowerCase()));
+                if (disabledPerms.has('export_data')) {
+                    return res.status(403).json({ error: 'Data export has been disabled by Platform Setup.' });
+                }
             }
             return next();
         } catch {
