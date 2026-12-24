@@ -4260,11 +4260,19 @@ async function getCustomerById(req, res, next) {
     // Enrich serviceDetails, inventoryItems, portalUser, realtime network status, and ONT optical levels in parallel
     const deviceSerials = Array.from(new Set(
       (customer.devices || [])
-        .flatMap(d => [String(d?.serialNumber || '').trim(), String(d?.ponSerial || '').trim()])
+        .flatMap(d => [
+          String(d?.serialNumber || '').trim(),
+          String(d?.ponSerial || '').trim(),
+          String(d?.macAddress || '').trim()
+        ])
+        .flatMap(s => s ? [s, s.toLowerCase(), s.toUpperCase()] : [])
         .filter(s => s && !['null', 'undefined', 'n/a'].includes(s.toLowerCase()))
     ));
     const ontWhereOr = [{ customerId: id }];
-    if (deviceSerials.length > 0) ontWhereOr.push({ serialNumber: { in: deviceSerials } });
+    if (deviceSerials.length > 0) {
+      ontWhereOr.push({ serialNumber: { in: deviceSerials } });
+      ontWhereOr.push({ macAddress: { in: deviceSerials } });
+    }
 
     const [, inventoryItems, portalUser, realtimeNet, ontRows, tr069Rows] = await Promise.all([
       enrichServiceDetailsWithVlans(req.prisma, customer),
@@ -4278,7 +4286,15 @@ async function getCustomerById(req, res, next) {
         ? req.prisma.oNT.findMany({
             where: { ispId: customer.ispId, isDeleted: false, OR: ontWhereOr },
             orderBy: { lastSync: 'desc' },
-            select: { serialNumber: true, rxPower: true, txPower: true }
+            select: {
+              oltId: true,
+              ontId: true,
+              servicePort: true,
+              serialNumber: true,
+              rxPower: true,
+              txPower: true,
+              ontDetails: { select: { fsp: true, ontId: true } }
+            }
           }).catch(() => [])
         : Promise.resolve([]),
       deviceSerials.length > 0 && req.prisma.tr069Device
@@ -4288,6 +4304,31 @@ async function getCustomerById(req, res, next) {
           }).catch(() => [])
         : Promise.resolve([])
     ]);
+
+    // Ensure Network Infrastructure card shows accurate PON port usage (never subscriber count > totalPorts) and resolves missing oltPort from ONT
+    if (Array.isArray(customer.serviceDetails) && customer.serviceDetails.length > 0) {
+      for (const sd of customer.serviceDetails) {
+        if (!sd.oltPort) {
+          const matchedOnt = (ontRows || []).find(o => !sd.oltId || Number(o.oltId) === Number(sd.oltId));
+          const resolvedPort = matchedOnt?.ontDetails?.fsp || matchedOnt?.servicePort || null;
+          if (resolvedPort) sd.oltPort = String(resolvedPort).split(':')[0].trim();
+        }
+        if (sd.olt && Number(sd.olt.usedPorts || 0) > Number(sd.olt.totalPorts || 0) && req.prisma.oNT) {
+          const oltOnts = await req.prisma.oNT.findMany({
+            where: { oltId: Number(sd.olt.id), isDeleted: false },
+            select: { servicePort: true, ontDetails: { select: { fsp: true } } }
+          }).catch(() => []);
+          const uniquePorts = new Set();
+          for (const o of oltOnts) {
+            const p = String(o.ontDetails?.fsp || o.servicePort || '').split(':')[0].trim();
+            if (/^\d+\/\d+(\/\d+)?$/.test(p)) uniquePorts.add(p);
+          }
+          const totalP = Number(sd.olt.totalPorts || 0);
+          sd.olt.usedPorts = totalP > 0 ? Math.min(totalP, uniquePorts.size) : uniquePorts.size;
+          sd.olt.availablePorts = Math.max(0, totalP - sd.olt.usedPorts);
+        }
+      }
+    }
 
     const matchedOntWithPower = (ontRows || []).find(
       row =>
@@ -4714,7 +4755,13 @@ async function updateCustomer(req, res, next) {
       if (vlanPriority !== undefined) serviceData.vlanPriority = vlanPriority;
       if (oltId !== undefined) serviceData.oltId = oltId ? Number(oltId) : null;
       if (splitterId !== undefined) serviceData.splitterId = splitterId ? Number(splitterId) : null;
-      if (oltPort !== undefined) serviceData.oltPort = oltPort ? String(oltPort) : null;
+      if (oltPort !== undefined) {
+        const cleanOltPort = oltPort ? String(oltPort).trim() : '';
+        if (cleanOltPort && !/^\d+\/\d+(?:\/\d+)?$/.test(cleanOltPort)) {
+          return res.status(400).json({ error: 'Invalid OLT port format. Use frame/slot/port (e.g. 0/0/2) or slot/port.' });
+        }
+        serviceData.oltPort = cleanOltPort || null;
+      }
       if (splitterPort !== undefined) serviceData.splitterPort = splitterPort ? String(splitterPort) : null;
       if (serviceConn) {
         await req.prisma.customerServiceConnection.update({

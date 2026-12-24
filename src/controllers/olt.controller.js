@@ -3,14 +3,79 @@ const { getBranchFilter } = require('../utils/branchHelper');
 
 function parseServicePort(servicePort) {
   if (!servicePort) return null;
-  const parts = servicePort.split('/');
-  if (parts.length !== 3) return null;
+  const cleanPort = String(servicePort).split(':')[0].trim();
+  const parts = cleanPort.split('/').map(p => Number(p.trim()));
+  if (parts.some(n => Number.isNaN(n))) return null;
+  if (parts.length === 3) {
+    return { frame: parts[0], slot: parts[1], port: parts[2] };
+  }
+  if (parts.length === 2) {
+    return { frame: 0, slot: parts[0], port: parts[1] };
+  }
+  return null;
+}
 
-  return {
-    frame: Number(parts[0]), // ignored
-    slot: Number(parts[1]),  // service board slot
-    port: Number(parts[2])   // physical PON port
-  };
+/**
+ * Recompute OLT & serviceBoard physical PON port usage from unique PON ports (NOT ONT/subscriber count).
+ */
+async function recalculateOltPortUsage(prisma, oltId) {
+  const numericOltId = Number(oltId);
+  if (!numericOltId) return null;
+
+  const [oltRecord, onts] = await Promise.all([
+    prisma.oLT.findUnique({
+      where: { id: numericOltId },
+      include: { serviceBoards: { where: { isDeleted: false, status: 'active' } } }
+    }),
+    prisma.oNT.findMany({
+      where: { oltId: numericOltId, isDeleted: false },
+      select: { servicePort: true, status: true, ontDetails: { select: { fsp: true } } }
+    })
+  ]);
+  if (!oltRecord) return null;
+
+  const uniqueOltPorts = new Set();
+  const slotPortSets = new Map();
+  let activeOntsCount = 0;
+
+  for (const o of onts) {
+    if (String(o.status || '').toLowerCase() === 'online') activeOntsCount++;
+    const rawPort = o.ontDetails?.fsp || o.servicePort || '';
+    const parsed = parseServicePort(rawPort);
+    if (!parsed) continue;
+    uniqueOltPorts.add(`${parsed.frame}/${parsed.slot}/${parsed.port}`);
+    if (!slotPortSets.has(parsed.slot)) slotPortSets.set(parsed.slot, new Set());
+    slotPortSets.get(parsed.slot).add(`${parsed.slot}/${parsed.port}`);
+  }
+
+  for (const board of (oltRecord.serviceBoards || [])) {
+    const usedBoardPorts = Math.min(board.portCount || 0, (slotPortSets.get(board.slot) || new Set()).size);
+    const availBoardPorts = Math.max(0, (board.portCount || 0) - usedBoardPorts);
+    await prisma.serviceBoard.update({
+      where: { id: board.id },
+      data: { usedPorts: usedBoardPorts, availablePorts: availBoardPorts }
+    }).catch(() => {});
+  }
+
+  const totalPorts = Number(oltRecord.totalPorts || 0) ||
+    (oltRecord.serviceBoards || []).reduce((s, b) => s + Number(b.portCount || 0), 0);
+  const usedPorts = totalPorts > 0 ? Math.min(totalPorts, uniqueOltPorts.size) : uniqueOltPorts.size;
+  const availablePorts = Math.max(0, totalPorts - usedPorts);
+
+  await prisma.oLT.update({
+    where: { id: numericOltId },
+    data: {
+      usedPorts,
+      availablePorts,
+      totalSubscribers: onts.length,
+      activeSubscribers: activeOntsCount,
+      lastSeen: new Date(),
+      status: 'online',
+      updatedAt: new Date()
+    }
+  });
+
+  return { usedPorts, availablePorts, totalPorts, totalSubscribers: onts.length, activeSubscribers: activeOntsCount };
 }
 
 
@@ -1977,24 +2042,7 @@ async function syncOntsFromOlt(req, res, next) {
         }
       }
 
-      const activeOntsCount = await prisma.oNT.count({
-        where: {
-          oltId,
-          isDeleted: false,
-          status: 'online'
-        }
-      });
-
-      await prisma.oLT.update({
-        where: { id: oltId },
-        data: {
-          usedPorts: activeOntsCount,
-          availablePorts: Math.max(0, (olt.totalPorts || 0) - activeOntsCount),
-          lastSeen: new Date(),
-          status: 'online',
-          updatedAt: new Date()
-        }
-      });
+      await recalculateOltPortUsage(prisma, oltId);
 
       return {
         onts: updatedOnts,
@@ -2240,27 +2288,10 @@ async function syncOntsBasicFromOlt(req, res, next) {
           }
         }
 
-        // Update OLT port usage based on active ONTs
-        const activeOntsCount = await prisma.oNT.count({
-          where: {
-            oltId,
-            isDeleted: false,
-            status: 'online'
-          }
-        });
+        // Recompute OLT physical PON port usage and subscriber counters cleanly
+        const summary = await recalculateOltPortUsage(prisma, oltId);
 
-        await prisma.oLT.update({
-          where: { id: oltId },
-          data: {
-            usedPorts: activeOntsCount,
-            availablePorts: Math.max(0, (olt.totalPorts || 0) - activeOntsCount),
-            lastSeen: new Date(),
-            status: 'online',
-            updatedAt: new Date()
-          }
-        });
-
-        console.log(`Updated ${updatedOnts.length} ONTs, ${activeOntsCount} active`);
+        console.log(`Updated ${updatedOnts.length} ONTs, ${summary?.activeSubscribers ?? 0} active, usedPorts=${summary?.usedPorts ?? 0}`);
         return {
           onts: updatedOnts
         };
@@ -4876,5 +4907,7 @@ module.exports = {
   getActiveSessions,
   getOltLoadFiles,
   createOltLoadFile,
-  deleteOltLoadFile
+  deleteOltLoadFile,
+  recalculateOltPortUsage,
+  parseServicePort
 };
