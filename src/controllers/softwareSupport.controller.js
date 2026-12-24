@@ -16,15 +16,26 @@ const {
 const { logAudit } = require('../utils/auditLogger');
 
 const VALID_STATUSES = ['OPENED', 'ON_PROGRESS', 'REVIEW', 'CLOSED'];
-const VALID_TYPES = ['URGENT', 'HIGH', 'CASUAL', 'LOW', 'BUG', 'FEATURE_REQUEST'];
+const VALID_TYPES = ['URGENT', 'HIGH', 'CASUAL', 'LOW', 'BUG', 'ENHANCEMENT', 'FEATURE_REQUEST'];
+const ALLOWED_STATUS_TRANSITIONS = {
+  OPENED: ['ON_PROGRESS', 'REVIEW', 'CLOSED'],
+  ON_PROGRESS: ['REVIEW', 'CLOSED'],
+  REVIEW: ['ON_PROGRESS', 'CLOSED'],
+  CLOSED: []
+};
 
-function normalizeStatus(raw = 'OPENED') {
-  const s = String(raw || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+function parseStrictStatus(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const s = String(raw).trim().toUpperCase().replace(/[\s-]+/g, '_');
   if (s === 'CREATED' || s === 'OPEN' || s === 'OPENED') return 'OPENED';
   if (s === 'ON_PROGRESS' || s === 'IN_PROGRESS' || s === 'PROGRESS') return 'ON_PROGRESS';
   if (s === 'REVIEW' || s === 'IN_REVIEW' || s === 'UNDER_REVIEW') return 'REVIEW';
   if (s === 'CLOSE' || s === 'CLOSED' || s === 'RESOLVED') return 'CLOSED';
-  return VALID_STATUSES.includes(s) ? s : 'OPENED';
+  return VALID_STATUSES.includes(s) ? s : null;
+}
+
+function normalizeStatus(raw = 'OPENED') {
+  return parseStrictStatus(raw) || 'OPENED';
 }
 
 function normalizeIssueType(raw = 'CASUAL') {
@@ -309,11 +320,30 @@ async function createIssue(req, res, next) {
     const pageUrl = String(req.body?.pageUrl || '').trim() || null;
     const environmentInfo = String(req.body?.environmentInfo || '').trim() || null;
 
+    if (!Number.isInteger(ispId) || ispId <= 0) {
+      return res.status(400).json({ error: 'Valid organization (ISP) context is required.' });
+    }
     if (!title || title.length < 3) {
       return res.status(400).json({ error: 'Case title must be at least 3 characters.' });
     }
     if (!description || description.length < 5) {
       return res.status(400).json({ error: 'Detailed description is required.' });
+    }
+
+    const recentDup = await req.prisma.softwareSupportIssue.findFirst({
+      where: {
+        ispId,
+        createdById: Number(req.user.id),
+        title: title.slice(0, 255),
+        description,
+        createdAt: { gte: new Date(Date.now() - 15 * 1000) }
+      },
+      select: { id: true, ticketNumber: true }
+    });
+    if (recentDup) {
+      return res.status(409).json({
+        error: `Duplicate submission blocked: Ticket ${recentDup.ticketNumber} was just created.`
+      });
     }
 
     const uploadedScreenshots = [];
@@ -405,6 +435,14 @@ async function addComment(req, res, next) {
     if (!issue) {
       return res.status(404).json({ error: 'Software support issue not found' });
     }
+    if (issue.status === 'CLOSED') {
+      return res.status(400).json({
+        error: 'This ticket is closed and locked. Replies cannot be posted on closed tickets; please open a new ticket if needed.'
+      });
+    }
+    if (commentText.length > 5000) {
+      return res.status(400).json({ error: 'Reply comment cannot exceed 5000 characters.' });
+    }
 
     const attachments = [];
     for (const file of (Array.isArray(req.files) ? req.files : [])) {
@@ -479,9 +517,34 @@ async function updateStatus(req, res, next) {
       return res.status(404).json({ error: 'Software support issue not found' });
     }
 
-    const nextStatus = normalizeStatus(req.body?.status);
+    const nextStatus = parseStrictStatus(req.body?.status);
+    if (!nextStatus) {
+      return res.status(400).json({
+        error: `Invalid status value. Allowed statuses: ${VALID_STATUSES.join(', ')}.`
+      });
+    }
+
     const note = String(req.body?.note || '').trim();
     const prevStatus = issue.status;
+
+    if (prevStatus === 'CLOSED') {
+      return res.status(400).json({
+        error: 'Closed software support tickets are locked and cannot be reopened or moved back. Please create a new ticket if the issue persists.'
+      });
+    }
+
+    if (prevStatus === nextStatus) {
+      return res.status(400).json({
+        error: `Ticket is already in ${prevStatus} status.`
+      });
+    }
+
+    const allowedNext = ALLOWED_STATUS_TRANSITIONS[prevStatus] || [];
+    if (!allowedNext.includes(nextStatus)) {
+      return res.status(400).json({
+        error: `Invalid status transition from ${prevStatus} to ${nextStatus}.`
+      });
+    }
 
     const updated = await req.prisma.softwareSupportIssue.update({
       where: { id: issue.id },
