@@ -236,6 +236,29 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     );
   };
 
+  // Load custom addon prices early so estimateGross can accurately price package/recurring charges when Order.items is sparse
+  let customPrices = {};
+  try {
+    if (order.packagePrice?.addonPricesJson) {
+      customPrices = typeof order.packagePrice.addonPricesJson === 'string'
+        ? JSON.parse(order.packagePrice.addonPricesJson)
+        : (order.packagePrice.addonPricesJson || {});
+    }
+  } catch (_) {
+    customPrices = {};
+  }
+  const customPriceKeys = Object.keys(customPrices).map(Number).filter(n => Number.isFinite(n) && n > 0);
+  const resolvedCustomPrices = {};
+  if (customPriceKeys.length > 0) {
+    const originalCharges = await prisma.OneTimeCharge.findMany({
+      where: { id: { in: customPriceKeys } }
+    });
+    for (const oc of originalCharges) {
+      const cleanName = (oc.name || '').split(' (')[0].trim().toUpperCase();
+      resolvedCustomPrices[cleanName] = Number(customPrices[String(oc.id)]);
+    }
+  }
+
   const estimateGross = (itemsList) => {
     const mapped = itemsList.map(it => {
       const ref = String(it.referenceId || '').trim().toUpperCase();
@@ -246,7 +269,14 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       );
       const isTaxable = matched ? matched.isTaxable !== false : true;
       const isTsc = matched ? (matched.isTscApplicable === true || /internet/i.test(nameKey)) : /internet/i.test(nameKey);
-      const price = Number(it.itemPrice ?? it.amount ?? 0);
+      const resolvedVal = it.itemPrice !== undefined && it.itemPrice !== null
+        ? Number(it.itemPrice)
+        : (resolvedCustomPrices[nameKey] !== undefined
+          ? resolvedCustomPrices[nameKey]
+          : (it.id !== undefined && customPrices[String(it.id)] !== undefined
+            ? Number(customPrices[String(it.id)])
+            : Number(it.amount ?? 0)));
+      const price = Number.isFinite(resolvedVal) ? resolvedVal : 0;
       const tsc = isTsc ? price * tscRate : 0;
       const vat = isTaxable ? (price + tsc) * 0.13 : 0;
       return price + tsc + vat;
@@ -277,15 +307,28 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     ? baseOrderItems.filter(it => !isNonRecurringOrderItem(it))
     : baseOrderItems;
   let useRecurringOnly = isRenewalOrder;
+  let inferredRenewal = isRenewalOrder;
   if (!isTrial && expectedGross > 0 && recurringPkgCharges.length > 0) {
+    const renewAmt = Number(order.packagePrice?.renewAmountWithTax || 0);
+    const initAmt = Number(order.packagePrice?.initialTotalWithTax || 0);
+    const matchesPackageRenewAmt = renewAmt > 0 && Math.abs(renewAmt - expectedGross) <= 2 && (initAmt === 0 || Math.abs(initAmt - expectedGross) > 5);
+
     if (baseOrderItems.length > 0 && recurringOrderItems.length > 0 && recurringOrderItems.length < baseOrderItems.length) {
       const diffFull = Math.abs(estimateGross(baseOrderItems) - expectedGross);
       const diffRecurring = Math.abs(estimateGross(recurringOrderItems) - expectedGross);
       useRecurringOnly = diffRecurring <= diffFull;
+      if (useRecurringOnly) inferredRenewal = true;
     } else if (baseOrderItems.length === 0 && pkgCharges.length > recurringPkgCharges.length) {
       const diffFull = Math.abs(estimateGross(pkgCharges) - expectedGross);
       const diffRecurring = Math.abs(estimateGross(recurringPkgCharges) - expectedGross);
-      useRecurringOnly = isRenewalOrder ? diffRecurring <= diffFull + 1 : diffRecurring + 5 < diffFull && diffRecurring <= 2;
+      useRecurringOnly = isRenewalOrder
+        ? diffRecurring <= diffFull + 1
+        : ((diffRecurring + 5 < diffFull && diffRecurring <= 2) || matchesPackageRenewAmt);
+      if (useRecurringOnly) inferredRenewal = true;
+    } else if (baseOrderItems.length > 0 && recurringOrderItems.length === baseOrderItems.length && pkgCharges.length > recurringPkgCharges.length) {
+      if (matchesPackageRenewAmt || Math.abs(estimateGross(recurringPkgCharges) - expectedGross) <= 2) {
+        inferredRenewal = true;
+      }
     }
   }
 
@@ -347,21 +390,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     }
   }
 
-  // Map charges to itemsToUse using custom prices or charge amounts
-  const customPrices = order.packagePrice?.addonPricesJson ? JSON.parse(order.packagePrice.addonPricesJson) : {};
-
-  // Resolve original/custom charge IDs by name splits to handle "INTERNET (3000)" vs "INTERNET" mismatches!
-  const customPriceKeys = Object.keys(customPrices);
-  const resolvedCustomPrices = {};
-  if (customPriceKeys.length > 0) {
-    const originalCharges = await prisma.OneTimeCharge.findMany({
-      where: { id: { in: customPriceKeys.map(Number) } }
-    });
-    for (const oc of originalCharges) {
-      const cleanName = (oc.name || '').split(' (')[0].trim().toUpperCase();
-      resolvedCustomPrices[cleanName] = Number(customPrices[String(oc.id)]);
-    }
-  }
+  // Custom prices already loaded above for estimateGross and item mapping
 
   // Fetch Nepurix catalog items (cached per ISP for 5 minutes to avoid repeated 300KB+ downloads in bulk pushes)
   let nepurixItems = [];
@@ -394,7 +423,12 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       if (r?.id && r?.name) invNameById.set(Number(r.id), String(r.name).trim());
     }
   }
-  const resolveDeviceAccountingName = (dev) => {
+  const findNepurixExactByName = (name) => {
+    const target = cleanAccountingItemLabel(name || '').toUpperCase().trim();
+    if (!target || !Array.isArray(nepurixItems) || nepurixItems.length === 0) return null;
+    return nepurixItems.find(ni => String(ni.Name || '').toUpperCase().trim() === target) || null;
+  };
+  const resolveDeviceAccountingName = (dev, currentFinalName = null) => {
     if (!dev) return null;
     const candidates = [
       dev.accountingItemName,
@@ -404,10 +438,13 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     ].map(v => cleanAccountingItemLabel(v || '')).filter(Boolean);
     if (candidates.length === 0) return null;
     if (Array.isArray(nepurixItems) && nepurixItems.length > 0) {
-      const exactNepurix = candidates.find(c =>
-        nepurixItems.some(ni => String(ni.Name || '').toUpperCase().trim() === c.toUpperCase().trim())
-      );
+      const exactNepurix = candidates.find(c => Boolean(findNepurixExactByName(c)));
       if (exactNepurix) return exactNepurix;
+      // Do not overwrite an item that already matches Nepurix catalog (e.g. "Double Play Router Dual Band Router 5G")
+      // with an unrecognized local/branch device name (e.g. "Chakmake-ONT").
+      if (currentFinalName && findNepurixExactByName(currentFinalName)) {
+        return null;
+      }
     }
     return candidates[0];
   };
@@ -445,7 +482,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
 
     if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DW') {
       const dwDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
-      const dwName = resolveDeviceAccountingName(dwDev);
+      const dwName = resolveDeviceAccountingName(dwDev, finalName);
       if (dwName) {
         finalName = cleanAccountingItemLabel(dwName);
         hasSelectedInventoryName = true;
@@ -453,14 +490,14 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     } else if (cType === 'ONT' || /\bont\b/i.test(charge.name || '') || cType === 'ROUTER' || /router/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DR') {
       const ontDev = devices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()))
         || devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
-      const ontName = resolveDeviceAccountingName(ontDev);
+      const ontName = resolveDeviceAccountingName(ontDev, finalName);
       if (ontName) {
         finalName = cleanAccountingItemLabel(ontName);
         hasSelectedInventoryName = true;
       }
     } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(charge.name || '')) {
       const stbDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
-      const stbName = resolveDeviceAccountingName(stbDev);
+      const stbName = resolveDeviceAccountingName(stbDev, finalName);
       if (stbName) {
         finalName = cleanAccountingItemLabel(stbName);
         hasSelectedInventoryName = true;
@@ -571,6 +608,10 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     });
   }
 
+  Object.defineProperty(itemsToUse, '_isRenewalOrder', {
+    value: Boolean(inferredRenewal),
+    enumerable: false
+  });
   return itemsToUse;
 }
 
@@ -674,7 +715,9 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
       finTag: branchNode.accountingFinTag || branchNode.name
     });
   }
-  const isRenewalConnection = await detectOrderIsRenewal(prisma, order);
+  const isRenewalConnection = rawItemsToUse?._isRenewalOrder !== undefined
+    ? Boolean(rawItemsToUse._isRenewalOrder) || await detectOrderIsRenewal(prisma, order)
+    : await detectOrderIsRenewal(prisma, order);
   finTagDetail.push({
     category: 'Connection Type',
     finTag: isRenewalConnection ? 'Renew' : 'New Connection'
