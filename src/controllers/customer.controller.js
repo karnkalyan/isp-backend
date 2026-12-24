@@ -1714,6 +1714,12 @@ async function createCustomer(req, res, next) {
           let itemsTsc = 0;
           let taxableAmount = 0;
 
+          const devInvIds = Array.from(new Set(parsedDevices.map(d => Number(d?.inventoryItemId)).filter(Boolean)));
+          const devInvRows = devInvIds.length
+            ? await tx.inventoryItem.findMany({ where: { id: { in: devInvIds } }, select: { id: true, itemCode: true, name: true } }).catch(() => [])
+            : [];
+          const devInvMap = new Map(devInvRows.map(r => [r.id, r]));
+
           for (const otc of otcList) {
             const unitRate = Number(customPrices[String(otc.id)] !== undefined ? customPrices[String(otc.id)] : (otc.amount || 0));
             const isDropWire = isDropWireCharge(otc);
@@ -1770,9 +1776,15 @@ async function createCustomer(req, res, next) {
               }
             }
 
+            const matchedInv = matchedDev?.inventoryItemId ? devInvMap.get(Number(matchedDev.inventoryItemId)) : null;
+            const matchedInvCode = matchedInv?.itemCode ? String(matchedInv.itemCode).trim().toUpperCase() : '';
+            const resolvedOtcRef = ((isOntOtc || isRouterOtc || isStbOtc) && matchedInvCode && matchedInvCode !== 'INT-DR')
+              ? (matchedInvCode.startsWith('INT-') ? matchedInvCode : `INT-${matchedInvCode}`)
+              : (otc.referenceId || null);
+
             initialItems.push({
               itemName: isDropWire && dropWireUsed > 0 ? `${labelWithSelected} (${dropWireUsed}m x ${unitRate})` : labelWithSelected,
-              referenceId: otc.referenceId || null,
+              referenceId: resolvedOtcRef,
               itemPrice: lineTotal
             });
           }
@@ -4146,6 +4158,11 @@ async function getCustomerById(req, res, next) {
           let taxableAmount = 0;
           const nextDetails = [];
           const customerDevicesList = Array.isArray(customer.devices) ? customer.devices : [];
+          const healInvIds = Array.from(new Set(customerDevicesList.map(d => Number(d?.inventoryItemId)).filter(Boolean)));
+          const healInvRows = healInvIds.length
+            ? await req.prisma.inventoryItem.findMany({ where: { id: { in: healInvIds } }, select: { id: true, itemCode: true } }).catch(() => [])
+            : [];
+          const healInvMap = new Map(healInvRows.map(r => [r.id, r]));
           for (const pItem of effectivePackageItems) {
             const amt = Number(pItem.amount || 0);
             const itemTsc = pItem.isTscApplicable === true && amt > 0 ? (amt * tscRateForHeal) / 100 : 0;
@@ -4190,9 +4207,15 @@ async function getCustomerById(req, res, next) {
               }
             }
 
+            const healInv = matchedDev?.inventoryItemId ? healInvMap.get(Number(matchedDev.inventoryItemId)) : null;
+            const healInvCode = healInv?.itemCode ? String(healInv.itemCode).trim().toUpperCase() : '';
+            const resolvedHealRef = ((isOntOtc || isRouterOtc || isStbOtc) && healInvCode && healInvCode !== 'INT-DR')
+              ? (healInvCode.startsWith('INT-') ? healInvCode : `INT-${healInvCode}`)
+              : (pItem.referenceId || null);
+
             nextDetails.push({
               itemName: resolvedItemName,
-              referenceId: pItem.referenceId || null,
+              referenceId: resolvedHealRef,
               itemPrice: amt
             });
           }
