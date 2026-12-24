@@ -1212,10 +1212,13 @@ async function getCollectionsReport(req, res, next) {
 
         const exportFormat = String(format || 'json').trim().toLowerCase();
         if (exportFormat !== 'json') {
-            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-            const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin'].includes(roleStr);
+            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+            const isAdmin = Boolean(req.user?.isPlatformSuperAdmin) || ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
             const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
-            const canExport = isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'));
+            const platformDisabled = new Set((Array.isArray(req.user?.platformDisabledPermissions) ? req.user.platformDisabledPermissions : []).map((p) => String(p).toLowerCase()));
+            const canExport =
+                Boolean(req.user?.isPlatformSuperAdmin) ||
+                (!platformDisabled.has('export_data') && (isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'))));
             if (!canExport) {
                 return res.status(403).json({ error: 'You do not have permission to export reports.' });
             }
@@ -1808,10 +1811,13 @@ async function getInvoicesReport(req, res, next) {
 
         const exportFormat = String(format || 'json').trim().toLowerCase();
         if (exportFormat !== 'json') {
-            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-            const isAdmin = ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
+            const roleStr = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+            const isAdmin = Boolean(req.user?.isPlatformSuperAdmin) || ['administrator', 'admin', 'isp_admin', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(roleStr);
             const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
-            const canExport = isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'));
+            const platformDisabled = new Set((Array.isArray(req.user?.platformDisabledPermissions) ? req.user.platformDisabledPermissions : []).map((p) => String(p).toLowerCase()));
+            const canExport =
+                Boolean(req.user?.isPlatformSuperAdmin) ||
+                (!platformDisabled.has('export_data') && (isAdmin || (perms.includes('export_data') && !perms.includes('customer_disable_excel_export_report'))));
             if (!canExport) {
                 return res.status(403).json({ error: 'You do not have permission to export reports.' });
             }
