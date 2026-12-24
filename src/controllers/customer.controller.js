@@ -4313,19 +4313,23 @@ async function getCustomerById(req, res, next) {
           const resolvedPort = matchedOnt?.ontDetails?.fsp || matchedOnt?.servicePort || null;
           if (resolvedPort) sd.oltPort = String(resolvedPort).split(':')[0].trim();
         }
-        if (sd.olt && Number(sd.olt.usedPorts || 0) > Number(sd.olt.totalPorts || 0) && req.prisma.oNT) {
+        if (sd.olt && req.prisma.oNT) {
           const oltOnts = await req.prisma.oNT.findMany({
             where: { oltId: Number(sd.olt.id), isDeleted: false },
-            select: { servicePort: true, ontDetails: { select: { fsp: true } } }
+            select: { servicePort: true, status: true, ontDetails: { select: { fsp: true } } }
           }).catch(() => []);
           const uniquePorts = new Set();
+          let onlineOnts = 0;
           for (const o of oltOnts) {
+            if (String(o.status || '').toLowerCase() === 'online') onlineOnts++;
             const p = String(o.ontDetails?.fsp || o.servicePort || '').split(':')[0].trim();
-            if (/^\d+\/\d+(\/\d+)?$/.test(p)) uniquePorts.add(p);
+            if (/^\d+\/\d+(?:\/\d+)?$/.test(p)) uniquePorts.add(p);
           }
           const totalP = Number(sd.olt.totalPorts || 0);
           sd.olt.usedPorts = totalP > 0 ? Math.min(totalP, uniquePorts.size) : uniquePorts.size;
           sd.olt.availablePorts = Math.max(0, totalP - sd.olt.usedPorts);
+          sd.olt.totalSubscribers = oltOnts.length;
+          sd.olt.activeSubscribers = onlineOnts;
         }
       }
     }

@@ -4698,13 +4698,12 @@ async function syncOntsViaSnmp(req, res, next) {
       }
     }
 
+    await recalculateOltPortUsage(req.prisma, olt.id).catch(() => {});
     await req.prisma.oLT.update({
       where: { id: olt.id },
       data: {
         status: "online",
-        lastConnected: now,
-        totalSubscribers: discovered.length,
-        activeSubscribers: discovered.filter(d => d.status === "online").length
+        lastConnected: now
       }
     }).catch((err) => {
       console.warn('[syncOntsViaSnmp] OLT update warning:', err.message);
