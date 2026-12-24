@@ -79,6 +79,7 @@ const isAuthenticatedMiddleware = (prisma) => {
         departmentId: true,
         status: true,
         isDeleted: true,
+        isPlatformSuperAdmin: true,
         yeastarExt: true,
         customerId: true,
         department: {
@@ -140,7 +141,8 @@ const isAuthenticatedMiddleware = (prisma) => {
     // Global roles and unscoped users (No Primary Branch + no assigned branches, except customer/branch/field roles) bypass branch restrictions
     const { isGlobalUserContext } = require('../utils/branchHelper');
     const roleName = user.role?.name?.trim().toLowerCase() || '';
-    const isGlobal = isGlobalUserContext({
+    const isPlatformSuperAdmin = Boolean(user.isPlatformSuperAdmin);
+    const isGlobal = isPlatformSuperAdmin || isGlobalUserContext({
       role: user.role,
       branchId: user.branchId,
       userBranches: user.userBranches
@@ -195,15 +197,19 @@ const isAuthenticatedMiddleware = (prisma) => {
       selectedBranchId = user.branchId || user.userBranches?.[0]?.branchId || null;
     }
 
-    const resolvedPermissions = computeEffectivePermissions(user.role?.permissions, user.userPermissions);
+    const resolvedPermissions = computeEffectivePermissions(
+      user.role?.permissions,
+      isPlatformSuperAdmin ? [] : user.userPermissions
+    );
 
     // 5) Attach normalized auth context
     req.user = {
       id: user.id,
       email: user.email,
       role: user.role?.name ?? null,
+      isPlatformSuperAdmin,
       permissions: resolvedPermissions.permissionNames,
-      deniedPermissions: resolvedPermissions.deniedPermissionNames,
+      deniedPermissions: isPlatformSuperAdmin ? [] : resolvedPermissions.deniedPermissionNames,
       ispId: user.ispId,
       branchId: user.branchId, // User's primary branch
       departmentId: user.departmentId || null,
@@ -227,9 +233,11 @@ const isAuthenticatedMiddleware = (prisma) => {
         ctx.body = req.body;
       }
     } catch (_) { }
-    req.defaultReadPermissions = roleName === 'customer'
-      ? false
-      : await getDefaultReadPermissionsEnabled(prisma, user.ispId);
+    req.defaultReadPermissions = isPlatformSuperAdmin
+      ? true
+      : (roleName === 'customer'
+        ? false
+        : await getDefaultReadPermissionsEnabled(prisma, user.ispId));
 
     next();
   };

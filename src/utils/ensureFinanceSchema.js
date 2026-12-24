@@ -644,6 +644,74 @@ async function runEnsureFinanceSchema(prisma) {
   } catch (err) {
     console.warn('[FinanceSchema] CustomerSubscription pauseReason check warning:', err.message);
   }
+
+  // Ensure User.isPlatformSuperAdmin + Software Support Forum & Platform Customization tables exist
+  try {
+    await ensureColumnExists(
+      prisma,
+      'User',
+      'isPlatformSuperAdmin',
+      'ALTER TABLE `User` ADD COLUMN `isPlatformSuperAdmin` BOOLEAN NOT NULL DEFAULT FALSE'
+    );
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`software_support_issues\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`ticketNumber\` VARCHAR(60) NOT NULL,
+        \`ispId\` INT NOT NULL,
+        \`branchId\` INT NULL,
+        \`createdById\` INT NOT NULL,
+        \`title\` VARCHAR(255) NOT NULL,
+        \`description\` TEXT NOT NULL,
+        \`scenario\` TEXT NULL,
+        \`issueType\` VARCHAR(40) NOT NULL DEFAULT 'CASUAL',
+        \`status\` VARCHAR(40) NOT NULL DEFAULT 'OPENED',
+        \`screenshotsJson\` LONGTEXT NULL,
+        \`pageUrl\` VARCHAR(500) NULL,
+        \`environmentInfo\` TEXT NULL,
+        \`emailSent\` BOOLEAN NOT NULL DEFAULT FALSE,
+        \`emailError\` TEXT NULL,
+        \`closedAt\` DATETIME(3) NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        UNIQUE INDEX \`software_support_issues_ticketNumber_key\` (\`ticketNumber\`),
+        INDEX \`ssf_isp_status_idx\` (\`ispId\`, \`status\`),
+        INDEX \`ssf_isp_type_idx\` (\`ispId\`, \`issueType\`),
+        INDEX \`ssf_creator_idx\` (\`createdById\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`software_support_comments\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`issueId\` INT NOT NULL,
+        \`userId\` INT NOT NULL,
+        \`comment\` TEXT NOT NULL,
+        \`attachmentsJson\` LONGTEXT NULL,
+        \`statusFrom\` VARCHAR(40) NULL,
+        \`statusTo\` VARCHAR(40) NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        INDEX \`ssfc_issue_idx\` (\`issueId\`),
+        INDEX \`ssfc_user_idx\` (\`userId\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS \`platform_customizations\` (
+        \`id\` INT NOT NULL AUTO_INCREMENT,
+        \`ispId\` INT NOT NULL,
+        \`serviceNameOverride\` VARCHAR(255) NULL,
+        \`configJson\` LONGTEXT NOT NULL,
+        \`updatedById\` INT NULL,
+        \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        PRIMARY KEY (\`id\`),
+        UNIQUE INDEX \`platform_customizations_ispId_key\` (\`ispId\`),
+        INDEX \`pc_isp_idx\` (\`ispId\`)
+      ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+    `);
+  } catch (err) {
+    console.warn('[FinanceSchema] Software support / customization check warning:', err.message);
+  }
 }
 
 function ensureFinanceSchemaOnce(prisma) {

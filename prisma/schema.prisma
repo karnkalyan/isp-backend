@@ -84,6 +84,7 @@ model Branch {
   bulkSubBranchAssignments BulkInventoryAssignment[] @relation("BulkInvSubBranch")
   drumBranchAssignments    DrumAssignment[]          @relation("DrumBranch")
   branchRequests           BranchRequest[]
+  softwareSupportIssues    SoftwareSupportIssue[]    @relation("SoftwareSupportBranch")
 
   parent      Branch?  @relation("BranchHierarchy", fields: [parentId], references: [id])
   subBranches Branch[] @relation("BranchHierarchy")
@@ -162,6 +163,8 @@ model ISP {
   notifications        Notification[]
   branchRequests       BranchRequest[]
   walletTransactions   WalletTransaction[]
+  softwareSupportIssues SoftwareSupportIssue[]
+  platformCustomization PlatformCustomization?
 }
 
 // ==================== USER MODEL ====================
@@ -182,6 +185,7 @@ model User {
   branchId               Int?
   branch                 Branch?     @relation(fields: [branchId], references: [id], map: "user_branch_fkey")
   isDeleted              Boolean     @default(false)
+  isPlatformSuperAdmin   Boolean     @default(false)
   createdAt              DateTime    @default(now())
   updatedAt              DateTime    @updatedAt
   yeastarExt             String?
@@ -213,6 +217,8 @@ model User {
   customerNotes       CustomerNote[]            @relation("CustomerNoteCreator")
   pushTokens          UserPushToken[]
   userPermissions     UserPermission[]
+  softwareSupportIssues    SoftwareSupportIssue[]    @relation("SoftwareSupportCreator")
+  softwareSupportComments  SoftwareSupportComment[]  @relation("SoftwareSupportCommentAuthor")
 
   @@unique([ispId, yeastarExt])
   @@index([branchId])
@@ -3060,4 +3066,68 @@ model StockIssueItem {
   @@index([requisitionItemId], map: "sii_req_item_idx")
   @@index([inventoryItemId], map: "sii_item_idx")
   @@map("stock_issue_items")
+}
+
+model SoftwareSupportIssue {
+  id              Int       @id @default(autoincrement())
+  ticketNumber    String    @unique @db.VarChar(60)
+  ispId           Int
+  branchId        Int?
+  createdById     Int
+  title           String    @db.VarChar(255)
+  description     String    @db.Text
+  scenario        String?   @db.Text
+  issueType       String    @default("CASUAL") @db.VarChar(40)
+  status          String    @default("OPENED") @db.VarChar(40)
+  screenshotsJson String?   @db.LongText
+  pageUrl         String?   @db.VarChar(500)
+  environmentInfo String?   @db.Text
+  emailSent       Boolean   @default(false)
+  emailError      String?   @db.Text
+  closedAt        DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  isp       ISP                      @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "ssf_isp_fkey")
+  branch    Branch?                  @relation("SoftwareSupportBranch", fields: [branchId], references: [id], onDelete: SetNull, map: "ssf_branch_fkey")
+  createdBy User                     @relation("SoftwareSupportCreator", fields: [createdById], references: [id], onDelete: Cascade, map: "ssf_creator_fkey")
+  comments  SoftwareSupportComment[]
+
+  @@index([ispId, status], map: "ssf_isp_status_idx")
+  @@index([ispId, issueType], map: "ssf_isp_type_idx")
+  @@index([createdById], map: "ssf_creator_idx")
+  @@map("software_support_issues")
+}
+
+model SoftwareSupportComment {
+  id              Int      @id @default(autoincrement())
+  issueId         Int
+  userId          Int
+  comment         String   @db.Text
+  attachmentsJson String?  @db.LongText
+  statusFrom      String?  @db.VarChar(40)
+  statusTo        String?  @db.VarChar(40)
+  createdAt       DateTime @default(now())
+
+  issue SoftwareSupportIssue @relation(fields: [issueId], references: [id], onDelete: Cascade, map: "ssfc_issue_fkey")
+  user  User                 @relation("SoftwareSupportCommentAuthor", fields: [userId], references: [id], onDelete: Cascade, map: "ssfc_user_fkey")
+
+  @@index([issueId], map: "ssfc_issue_idx")
+  @@index([userId], map: "ssfc_user_idx")
+  @@map("software_support_comments")
+}
+
+model PlatformCustomization {
+  id                  Int      @id @default(autoincrement())
+  ispId               Int      @unique
+  serviceNameOverride String?  @db.VarChar(255)
+  configJson          String   @db.LongText
+  updatedById         Int?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  isp ISP @relation(fields: [ispId], references: [id], onDelete: Cascade, map: "pc_isp_fkey")
+
+  @@index([ispId], map: "pc_isp_idx")
+  @@map("platform_customizations")
 }

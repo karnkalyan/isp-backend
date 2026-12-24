@@ -10,6 +10,7 @@ async function getRoles(req, res, next) {
         users: {
           where: {
             isDeleted: false,
+            isPlatformSuperAdmin: false,
           },
           select: {
             id: true,
@@ -297,6 +298,10 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'tasks_manage', menuName: 'sidebar_operations', legacy: ['tasks_read', 'tasks_read_self'] },
   { name: 'tickets_manage', menuName: 'sidebar_support', legacy: ['tickets_read', 'tickets_read_self'] },
   { name: 'nav_tickets_create', menuName: 'sidebar_support', legacy: ['tickets_create'], apiDeps: ['tickets_create'] },
+  { name: 'nav_support_software_forum', menuName: 'sidebar_support', legacy: [], apiDeps: ['support_software_forum_create', 'support_software_forum_reply'] },
+  { name: 'support_software_forum_create', menuName: 'special_tickets', legacy: [] },
+  { name: 'support_software_forum_reply', menuName: 'special_tickets', legacy: [] },
+  { name: 'support_software_forum_status', menuName: 'special_tickets', legacy: [] },
 
   // System & Communications
   { name: 'nav_settings_system', menuName: 'sidebar_system', legacy: ['settings_read'] },

@@ -708,13 +708,24 @@ class ServiceController {
       }
 
       const statuses = await ServiceFactory.getAllServiceStatuses(ispId);
+      let serviceLabels = {};
+      try {
+        const { getStoredCustomization } = require('./platformCustomization.controller');
+        const cfg = await getStoredCustomization(this.prisma, ispId);
+        serviceLabels = cfg?.serviceLabels || {};
+      } catch (_) {}
+      const customizedStatuses = statuses.map((s) => {
+        const codeKey = String(s?.code || '').trim();
+        const customLabel = serviceLabels[codeKey] || serviceLabels[codeKey.toUpperCase()] || serviceLabels[codeKey.toLowerCase()];
+        return customLabel ? { ...s, name: customLabel, originalName: s.name } : s;
+      });
       return res.json({
         success: true,
-        data: statuses,
+        data: customizedStatuses,
         meta: {
-          total: statuses.length,
-          enabled: statuses.filter(s => s.enabled).length,
-          configured: statuses.filter(s => s.configured).length
+          total: customizedStatuses.length,
+          enabled: customizedStatuses.filter(s => s.enabled).length,
+          configured: customizedStatuses.filter(s => s.configured).length
         }
       });
     } catch (error) {
