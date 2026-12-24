@@ -725,7 +725,20 @@ async function sendTestEmail(req, res, next) {
     }
 
     const subjectPrefix = String(body.subjectPrefix ?? saved.subjectPrefix ?? SUPPORT_SUBJECT_PREFIX).trim();
-    const subject = `${subjectPrefix ? `${subjectPrefix} ` : ''}Test Email Notification`.trim();
+    let ispTag = '';
+    if (req.ispId && req.prisma?.iSP) {
+      try {
+        const ispRec = await req.prisma.iSP.findUnique({
+          where: { id: Number(req.ispId) },
+          select: { companyName: true }
+        });
+        if (ispRec?.companyName) ispTag = `[${String(ispRec.companyName).trim()}]`;
+      } catch (_) {}
+    }
+    const fullPrefix = subjectPrefix
+      ? (ispTag ? `${ispTag}-${subjectPrefix} ` : `${subjectPrefix} `)
+      : (ispTag ? `${ispTag} ` : '');
+    const subject = `${fullPrefix}Test Email Notification`.trim();
 
     const dispatchRes = await sendWithSupportCredentials({
       subject,

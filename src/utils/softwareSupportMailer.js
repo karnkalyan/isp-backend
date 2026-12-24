@@ -353,7 +353,21 @@ function queueSoftwareSupportEmail(prisma, { eventType = 'CREATED', issue, comme
     const actorLabel = actor
       ? `${actor.name || actor.email} (${actor.email})`
       : `${issue.createdBy?.name || issue.createdBy?.email || 'User'}`;
-    const orgLabel = issue.isp?.companyName || `ISP #${issue.ispId}`;
+
+    let resolvedIspName = String(issue.isp?.companyName || '').trim();
+    if (!resolvedIspName && issue.ispId && prisma?.iSP) {
+      try {
+        const ispRec = await prisma.iSP.findUnique({
+          where: { id: Number(issue.ispId) },
+          select: { companyName: true }
+        });
+        resolvedIspName = String(ispRec?.companyName || '').trim();
+      } catch (_) {
+        // Ignore lookup error
+      }
+    }
+
+    const orgLabel = resolvedIspName || `ISP #${issue.ispId}`;
     const branchLabel = issue.branch?.name ? ` / ${issue.branch.name}` : '';
 
     const eventTag = eventType === 'STATUS'
@@ -362,7 +376,10 @@ function queueSoftwareSupportEmail(prisma, { eventType = 'CREATED', issue, comme
         ? `[Forum Reply]`
         : `[${typeBadge}]`;
 
-    const prefixPart = cfg.subjectPrefix ? `${cfg.subjectPrefix} ` : '';
+    const ispBracket = resolvedIspName ? `[${resolvedIspName}]` : '';
+    const prefixPart = cfg.subjectPrefix
+      ? (ispBracket ? `${ispBracket}-${cfg.subjectPrefix} ` : `${cfg.subjectPrefix} `)
+      : (ispBracket ? `${ispBracket} ` : '');
     const subject = `${prefixPart}${issue.ticketNumber} ${eventTag} ${issue.title}`.trim();
 
     const html = `
