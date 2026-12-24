@@ -2919,3 +2919,145 @@ model ChangeHistoryLog {
   @@index([model, recordId], map: "idx_change_hist_model_rec")
   @@map("change_history_logs")
 }
+
+model InventoryUsageRecord {
+  id              Int       @id @default(autoincrement())
+  ispId           Int
+  inventoryItemId Int
+  branchId        Int?
+  submittedById   Int
+  quantity        Int       @default(1)
+  title           String    @db.VarChar(200)
+  description     String?   @db.Text
+  latitude        Float?
+  longitude       Float?
+  locationName    String?   @db.VarChar(255)
+  imageUrl        String?   @db.VarChar(500)
+  status          String    @default("PENDING") @db.VarChar(30)
+  approvedById    Int?
+  approvedAt      DateTime?
+  approvalNote    String?   @db.Text
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([ispId, status], map: "inv_usage_isp_status_idx")
+  @@index([inventoryItemId], map: "inv_usage_item_idx")
+  @@index([branchId], map: "inv_usage_branch_idx")
+  @@index([submittedById], map: "inv_usage_submitter_idx")
+  @@map("inventory_usage_records")
+}
+
+model StockRequisition {
+  id                    Int       @id @default(autoincrement())
+  ispId                 Int
+  requisitionNo         String    @db.VarChar(80)
+  requestType           String    @default("STOCK") @db.VarChar(40)
+  dateAd                String    @db.VarChar(20)
+  dateBs                String    @db.VarChar(20)
+  fromEntityType        String    @default("BRANCH") @db.VarChar(30)
+  fromOrgId             Int?
+  fromBranchId          Int?
+  toEntityType          String    @default("GLOBAL_ADMIN") @db.VarChar(30)
+  toOrgId               Int?
+  toBranchId            Int?
+  status                String    @default("Requested") @db.VarChar(40)
+  paymentMethod         String?   @db.VarChar(40)
+  referenceNumber       String?   @db.VarChar(120)
+  autoCreditWallet      Boolean   @default(true)
+  remarks               String?   @db.Text
+  rejectionReason       String?   @db.Text
+  legacyBranchRequestId Int?
+  requestedById         Int
+  approvedById          Int?
+  approvedAt            DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([ispId, requisitionNo], map: "sr_isp_no_idx")
+  @@index([ispId, status], map: "sr_isp_status_idx")
+  @@index([fromBranchId], map: "sr_from_branch_idx")
+  @@index([toBranchId], map: "sr_to_branch_idx")
+  @@map("stock_requisitions")
+}
+
+model StockRequisitionItem {
+  id              Int      @id @default(autoincrement())
+  requisitionId   Int
+  lineOrder       Int      @default(0)
+  inventoryItemId Int?
+  itemName        String   @db.VarChar(255)
+  itemCode        String?  @db.VarChar(100)
+  itemGroup       String?  @db.VarChar(120)
+  unit            String?  @db.VarChar(60)
+  unitSymbol      String?  @db.VarChar(40)
+  batchInfo       String?  @db.VarChar(255)
+  narration       String?  @db.VarChar(255)
+  inStockQty      Float    @default(0)
+  requestedQty    Float    @default(1)
+  issuedQty       Float    @default(0)
+  receivedQty     Float    @default(0)
+  requiredByAd    String?  @db.VarChar(20)
+  requiredByBs    String?  @db.VarChar(20)
+  urgency         String   @default("Standard") @db.VarChar(30)
+  createdAt       DateTime @default(now())
+
+  @@index([requisitionId], map: "sri_req_idx")
+  @@index([inventoryItemId], map: "sri_item_idx")
+  @@map("stock_requisition_items")
+}
+
+model StockIssue {
+  id             Int       @id @default(autoincrement())
+  ispId          Int
+  issueNo        String    @db.VarChar(80)
+  requisitionId  Int?
+  requisitionNo  String?   @db.VarChar(80)
+  dateAd         String    @db.VarChar(20)
+  dateBs         String    @db.VarChar(20)
+  fromEntityType String    @default("GLOBAL_ADMIN") @db.VarChar(30)
+  fromOrgId      Int?
+  fromBranchId   Int?
+  toEntityType   String    @default("BRANCH") @db.VarChar(30)
+  toOrgId        Int?
+  toBranchId     Int?
+  status         String    @default("InTransit") @db.VarChar(40)
+  remarks        String?   @db.Text
+  issuedById     Int
+  receivedById   Int?
+  receivedByName String?   @db.VarChar(150)
+  receivedAt     DateTime?
+  receiveRemarks String?   @db.Text
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([ispId, issueNo], map: "si_isp_no_idx")
+  @@index([ispId, status], map: "si_isp_status_idx")
+  @@index([requisitionId], map: "si_req_idx")
+  @@index([toBranchId], map: "si_to_branch_idx")
+  @@map("stock_issues")
+}
+
+model StockIssueItem {
+  id                Int      @id @default(autoincrement())
+  issueId           Int
+  requisitionItemId Int?
+  lineOrder         Int      @default(0)
+  inventoryItemId   Int?
+  itemName          String   @db.VarChar(255)
+  itemCode          String?  @db.VarChar(100)
+  itemGroup         String?  @db.VarChar(120)
+  batchInfo         String?  @db.VarChar(255)
+  unit              String?  @db.VarChar(60)
+  unitSymbol        String?  @db.VarChar(40)
+  onHandQty         Float    @default(0)
+  requestedQty      Float    @default(0)
+  issueQty          Float    @default(0)
+  receivedQty       Float    @default(0)
+  unitPrice         Float    @default(0)
+  createdAt         DateTime @default(now())
+
+  @@index([issueId], map: "sii_issue_idx")
+  @@index([requisitionItemId], map: "sii_req_item_idx")
+  @@index([inventoryItemId], map: "sii_item_idx")
+  @@map("stock_issue_items")
+}
