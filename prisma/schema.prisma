@@ -3069,16 +3069,21 @@ model StockIssueItem {
 }
 
 model SoftwareSupportIssue {
-  id              Int       @id @default(autoincrement())
-  ticketNumber    String    @unique @db.VarChar(60)
-  ispId           Int
-  branchId        Int?
-  createdById     Int
-  title           String    @db.VarChar(255)
-  description     String    @db.Text
-  scenario        String?   @db.Text
-  issueType       String    @default("CASUAL") @db.VarChar(40)
-  status          String    @default("OPENED") @db.VarChar(40)
+  id               Int       @id @default(autoincrement())
+  ticketNumber     String    @unique @db.VarChar(60)
+  ispId            Int
+  branchId         Int?
+  createdById      Int
+  title            String    @db.VarChar(255)
+  moduleName       String?   @db.VarChar(120)
+  frequency        String?   @db.VarChar(80)
+  referenceContext String?   @db.VarChar(255)
+  description      String    @db.Text
+  scenario         String?   @db.Text
+  expectedBehavior String?   @db.Text
+  actualBehavior   String?   @db.Text
+  issueType        String    @default("CASUAL") @db.VarChar(40)
+  status           String    @default("OPENED") @db.VarChar(40)
   screenshotsJson String?   @db.LongText
   pageUrl         String?   @db.VarChar(500)
   environmentInfo String?   @db.Text

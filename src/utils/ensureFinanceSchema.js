@@ -661,8 +661,13 @@ async function runEnsureFinanceSchema(prisma) {
         \`branchId\` INT NULL,
         \`createdById\` INT NOT NULL,
         \`title\` VARCHAR(255) NOT NULL,
+        \`moduleName\` VARCHAR(120) NULL,
+        \`frequency\` VARCHAR(80) NULL,
+        \`referenceContext\` VARCHAR(255) NULL,
         \`description\` TEXT NOT NULL,
         \`scenario\` TEXT NULL,
+        \`expectedBehavior\` TEXT NULL,
+        \`actualBehavior\` TEXT NULL,
         \`issueType\` VARCHAR(40) NOT NULL DEFAULT 'CASUAL',
         \`status\` VARCHAR(40) NOT NULL DEFAULT 'OPENED',
         \`screenshotsJson\` LONGTEXT NULL,
@@ -680,6 +685,11 @@ async function runEnsureFinanceSchema(prisma) {
         INDEX \`ssf_creator_idx\` (\`createdById\`)
       ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
     `);
+    await ensureColumnExists(prisma, 'software_support_issues', 'moduleName', 'ALTER TABLE `software_support_issues` ADD COLUMN `moduleName` VARCHAR(120) NULL');
+    await ensureColumnExists(prisma, 'software_support_issues', 'frequency', 'ALTER TABLE `software_support_issues` ADD COLUMN `frequency` VARCHAR(80) NULL');
+    await ensureColumnExists(prisma, 'software_support_issues', 'referenceContext', 'ALTER TABLE `software_support_issues` ADD COLUMN `referenceContext` VARCHAR(255) NULL');
+    await ensureColumnExists(prisma, 'software_support_issues', 'expectedBehavior', 'ALTER TABLE `software_support_issues` ADD COLUMN `expectedBehavior` TEXT NULL');
+    await ensureColumnExists(prisma, 'software_support_issues', 'actualBehavior', 'ALTER TABLE `software_support_issues` ADD COLUMN `actualBehavior` TEXT NULL');
     await prisma.$executeRawUnsafe(`
       CREATE TABLE IF NOT EXISTS \`software_support_comments\` (
         \`id\` INT NOT NULL AUTO_INCREMENT,

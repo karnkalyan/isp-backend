@@ -123,6 +123,8 @@ async function listIssues(req, res, next) {
       where.OR = [
         { ticketNumber: { contains: q } },
         { title: { contains: q } },
+        { moduleName: { contains: q } },
+        { referenceContext: { contains: q } },
         { description: { contains: q } },
         { scenario: { contains: q } }
       ];
@@ -207,8 +209,13 @@ async function createIssue(req, res, next) {
     await ensureFinanceSchemaOnce(req.prisma);
     const ispId = Number(req.ispId);
     const title = String(req.body?.title || '').trim();
+    const moduleName = String(req.body?.moduleName || '').trim() || null;
+    const frequency = String(req.body?.frequency || '').trim() || null;
+    const referenceContext = String(req.body?.referenceContext || '').trim() || null;
     const description = String(req.body?.description || '').trim();
     const scenario = String(req.body?.scenario || '').trim() || null;
+    const expectedBehavior = String(req.body?.expectedBehavior || '').trim() || null;
+    const actualBehavior = String(req.body?.actualBehavior || '').trim() || null;
     const issueType = normalizeIssueType(req.body?.issueType || req.body?.priority || 'CASUAL');
     const pageUrl = String(req.body?.pageUrl || '').trim() || null;
     const environmentInfo = String(req.body?.environmentInfo || '').trim() || null;
@@ -240,8 +247,13 @@ async function createIssue(req, res, next) {
         branchId: req.selectedBranchId ? Number(req.selectedBranchId) : (req.user?.branchId ? Number(req.user.branchId) : null),
         createdById: Number(req.user.id),
         title: title.slice(0, 255),
+        moduleName: moduleName ? moduleName.slice(0, 120) : null,
+        frequency: frequency ? frequency.slice(0, 80) : null,
+        referenceContext: referenceContext ? referenceContext.slice(0, 255) : null,
         description,
         scenario,
+        expectedBehavior,
+        actualBehavior,
         issueType,
         status: 'OPENED',
         screenshotsJson: uploadedScreenshots.length ? JSON.stringify(uploadedScreenshots) : null,

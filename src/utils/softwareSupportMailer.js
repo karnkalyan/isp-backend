@@ -188,6 +188,9 @@ function queueSoftwareSupportEmail(prisma, { eventType = 'CREATED', issue, comme
           <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px;">
             <tr><td style="padding:6px 0;color:#64748b;width:150px;"><strong>Issue Type</strong></td><td style="padding:6px 0;"><strong>${escapeHtml(typeBadge)}</strong></td></tr>
             <tr><td style="padding:6px 0;color:#64748b;"><strong>Status</strong></td><td style="padding:6px 0;"><strong>${escapeHtml(statusBadge)}</strong></td></tr>
+            ${issue.moduleName ? `<tr><td style="padding:6px 0;color:#64748b;"><strong>Module</strong></td><td style="padding:6px 0;">${escapeHtml(issue.moduleName)}</td></tr>` : ''}
+            ${issue.frequency ? `<tr><td style="padding:6px 0;color:#64748b;"><strong>Frequency</strong></td><td style="padding:6px 0;">${escapeHtml(issue.frequency)}</td></tr>` : ''}
+            ${issue.referenceContext ? `<tr><td style="padding:6px 0;color:#64748b;"><strong>Reference / ID</strong></td><td style="padding:6px 0;">${escapeHtml(issue.referenceContext)}</td></tr>` : ''}
             <tr><td style="padding:6px 0;color:#64748b;"><strong>Submitted By</strong></td><td style="padding:6px 0;">${escapeHtml(actorLabel)}</td></tr>
             <tr><td style="padding:6px 0;color:#64748b;"><strong>Organization</strong></td><td style="padding:6px 0;">${escapeHtml(orgLabel + branchLabel)}</td></tr>
             ${issue.pageUrl ? `<tr><td style="padding:6px 0;color:#64748b;"><strong>Affected Page</strong></td><td style="padding:6px 0;">${escapeHtml(issue.pageUrl)}</td></tr>` : ''}
@@ -210,6 +213,18 @@ function queueSoftwareSupportEmail(prisma, { eventType = 'CREATED', issue, comme
             <div style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;white-space:pre-wrap;font-size:13px;">${escapeHtml(issue.scenario)}</div>
           </div>` : ''}
 
+          ${issue.expectedBehavior ? `
+          <div style="margin-bottom:14px;">
+            <div style="font-size:12px;font-weight:700;color:#475569;text-transform:uppercase;margin-bottom:4px;">Expected Result</div>
+            <div style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;white-space:pre-wrap;font-size:13px;">${escapeHtml(issue.expectedBehavior)}</div>
+          </div>` : ''}
+
+          ${issue.actualBehavior ? `
+          <div style="margin-bottom:14px;">
+            <div style="font-size:12px;font-weight:700;color:#475569;text-transform:uppercase;margin-bottom:4px;">Actual Result</div>
+            <div style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;white-space:pre-wrap;font-size:13px;">${escapeHtml(issue.actualBehavior)}</div>
+          </div>` : ''}
+
           <div style="font-size:12px;color:#64748b;margin-top:16px;">
             Attached Screenshots: ${attachments.length} file(s).
           </div>
@@ -222,12 +237,17 @@ function queueSoftwareSupportEmail(prisma, { eventType = 'CREATED', issue, comme
       `Title: ${issue.title}`,
       `Type: ${typeBadge}`,
       `Status: ${statusBadge}`,
+      issue.moduleName ? `Module: ${issue.moduleName}` : '',
+      issue.frequency ? `Frequency: ${issue.frequency}` : '',
+      issue.referenceContext ? `Reference: ${issue.referenceContext}` : '',
       `By: ${actorLabel}`,
       `Org: ${orgLabel}${branchLabel}`,
       issue.pageUrl ? `Page: ${issue.pageUrl}` : '',
       comment ? `\nLatest Update:\n${comment.comment}` : '',
       `\nDescription:\n${issue.description}`,
-      issue.scenario ? `\nScenario:\n${issue.scenario}` : ''
+      issue.scenario ? `\nScenario:\n${issue.scenario}` : '',
+      issue.expectedBehavior ? `\nExpected Result:\n${issue.expectedBehavior}` : '',
+      issue.actualBehavior ? `\nActual Result:\n${issue.actualBehavior}` : ''
     ].filter(Boolean).join('\n');
 
     const res = await sendWithSupportCredentials({
