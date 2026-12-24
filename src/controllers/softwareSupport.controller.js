@@ -115,13 +115,19 @@ async function listIssues(req, res, next) {
   try {
     await ensureFinanceSchemaOnce(req.prisma);
     const ispId = Number(req.ispId);
+    const isSuperAdmin = Boolean(req.user?.isPlatformSuperAdmin);
     const { status, issueType, search } = req.query;
 
-    const where = {
-      ...(req.user?.isPlatformSuperAdmin && String(req.query.scope || '').toLowerCase() === 'all'
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(5, parseInt(req.query.limit, 10) || 20));
+    const skip = (page - 1) * limit;
+
+    const baseWhere =
+      isSuperAdmin && String(req.query.scope || '').toLowerCase() === 'all'
         ? {}
-        : { ispId })
-    };
+        : { ispId };
+
+    const where = { ...baseWhere };
 
     if (status && status !== 'ALL') {
       where.status = normalizeStatus(status);
@@ -141,30 +147,79 @@ async function listIssues(req, res, next) {
       ];
     }
 
-    const issues = await req.prisma.softwareSupportIssue.findMany({
-      where,
-      include: {
-        isp: { select: { id: true, companyName: true } },
-        branch: { select: { id: true, name: true, code: true } },
-        createdBy: { select: { id: true, name: true, email: true, isPlatformSuperAdmin: true } },
-        _count: { select: { comments: true } }
-      },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }]
-    });
+    const [total, issues, dashboardRows] = await Promise.all([
+      req.prisma.softwareSupportIssue.count({ where }),
+      req.prisma.softwareSupportIssue.findMany({
+        where,
+        include: {
+          isp: { select: { id: true, companyName: true } },
+          branch: { select: { id: true, name: true, code: true } },
+          createdBy: { select: { id: true, name: true, email: true, isPlatformSuperAdmin: true } },
+          _count: { select: { comments: true } }
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip,
+        take: limit
+      }),
+      isSuperAdmin
+        ? req.prisma.softwareSupportIssue.findMany({
+            where: baseWhere,
+            select: {
+              status: true,
+              issueType: true,
+              ispId: true,
+              isp: { select: { id: true, companyName: true } }
+            }
+          })
+        : Promise.resolve(null)
+    ]);
 
-    const summary = {
-      total: issues.length,
-      opened: issues.filter((i) => i.status === 'OPENED').length,
-      onProgress: issues.filter((i) => i.status === 'ON_PROGRESS').length,
-      review: issues.filter((i) => i.status === 'REVIEW').length,
-      closed: issues.filter((i) => i.status === 'CLOSED').length,
-      urgent: issues.filter((i) => i.issueType === 'URGENT' && i.status !== 'CLOSED').length
-    };
+    let summary = null;
+    if (isSuperAdmin && Array.isArray(dashboardRows)) {
+      const byType = { URGENT: 0, BUG: 0, ENHANCEMENT: 0, FEATURE_REQUEST: 0, CASUAL: 0 };
+      const ispMap = new Map();
+      for (const r of dashboardRows) {
+        if (r.issueType && Object.prototype.hasOwnProperty.call(byType, r.issueType)) {
+          byType[r.issueType] += 1;
+        }
+        const k = r.ispId || 0;
+        if (!ispMap.has(k)) {
+          ispMap.set(k, {
+            ispId: k,
+            companyName: r.isp?.companyName || `ISP #${k}`,
+            total: 0,
+            open: 0,
+            urgent: 0
+          });
+        }
+        const entry = ispMap.get(k);
+        entry.total += 1;
+        if (r.status !== 'CLOSED') entry.open += 1;
+        if (r.issueType === 'URGENT' && r.status !== 'CLOSED') entry.urgent += 1;
+      }
+
+      summary = {
+        total: dashboardRows.length,
+        opened: dashboardRows.filter((i) => i.status === 'OPENED').length,
+        onProgress: dashboardRows.filter((i) => i.status === 'ON_PROGRESS').length,
+        review: dashboardRows.filter((i) => i.status === 'REVIEW').length,
+        closed: dashboardRows.filter((i) => i.status === 'CLOSED').length,
+        urgent: dashboardRows.filter((i) => i.issueType === 'URGENT' && i.status !== 'CLOSED').length,
+        byType,
+        ispBreakdown: Array.from(ispMap.values()).sort((a, b) => b.open - a.open || b.total - a.total)
+      };
+    }
 
     return res.json({
       success: true,
       data: issues.map(serializeIssue),
-      summary
+      summary,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      }
     });
   } catch (err) {
     next(err);
