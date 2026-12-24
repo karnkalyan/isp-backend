@@ -813,8 +813,23 @@ function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAll
   };
 }
 
+function isCancelledOrder(order) {
+  if (!order) return true;
+  if (order.isDeleted === true || order.isActive === false) return true;
+  const payUpper = String(order.paymentId || '').trim().toUpperCase();
+  if (payUpper === 'CANCELLED' || payUpper.includes('CANCEL')) return true;
+  if (Array.isArray(order.items) && order.items.some(it => String(it?.referenceId || '').trim().toUpperCase() === 'CANCELLED' || /^cancelled:/i.test(String(it?.itemName || '').trim()))) {
+    return true;
+  }
+  return false;
+}
+
 async function syncOrderToAccounting(prisma, ispId, orderId) {
   const order = await loadOrder(prisma, ispId, orderId);
+  if (isCancelledOrder(order)) {
+    console.log(`[ACCOUNTING SYNC] Skipped cancelled order #${order?.id || orderId}`);
+    return { skipped: true, reason: 'Cancelled invoice cannot be synced to accounting' };
+  }
   const isCreditOrder = String(order?.paymentId || '').trim().toUpperCase().includes('CREDIT');
   if (!order || (!order.isPaid && !isCreditOrder) || !order.items.length) return null;
   if (order.accountingInvoiceId) return { provider: order.accountingProvider, id: order.accountingInvoiceId, url: order.accountingInvoiceUrl };
@@ -838,7 +853,8 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
         isDeleted: false,
         isActive: true,
         isPaid: true,
-        totalAmount: { gt: 0 }
+        totalAmount: { gt: 0 },
+        OR: [{ paymentId: null }, { NOT: { paymentId: { contains: 'CANCEL' } } }]
       }
     }).catch(() => 0);
     if (earlierPaidCount === 0) {
@@ -1020,6 +1036,9 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
   const order = await loadOrder(prisma, ispId, orderRow.id);
   if (!order) {
     throw new Error(`Order #${orderRow.id} could not be loaded`);
+  }
+  if (isCancelledOrder(order)) {
+    throw new Error(`Order #${order.id} is cancelled and cannot be synced/updated in accounting`);
   }
 
   const targetAccountingId = accountingInvoiceId
