@@ -129,6 +129,13 @@ async function listIssues(req, res, next) {
 
     const where = { ...baseWhere };
 
+    if (isSuperAdmin && req.query.filterIspId && req.query.filterIspId !== 'ALL') {
+      const fIsp = Number(req.query.filterIspId);
+      if (Number.isInteger(fIsp) && fIsp > 0) {
+        where.ispId = fIsp;
+      }
+    }
+
     if (status && status !== 'ALL') {
       where.status = normalizeStatus(status);
     }
@@ -167,6 +174,7 @@ async function listIssues(req, res, next) {
             select: {
               status: true,
               issueType: true,
+              emailSent: true,
               ispId: true,
               isp: { select: { id: true, companyName: true } }
             }
@@ -176,24 +184,37 @@ async function listIssues(req, res, next) {
 
     let summary = null;
     if (isSuperAdmin && Array.isArray(dashboardRows)) {
-      const byType = { URGENT: 0, BUG: 0, ENHANCEMENT: 0, FEATURE_REQUEST: 0, CASUAL: 0 };
+      const byType = { URGENT: 0, HIGH: 0, BUG: 0, ENHANCEMENT: 0, FEATURE_REQUEST: 0, CASUAL: 0, LOW: 0 };
       const ispMap = new Map();
+      let emailSentCount = 0;
+      let emailFailedCount = 0;
       for (const r of dashboardRows) {
         if (r.issueType && Object.prototype.hasOwnProperty.call(byType, r.issueType)) {
           byType[r.issueType] += 1;
         }
+        if (r.emailSent) emailSentCount += 1;
+        else emailFailedCount += 1;
+
         const k = r.ispId || 0;
         if (!ispMap.has(k)) {
           ispMap.set(k, {
             ispId: k,
             companyName: r.isp?.companyName || `ISP #${k}`,
             total: 0,
+            opened: 0,
+            onProgress: 0,
+            review: 0,
+            closed: 0,
             open: 0,
             urgent: 0
           });
         }
         const entry = ispMap.get(k);
         entry.total += 1;
+        if (r.status === 'OPENED') entry.opened += 1;
+        else if (r.status === 'ON_PROGRESS') entry.onProgress += 1;
+        else if (r.status === 'REVIEW') entry.review += 1;
+        else if (r.status === 'CLOSED') entry.closed += 1;
         if (r.status !== 'CLOSED') entry.open += 1;
         if (r.issueType === 'URGENT' && r.status !== 'CLOSED') entry.urgent += 1;
       }
@@ -205,6 +226,8 @@ async function listIssues(req, res, next) {
         review: dashboardRows.filter((i) => i.status === 'REVIEW').length,
         closed: dashboardRows.filter((i) => i.status === 'CLOSED').length,
         urgent: dashboardRows.filter((i) => i.issueType === 'URGENT' && i.status !== 'CLOSED').length,
+        emailSent: emailSentCount,
+        emailFailed: emailFailedCount,
         byType,
         ispBreakdown: Array.from(ispMap.values()).sort((a, b) => b.open - a.open || b.total - a.total)
       };
