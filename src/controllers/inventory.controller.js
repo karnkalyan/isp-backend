@@ -327,9 +327,15 @@ async function listInventoryItems(req, res, next) {
             ...(includeLogsFlag && { logs: logsByItemId.get(item.id) || [] })
         }));
 
+        // When provisioning hardware devices (ONT / Router / STB), only return items that have a Batch ID
+        const finalEnrichedItems =
+            forProvisioning === 'true' && normalizedType !== 'DROPWIRE'
+                ? enrichedItems.filter(item => Number(item.batchCount || 0) > 0 || Boolean(item.accountingBatchId))
+                : enrichedItems;
+
         // The frontend expects { success: true, data: items } for the lifecycle component
         if (includeLogsFlag) {
-            return res.json({ success: true, data: enrichedItems });
+            return res.json({ success: true, data: finalEnrichedItems });
         }
 
         if (hasPagination) {
@@ -412,7 +418,7 @@ async function listInventoryItems(req, res, next) {
             const itemGroups = Array.from(groupCountMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 
             return res.json({
-                items: enrichedItems,
+                items: finalEnrichedItems,
                 pagination: {
                     total,
                     page: parsedPage,
@@ -433,7 +439,7 @@ async function listInventoryItems(req, res, next) {
             });
         }
 
-        res.json(enrichedItems);
+        res.json(finalEnrichedItems);
     } catch (err) {
         next(err);
     }
