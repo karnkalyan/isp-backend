@@ -147,6 +147,7 @@ async function listInventoryItems(req, res, next) {
             const normalizedSearch = rawSearch.replace(/[^a-zA-Z0-9]/g, '');
             searchOrConditions = [
                 { name: { contains: rawSearch } },
+                { itemCode: { contains: rawSearch } },
                 { model: { contains: rawSearch } },
                 { serialNumber: { contains: rawSearch } },
                 { ponSerialNumber: { contains: rawSearch } },
@@ -158,6 +159,38 @@ async function listInventoryItems(req, res, next) {
                     { ponSerialNumber: { contains: normalizedSearch } },
                     { macAddress: { contains: normalizedSearch } }
                 );
+            }
+
+            // Also match items whose synced batches match by BatchNo (MAC), SNO, PON SNO, Item Name, or Batch ID
+            const numericBatch = /^\d+$/.test(rawSearch) ? Number(rawSearch) : null;
+            const batchSearchOr = [
+                { batchNo: { contains: rawSearch } },
+                { serialNumber: { contains: rawSearch } },
+                { ponSerialNumber: { contains: rawSearch } },
+                { itemName: { contains: rawSearch } }
+            ];
+            if (normalizedSearch && normalizedSearch !== rawSearch) {
+                batchSearchOr.push(
+                    { batchNo: { contains: normalizedSearch } },
+                    { serialNumber: { contains: normalizedSearch } },
+                    { ponSerialNumber: { contains: normalizedSearch } }
+                );
+            }
+            if (numericBatch && Number.isInteger(numericBatch)) {
+                batchSearchOr.push({ accountingBatchId: numericBatch });
+            }
+            const matchedBatches = await req.prisma.inventoryItemBatch.findMany({
+                where: { ispId, OR: batchSearchOr },
+                select: { inventoryItemId: true, accountingItemId: true },
+                take: 250
+            }).catch(() => []);
+            const matchedInvIds = [...new Set(matchedBatches.map(b => b.inventoryItemId).filter(Boolean))];
+            const matchedAccIds = [...new Set(matchedBatches.map(b => b.accountingItemId).filter(Boolean).map(String))];
+            if (matchedInvIds.length) {
+                searchOrConditions.push({ id: { in: matchedInvIds } });
+            }
+            if (matchedAccIds.length) {
+                searchOrConditions.push({ accountingItemId: { in: matchedAccIds } });
             }
         }
 
@@ -1825,6 +1858,188 @@ async function updateItemBatch(req, res, next) {
     }
 }
 
+async function listAllInventoryBatches(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const { search, status, itemId, branchId } = req.query || {};
+        const pageNum = Math.max(1, Number(req.query?.page) || 1);
+        const limitNum = Math.min(100, Math.max(1, Number(req.query?.limit) || 25));
+
+        const where = { ispId };
+        if (itemId && !isNaN(Number(itemId))) {
+            const parent = await req.prisma.InventoryItem.findFirst({
+                where: { id: Number(itemId), ispId },
+                select: { id: true, accountingItemId: true }
+            });
+            if (parent) {
+                where.OR = [
+                    { inventoryItemId: parent.id },
+                    ...(parent.accountingItemId ? [{ accountingItemId: String(parent.accountingItemId) }] : [])
+                ];
+            } else {
+                where.inventoryItemId = Number(itemId);
+            }
+        }
+
+        if (branchId && branchId !== 'all' && !isNaN(Number(branchId))) {
+            where.branchId = Number(branchId);
+        }
+
+        const stUpper = String(status || '').trim().toUpperCase();
+        if (stUpper && stUpper !== 'ALL') {
+            if (stUpper === 'IN_STOCK') {
+                where.customerId = null;
+                where.status = { in: ['IN_STOCK', 'ASSIGNED_TO_BRANCH'] };
+            } else if (stUpper === 'ASSIGNED_TO_CUSTOMER') {
+                where.AND = [...(where.AND || []), { OR: [{ customerId: { not: null } }, { status: 'ASSIGNED_TO_CUSTOMER' }] }];
+            } else {
+                where.status = stUpper;
+            }
+        }
+
+        if (search && String(search).trim()) {
+            const raw = String(search).trim();
+            const norm = raw.replace(/[^a-zA-Z0-9]/g, '');
+            const num = /^\d+$/.test(raw) ? Number(raw) : null;
+
+            const [matchingParents, matchingCustomers] = await Promise.all([
+                req.prisma.InventoryItem.findMany({
+                    where: {
+                        ispId,
+                        OR: [
+                            { name: { contains: raw } },
+                            { itemCode: { contains: raw } },
+                            { itemGroup: { contains: raw } }
+                        ]
+                    },
+                    select: { id: true, accountingItemId: true },
+                    take: 200
+                }).catch(() => []),
+                req.prisma.customer.findMany({
+                    where: {
+                        ispId,
+                        OR: [
+                            { customerUniqueId: { contains: raw } },
+                            { lead: { firstName: { contains: raw } } },
+                            { lead: { lastName: { contains: raw } } }
+                        ]
+                    },
+                    select: { id: true },
+                    take: 100
+                }).catch(() => [])
+            ]);
+
+            const orList = [
+                { batchNo: { contains: raw } },
+                { serialNumber: { contains: raw } },
+                { ponSerialNumber: { contains: raw } },
+                { itemName: { contains: raw } }
+            ];
+            if (norm && norm !== raw) {
+                orList.push(
+                    { batchNo: { contains: norm } },
+                    { serialNumber: { contains: norm } },
+                    { ponSerialNumber: { contains: norm } }
+                );
+            }
+            if (num && Number.isInteger(num)) {
+                orList.push({ accountingBatchId: num });
+            }
+            const pIds = matchingParents.map(p => p.id);
+            const pAccIds = matchingParents.map(p => p.accountingItemId).filter(Boolean).map(String);
+            if (pIds.length) orList.push({ inventoryItemId: { in: pIds } });
+            if (pAccIds.length) orList.push({ accountingItemId: { in: pAccIds } });
+            const cIds = matchingCustomers.map(c => c.id);
+            if (cIds.length) orList.push({ customerId: { in: cIds } });
+
+            where.AND = [...(where.AND || []), { OR: orList }];
+        }
+
+        const [total, batches, totalAll, usedCount, missingPonCount] = await Promise.all([
+            req.prisma.inventoryItemBatch.count({ where }),
+            req.prisma.inventoryItemBatch.findMany({
+                where,
+                orderBy: [{ updatedAt: 'desc' }, { accountingBatchId: 'desc' }],
+                skip: (pageNum - 1) * limitNum,
+                take: limitNum
+            }),
+            req.prisma.inventoryItemBatch.count({ where: { ispId } }),
+            req.prisma.inventoryItemBatch.count({
+                where: { ispId, OR: [{ customerId: { not: null } }, { status: 'ASSIGNED_TO_CUSTOMER' }] }
+            }),
+            req.prisma.inventoryItemBatch.count({
+                where: { ispId, OR: [{ ponSerialNumber: null }, { ponSerialNumber: '' }] }
+            })
+        ]);
+
+        const invIds = [...new Set(batches.map(b => b.inventoryItemId).filter(Boolean))];
+        const accIds = [...new Set(batches.map(b => b.accountingItemId).filter(Boolean).map(String))];
+        const branchIds = [...new Set(batches.map(b => b.branchId).filter(Boolean))];
+        const userIds = [...new Set(batches.map(b => b.userId).filter(Boolean))];
+        const customerIds = [...new Set(batches.map(b => b.customerId).filter(Boolean))];
+
+        const [parentItems, branches, users, customers] = await Promise.all([
+            (invIds.length || accIds.length)
+                ? req.prisma.InventoryItem.findMany({
+                    where: {
+                        ispId,
+                        OR: [
+                            ...(invIds.length ? [{ id: { in: invIds } }] : []),
+                            ...(accIds.length ? [{ accountingItemId: { in: accIds } }] : [])
+                        ]
+                    },
+                    select: { id: true, name: true, itemCode: true, type: true, itemGroup: true, unit: true, unitSymbol: true, accountingItemId: true }
+                })
+                : [],
+            branchIds.length ? req.prisma.Branch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } }) : [],
+            userIds.length ? req.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true, email: true } }) : [],
+            customerIds.length ? req.prisma.customer.findMany({
+                where: { id: { in: customerIds } },
+                select: { id: true, customerUniqueId: true, lead: { select: { firstName: true, lastName: true } } }
+            }) : []
+        ]);
+
+        const parentById = new Map(parentItems.map(p => [p.id, p]));
+        const parentByAcc = new Map(parentItems.filter(p => p.accountingItemId).map(p => [String(p.accountingItemId), p]));
+        const branchById = new Map(branches.map(b => [b.id, b]));
+        const userById = new Map(users.map(u => [u.id, u]));
+        const customerById = new Map(customers.map(c => [c.id, c]));
+
+        const enriched = batches.map(b => {
+            const parent = (b.inventoryItemId ? parentById.get(b.inventoryItemId) : null)
+                || (b.accountingItemId ? parentByAcc.get(String(b.accountingItemId)) : null)
+                || null;
+            return {
+                ...b,
+                parentItem: parent,
+                branch: b.branchId ? branchById.get(b.branchId) || null : null,
+                user: b.userId ? userById.get(b.userId) || null : null,
+                customer: b.customerId ? customerById.get(b.customerId) || null : null,
+                hasPonSerial: Boolean(b.ponSerialNumber && String(b.ponSerialNumber).trim())
+            };
+        });
+
+        return res.json({
+            success: true,
+            data: enriched,
+            pagination: {
+                page: pageNum,
+                limit: limitNum,
+                total,
+                totalPages: Math.max(1, Math.ceil(total / limitNum))
+            },
+            stats: {
+                total: totalAll,
+                available: Math.max(0, totalAll - usedCount),
+                used: usedCount,
+                missingPon: missingPonCount
+            }
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     listInventoryItems,
     listInventoryItemGroups,
@@ -1841,6 +2056,7 @@ module.exports = {
     assignInventoryItem,
     listMyAssignedInventory,
     getItemBatches,
+    listAllInventoryBatches,
     syncItemBatches,
     assignItemBatch,
     updateItemBatch
