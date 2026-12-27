@@ -1017,12 +1017,34 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
       : buildTshulPayload(order, itemsToUse, tscPct, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
 
     console.log(`[ACCOUNTING SYNC] Creating invoice on ${service.code} with payload:`, JSON.stringify(payload));
-    const result = await service.client.sales.create(payload);
-    apiResult = result ?? null;
-
-    if (result && result.Error) {
-      console.error(`[ACCOUNTING SYNC ERROR] ${service.code} API error:`, result.Error);
-      throw new Error(`Nepurix API Error: ${result.Error}`);
+    let result = null;
+    const maxDeadlockRetries = 3;
+    for (let attempt = 0; attempt <= maxDeadlockRetries; attempt++) {
+      try {
+        result = await service.client.sales.create(payload);
+        apiResult = result ?? null;
+        if (result && result.Error) {
+          const errStr = String(result.Error);
+          if (/deadlock|lock resources|rerun the transaction/i.test(errStr) && attempt < maxDeadlockRetries) {
+            const delayMs = (attempt + 1) * 800 + Math.floor(Math.random() * 400);
+            console.warn(`[ACCOUNTING SYNC] Deadlock detected on attempt ${attempt + 1} for order ${order.id}, retrying in ${delayMs}ms...`);
+            await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          console.error(`[ACCOUNTING SYNC ERROR] ${service.code} API error:`, result.Error);
+          throw new Error(`Nepurix API Error: ${result.Error}`);
+        }
+        break;
+      } catch (createErr) {
+        const msg = String(createErr?.message || createErr || '');
+        if (/deadlock|lock resources|rerun the transaction/i.test(msg) && attempt < maxDeadlockRetries) {
+          const delayMs = (attempt + 1) * 800 + Math.floor(Math.random() * 400);
+          console.warn(`[ACCOUNTING SYNC] Deadlock exception on attempt ${attempt + 1} for order ${order.id}, retrying in ${delayMs}ms...`);
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+        throw createErr;
+      }
     }
 
     const data = result?.Data || result?.data || result || {};
