@@ -55,7 +55,7 @@ async function createOneTimeCharge(req, res, next) {
     const masterSettings = await getMasterInventorySettings(req.prisma, req.ispId);
     if (!masterSettings.allowLocalOneTimeChargeCreation) {
       return res.status(403).json({
-        error: 'Local add-on / one-time charge creation is disabled in Master Settings. Please pull charges from Nepurix or enable local creation in System Settings.'
+        error: 'Local add-on / one-time charge creation is disabled in System Settings. Items must be pulled from Accounting Service.'
       });
     }
 

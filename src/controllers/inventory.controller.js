@@ -460,7 +460,7 @@ async function addInventoryItem(req, res, next) {
         const masterSettings = await getMasterInventorySettings(req.prisma, req.ispId);
         if (!masterSettings.allowLocalInventoryItemCreation) {
             return res.status(403).json({
-                error: 'Local inventory item creation is disabled in Master Settings. Please sync items from Nepurix or enable local item creation in System Settings.'
+                error: 'Local inventory item creation is disabled in System Settings. Items must be pulled from Accounting Service.'
             });
         }
 
@@ -940,7 +940,7 @@ async function bulkAddInventoryItems(req, res, next) {
         const masterSettings = await getMasterInventorySettings(req.prisma, req.ispId);
         if (!masterSettings.allowLocalInventoryItemCreation) {
             return res.status(403).json({
-                error: 'Local inventory item creation/import is disabled in Master Settings. Please sync items from Nepurix or enable local item creation in System Settings.'
+                error: 'Local inventory item creation/import is disabled in System Settings. Items must be pulled from Accounting Service.'
             });
         }
 
@@ -1668,7 +1668,7 @@ async function getItemBatches(req, res, next) {
                 ...b,
                 attributes: parsed.attributes,
                 hasPonSerial,
-                ponMissingNotice: hasPonSerial ? null : 'PON SNO is missing in Nepurix. Please ask a Nepurix user to update it.',
+                ponMissingNotice: hasPonSerial ? null : 'PON SNO is missing in Accounting Service. Please ask an Accounting user to update it.',
                 branch: b.branchId ? branchMap.get(b.branchId) || null : null,
                 user: b.userId ? userMap.get(b.userId) || null : null,
                 customer: b.customerId ? customerMap.get(b.customerId) || null : null

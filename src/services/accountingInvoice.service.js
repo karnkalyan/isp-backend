@@ -678,7 +678,7 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
   const allocation = allocateOrderDiscountWithGuard(itemsToUse, order, tscRate, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
 
-  // Resolve any missing batchId from local InventoryItemBatch cache using accountingItemId or itemName
+  // Resolve any missing batchId from local InventoryItemBatch cache, and live-fetch from accounting service if still missing
   const missingBatchLines = allocation.lines.filter(l => !l.batchId);
   const batchFallbackByAccId = new Map();
   const batchFallbackByName = new Map();
@@ -706,6 +706,75 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
       const nKey = String(cb.itemName || '').trim().toLowerCase();
       if (nKey && !batchFallbackByName.has(nKey)) {
         batchFallbackByName.set(nKey, Number(cb.accountingBatchId));
+      }
+    }
+
+    // Live fallback via accounting item-batch endpoint (cached in memory for 10 min per ISP+ItemId)
+    if (service?.client?.itemBatch?.list) {
+      if (!global.__accountingItemBatchCache) global.__accountingItemBatchCache = new Map();
+      const missingAccIds = accIds.filter((aid) => !batchFallbackByAccId.has(aid));
+      for (const aid of missingAccIds) {
+        const cacheKey = `${ispId}:${aid}`;
+        const cached = global.__accountingItemBatchCache.get(cacheKey);
+        if (cached && (Date.now() - cached.ts) < 10 * 60 * 1000) {
+          if (cached.batchId) batchFallbackByAccId.set(aid, cached.batchId);
+          continue;
+        }
+        try {
+          const resp = await service.client.itemBatch.list(aid);
+          const list = Array.isArray(resp)
+            ? resp
+            : (Array.isArray(resp?.Data) ? resp.Data : (Array.isArray(resp?.data) ? resp.data : []));
+          const firstRow = list.find((r) => Number(r?.StockQty ?? r?.stockQty ?? 1) > 0) || list[0];
+          const firstBId = firstRow ? Number(firstRow.BatchId ?? firstRow.batchId ?? firstRow.Id ?? firstRow.id) : null;
+          const validBId = Number.isInteger(firstBId) && firstBId > 0 ? firstBId : null;
+          global.__accountingItemBatchCache.set(cacheKey, { ts: Date.now(), batchId: validBId });
+          if (validBId) {
+            batchFallbackByAccId.set(aid, validBId);
+            // Persist to local OneTimeCharge / InventoryItemBatch for future fast lookups
+            const lineMatch = missingBatchLines.find((l) => String(l.accountingItemId) === aid);
+            await prisma.oneTimeCharge.updateMany({
+              where: {
+                ispId: Number(ispId),
+                isDeleted: false,
+                OR: [
+                  { accountingItemId: aid },
+                  ...(lineMatch?.itemName ? [{ name: lineMatch.itemName }] : [])
+                ]
+              },
+              data: { accountingItemId: aid, accountingBatchId: validBId }
+            }).catch(() => {});
+            await prisma.inventoryItemBatch.upsert({
+              where: {
+                ispId_accountingProvider_accountingBatchId: {
+                  ispId: Number(ispId),
+                  accountingProvider: String(service.code || 'NEPURIX'),
+                  accountingBatchId: validBId
+                }
+              },
+              update: {
+                accountingItemId: aid,
+                itemName: String(firstRow?.Item || lineMatch?.itemName || '').trim() || null,
+                batchNo: firstRow?.BatchNo ? String(firstRow.BatchNo).trim() : null,
+                stockQty: Number(firstRow?.StockQty ?? 1),
+                lastSyncedAt: new Date()
+              },
+              create: {
+                ispId: Number(ispId),
+                accountingItemId: aid,
+                accountingBatchId: validBId,
+                accountingProvider: String(service.code || 'NEPURIX'),
+                itemName: String(firstRow?.Item || lineMatch?.itemName || '').trim() || null,
+                batchNo: firstRow?.BatchNo ? String(firstRow.BatchNo).trim() : null,
+                stockQty: Number(firstRow?.StockQty ?? 1),
+                status: 'IN_STOCK',
+                lastSyncedAt: new Date()
+              }
+            }).catch(() => {});
+          }
+        } catch (_) {
+          global.__accountingItemBatchCache.set(cacheKey, { ts: Date.now(), batchId: null });
+        }
       }
     }
   }
