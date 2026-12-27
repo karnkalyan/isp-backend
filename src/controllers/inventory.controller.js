@@ -261,7 +261,8 @@ async function listInventoryItems(req, res, next) {
         const vendorIds = [...new Set(items.map(item => item.vendorId).filter(Boolean))];
         const itemIds = items.map(item => item.id);
 
-        const [branches, users, customers, vendors, logs, batchCountsByItem, batchCountsByAccId] = await Promise.all([
+        const accIds = [...new Set(items.map(i => i.accountingItemId).filter(Boolean).map(String))];
+        const [branches, users, customers, vendors, logs, allItemBatches] = await Promise.all([
             branchIds.length
                 ? req.prisma.Branch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } })
                 : [],
@@ -287,31 +288,38 @@ async function listInventoryItems(req, res, next) {
                     orderBy: { createdAt: 'desc' }
                 })
                 : [],
-            itemIds.length
-                ? req.prisma.inventoryItemBatch.groupBy({
-                    by: ['inventoryItemId'],
-                    where: { ispId, inventoryItemId: { in: itemIds } },
-                    _count: { _all: true }
+            (itemIds.length || accIds.length)
+                ? req.prisma.inventoryItemBatch.findMany({
+                    where: {
+                        ispId,
+                        OR: [
+                            ...(itemIds.length ? [{ inventoryItemId: { in: itemIds } }] : []),
+                            ...(accIds.length ? [{ accountingItemId: { in: accIds } }] : [])
+                        ]
+                    },
+                    select: { id: true, inventoryItemId: true, accountingItemId: true, stockQty: true, status: true, customerId: true }
                 }).catch(() => [])
-                : [],
-            (() => {
-                const accIds = [...new Set(items.map(i => i.accountingItemId).filter(Boolean).map(String))];
-                return accIds.length
-                    ? req.prisma.inventoryItemBatch.groupBy({
-                        by: ['accountingItemId'],
-                        where: { ispId, accountingItemId: { in: accIds } },
-                        _count: { _all: true }
-                    }).catch(() => [])
-                    : [];
-            })()
+                : []
         ]);
 
+        const { computeBatchQtySummary } = require('../utils/nepurixBatchHelper');
         const branchById = new Map(branches.map(branch => [branch.id, branch]));
         const userById = new Map(users.map(user => [user.id, user]));
         const customerById = new Map(customers.map(customer => [customer.id, customer]));
         const vendorById = new Map(vendors.map(vendor => [vendor.id, vendor]));
-        const batchCountByItemId = new Map(batchCountsByItem.map(g => [g.inventoryItemId, Number(g._count?._all || 0)]));
-        const batchCountByAcc = new Map(batchCountsByAccId.map(g => [String(g.accountingItemId), Number(g._count?._all || 0)]));
+        const batchesByItemId = new Map();
+        const batchesByAccId = new Map();
+        for (const b of allItemBatches) {
+            if (b.inventoryItemId) {
+                if (!batchesByItemId.has(b.inventoryItemId)) batchesByItemId.set(b.inventoryItemId, []);
+                batchesByItemId.get(b.inventoryItemId).push(b);
+            }
+            if (b.accountingItemId) {
+                const k = String(b.accountingItemId);
+                if (!batchesByAccId.has(k)) batchesByAccId.set(k, []);
+                batchesByAccId.get(k).push(b);
+            }
+        }
         const logsByItemId = new Map();
 
         logs.forEach(log => {
@@ -319,18 +327,47 @@ async function listInventoryItems(req, res, next) {
             logsByItemId.get(log.inventoryItemId).push(log);
         });
 
-        const enrichedItems = items.map(item => ({
-            ...item,
-            batchCount: Math.max(
-                batchCountByItemId.get(item.id) || 0,
-                item.accountingItemId ? (batchCountByAcc.get(String(item.accountingItemId)) || 0) : 0
-            ),
-            branch: item.branchId ? branchById.get(item.branchId) || null : null,
-            user: item.userId ? userById.get(item.userId) || null : null,
-            customer: item.customerId ? customerById.get(item.customerId) || null : null,
-            vendor: item.vendorId ? vendorById.get(item.vendorId) || null : null,
-            ...(includeLogsFlag && { logs: logsByItemId.get(item.id) || [] })
-        }));
+        const enrichedItems = items.map(item => {
+            const seenBatchIds = new Set();
+            const mergedBatches = [];
+            for (const b of (batchesByItemId.get(item.id) || [])) {
+                if (!seenBatchIds.has(b.id)) {
+                    seenBatchIds.add(b.id);
+                    mergedBatches.push(b);
+                }
+            }
+            if (item.accountingItemId) {
+                for (const b of (batchesByAccId.get(String(item.accountingItemId)) || [])) {
+                    if (!seenBatchIds.has(b.id)) {
+                        seenBatchIds.add(b.id);
+                        mergedBatches.push(b);
+                    }
+                }
+            }
+            const batchSummary = mergedBatches.length ? computeBatchQtySummary(mergedBatches) : null;
+            const hasBatches = Boolean(batchSummary && batchSummary.batchCount > 0);
+            const effectiveQty = hasBatches ? batchSummary.totalQty : Number(item.qty || 1);
+            const effectiveAvail = hasBatches ? batchSummary.remainingQty : Number(item.availableQty ?? item.qty ?? 0);
+            const effectiveUsed = hasBatches ? batchSummary.usedQty : Math.max(0, effectiveQty - effectiveAvail);
+
+            return {
+                ...item,
+                qty: effectiveQty,
+                availableQty: effectiveAvail,
+                usedQty: effectiveUsed,
+                batchCount: batchSummary ? batchSummary.batchCount : 0,
+                batchAvailableCount: batchSummary ? batchSummary.batchAvailableCount : 0,
+                batchUsedCount: batchSummary ? batchSummary.batchUsedCount : 0,
+                batchTotalQty: batchSummary ? batchSummary.totalQty : 0,
+                batchRemainingQty: batchSummary ? batchSummary.remainingQty : 0,
+                batchUsedQty: batchSummary ? batchSummary.usedQty : 0,
+                branch: item.branchId ? branchById.get(item.branchId) || null : null,
+                user: item.userId ? userById.get(item.userId) || null : null,
+                customer: item.customerId ? customerById.get(item.customerId) || null : null,
+                vendor: item.vendorId ? vendorById.get(item.vendorId) || null : null,
+                ...(includeLogsFlag && { logs: logsByItemId.get(item.id) || [] })
+            };
+        });
 
         // When provisioning hardware devices (ONT / Router / STB), only return items that have a Batch ID
         const finalEnrichedItems =

@@ -103,6 +103,76 @@ async function getActiveNepurixClient(prisma, ispId) {
   return nepurix || null;
 }
 
+function isBatchUsed(batch) {
+  if (!batch) return false;
+  if (batch.customerId !== null && batch.customerId !== undefined) return true;
+  const st = String(batch.status || '').toUpperCase();
+  return st === 'ASSIGNED_TO_CUSTOMER' || st === 'INSTALLED_AT_CUSTOMER' || st === 'USED' || st === 'CONSUMED';
+}
+
+function computeBatchQtySummary(batches = []) {
+  let totalQty = 0;
+  let usedQty = 0;
+  let usedCount = 0;
+  let availableCount = 0;
+
+  for (const b of batches) {
+    const rawStock = b.stockQty !== undefined && b.stockQty !== null && !isNaN(Number(b.stockQty))
+      ? Number(b.stockQty)
+      : 1;
+    if (isBatchUsed(b)) {
+      const unitUsed = rawStock > 0 ? rawStock : 1;
+      totalQty += unitUsed;
+      usedQty += unitUsed;
+      usedCount += 1;
+    } else {
+      const unitAvail = Math.max(0, rawStock);
+      totalQty += unitAvail;
+      if (unitAvail > 0) availableCount += 1;
+    }
+  }
+
+  const remainingQty = Math.max(0, totalQty - usedQty);
+  return {
+    batchCount: batches.length,
+    batchAvailableCount: availableCount,
+    batchUsedCount: usedCount,
+    totalQty: Math.round(totalQty * 100) / 100,
+    usedQty: Math.round(usedQty * 100) / 100,
+    remainingQty: Math.round(remainingQty * 100) / 100
+  };
+}
+
+async function recalculateInventoryItemQtyFromBatches(prisma, ispId, inventoryItemId, accountingItemId = null) {
+  const orConds = [];
+  if (inventoryItemId) orConds.push({ inventoryItemId: Number(inventoryItemId) });
+  if (accountingItemId) orConds.push({ accountingItemId: String(accountingItemId) });
+  if (!orConds.length) return null;
+
+  const batches = await prisma.inventoryItemBatch.findMany({
+    where: { ispId: Number(ispId), OR: orConds },
+    select: { id: true, stockQty: true, status: true, customerId: true }
+  }).catch(() => []);
+
+  if (!batches.length) return null;
+  const summary = computeBatchQtySummary(batches);
+
+  if (inventoryItemId) {
+    const intTotal = Math.max(1, Math.round(summary.totalQty));
+    const intAvail = Math.max(0, Math.round(summary.remainingQty));
+    await prisma.inventoryItem.update({
+      where: { id: Number(inventoryItemId) },
+      data: {
+        qty: intTotal,
+        availableQty: intAvail,
+        updatedAt: new Date()
+      }
+    }).catch(() => {});
+  }
+
+  return summary;
+}
+
 async function syncBatchesForAccountingItem(prisma, ispId, { accountingItemId, inventoryItemId = null, itemName = null, client = null, providerCode = 'NEPURIX' }) {
   const accItemIdStr = String(accountingItemId || '').trim();
   if (!accItemIdStr) {
@@ -158,6 +228,7 @@ async function syncBatchesForAccountingItem(prisma, ispId, { accountingItemId, i
     }).catch(() => null);
 
     if (existing) {
+      const locallyUsed = isBatchUsed(existing);
       await prisma.inventoryItemBatch.update({
         where: { id: existing.id },
         data: {
@@ -167,7 +238,7 @@ async function syncBatchesForAccountingItem(prisma, ispId, { accountingItemId, i
           batchNo: batchNo || existing.batchNo,
           serialNumber: serialNumber || existing.serialNumber,
           ponSerialNumber: ponSerialNumber || existing.ponSerialNumber,
-          stockQty,
+          ...(locallyUsed ? {} : { stockQty }),
           rawAttributesJson: rawAttrStr || existing.rawAttributesJson,
           lastSyncedAt: new Date()
         }
@@ -212,7 +283,19 @@ async function syncBatchesForAccountingItem(prisma, ispId, { accountingItemId, i
     orderBy: [{ accountingBatchId: 'asc' }]
   });
 
-  return { synced, firstBatchId, batches: savedBatches };
+  const qtySummary = savedBatches.length ? computeBatchQtySummary(savedBatches) : null;
+  if (qtySummary && inventoryItemId) {
+    await prisma.inventoryItem.update({
+      where: { id: Number(inventoryItemId) },
+      data: {
+        qty: Math.max(1, Math.round(qtySummary.totalQty)),
+        availableQty: Math.max(0, Math.round(qtySummary.remainingQty)),
+        updatedAt: new Date()
+      }
+    }).catch(() => {});
+  }
+
+  return { synced, firstBatchId, qtySummary, batches: savedBatches };
 }
 
 module.exports = {
@@ -220,5 +303,8 @@ module.exports = {
   getMasterInventorySettings,
   isGlobalUnrestrictedProvisionUser,
   getActiveNepurixClient,
+  isBatchUsed,
+  computeBatchQtySummary,
+  recalculateInventoryItemQtyFromBatches,
   syncBatchesForAccountingItem
 };

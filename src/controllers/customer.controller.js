@@ -1481,10 +1481,11 @@ async function createCustomer(req, res, next) {
               }
             }
 
-            // If a specific Nepurix batch was selected, mark it assigned to this customer
+            // If a specific Accounting batch was selected, mark it assigned to this customer
             const selectedBatchId = device.accountingBatchId ? Number(device.accountingBatchId) : null;
+            let matchedBatch = null;
             if (selectedBatchId && Number.isInteger(selectedBatchId) && selectedBatchId > 0) {
-              const matchedBatch = await tx.inventoryItemBatch.findFirst({
+              matchedBatch = await tx.inventoryItemBatch.findFirst({
                 where: { ispId: req.ispId, accountingBatchId: selectedBatchId }
               }).catch(() => null);
               if (matchedBatch) {
@@ -1507,7 +1508,28 @@ async function createCustomer(req, res, next) {
               const currentAvail = Number(inventoryItem.availableQty ?? inventoryItem.qty ?? 1);
               let assignedInvId = inventoryItem.id;
 
-              if ((isDropWire || inventoryItem.type === 'DROPWIRE' || currentAvail > 1) && currentAvail > reqQty) {
+              if (matchedBatch) {
+                // Batch-tracked item: recalculate master item qty/availableQty from batches instead of locking entire item
+                const { recalculateInventoryItemQtyFromBatches } = require('../utils/nepurixBatchHelper');
+                const batchSummary = await recalculateInventoryItemQtyFromBatches(
+                  tx,
+                  req.ispId,
+                  inventoryItem.id,
+                  inventoryItem.accountingItemId || matchedBatch.accountingItemId
+                );
+                if (batchSummary && batchSummary.remainingQty <= 0 && batchSummary.batchCount <= 1) {
+                  await tx.InventoryItem.update({
+                    where: { id: inventoryItem.id },
+                    data: {
+                      status: 'ASSIGNED_TO_CUSTOMER',
+                      customerId: createdCustomer.id,
+                      userId: null,
+                      availableQty: 0,
+                      updatedAt: new Date(),
+                    },
+                  });
+                }
+              } else if ((isDropWire || inventoryItem.type === 'DROPWIRE' || currentAvail > 1) && currentAvail > reqQty) {
                 await tx.InventoryItem.update({
                   where: { id: inventoryItem.id },
                   data: {
