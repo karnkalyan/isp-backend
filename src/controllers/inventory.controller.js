@@ -68,9 +68,14 @@ async function listInventoryItems(req, res, next) {
             : (req.branchId || req.selectedBranchId || req.user?.branchId || null);
         const resellerCtx = await getResellerBranchContext(req.prisma, targetCheckBranchId);
 
+        const isOntOrRouterProvisioning =
+            forProvisioning === 'true' && (normalizedType === 'ONT' || normalizedType === 'ROUTE');
+
         const where = {
             ispId,
-            ...(normalizedType && { type: normalizedType }),
+            ...(isOntOrRouterProvisioning
+                ? { type: { in: ['ONT', 'ROUTE'] } }
+                : (normalizedType ? { type: normalizedType } : {})),
             ...(itemGroup && itemGroup !== 'ALL' && { itemGroup: String(itemGroup).trim() }),
             ...(userId && !forProvisioning && { userId: Number(userId) }),
             ...(customerId && { customerId: Number(customerId) }),
@@ -1670,11 +1675,14 @@ async function getItemBatches(req, res, next) {
         const data = batches.map(b => {
             const parsed = parseNepurixBatchAttributes(b.rawAttributesJson);
             const hasPonSerial = Boolean(b.ponSerialNumber && String(b.ponSerialNumber).trim());
+            const rawHex = String(b.batchNo || '').replace(/[^a-fA-F0-9]/g, '');
+            const formattedMac = rawHex.length === 12 ? formatEponMacAddress(rawHex) : null;
             return {
                 ...b,
+                formattedMac,
                 attributes: parsed.attributes,
                 hasPonSerial,
-                ponMissingNotice: hasPonSerial ? null : 'PON SNO is missing in Accounting Service. Please ask an Accounting user to update it.',
+                ponMissingNotice: hasPonSerial ? null : 'PON SNO is missing. Please update PON SNO in Inventory → Batch Details.',
                 branch: b.branchId ? branchMap.get(b.branchId) || null : null,
                 user: b.userId ? userMap.get(b.userId) || null : null,
                 customer: b.customerId ? customerMap.get(b.customerId) || null : null
@@ -1742,6 +1750,44 @@ async function assignItemBatch(req, res, next) {
     }
 }
 
+async function updateItemBatch(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const batchId = Number(req.params.batchId);
+        const { ponSerialNumber, serialNumber, batchNo } = req.body || {};
+
+        const batch = await req.prisma.inventoryItemBatch.findFirst({
+            where: { id: batchId, ispId }
+        });
+        if (!batch) {
+            return res.status(404).json({ error: 'Inventory batch not found' });
+        }
+
+        const updateData = {};
+        if (ponSerialNumber !== undefined) {
+            const cleanPon = String(ponSerialNumber || '').trim();
+            updateData.ponSerialNumber = cleanPon || null;
+        }
+        if (serialNumber !== undefined) {
+            const cleanSn = String(serialNumber || '').trim();
+            updateData.serialNumber = cleanSn || null;
+        }
+        if (batchNo !== undefined) {
+            const cleanBatchNo = String(batchNo || '').trim();
+            updateData.batchNo = cleanBatchNo || null;
+        }
+
+        const updated = await req.prisma.inventoryItemBatch.update({
+            where: { id: batch.id },
+            data: updateData
+        });
+
+        return res.json({ success: true, data: updated });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     listInventoryItems,
     listInventoryItemGroups,
@@ -1759,5 +1805,6 @@ module.exports = {
     listMyAssignedInventory,
     getItemBatches,
     syncItemBatches,
-    assignItemBatch
+    assignItemBatch,
+    updateItemBatch
 };
