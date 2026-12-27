@@ -351,6 +351,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
           ...matchedPkgCharge,
           name: hasDeviceDashPrefix ? (it.itemName || matchedPkgCharge.name) : (matchedPkgCharge.name || it.itemName),
           amount: Number(it.itemPrice || 0),
+          accountingBatchId: it.accountingBatchId ?? matchedPkgCharge.accountingBatchId ?? null,
           _fromOrderItem: true
         };
       }
@@ -362,6 +363,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
         isTaxable: true,
         isTscApplicable: String(it.itemName || '').toUpperCase().includes('INTERNET'),
         amount: Number(it.itemPrice || 0),
+        accountingBatchId: it.accountingBatchId ?? null,
         _fromOrderItem: true
       };
     });
@@ -480,8 +482,10 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       }
     }
 
+    let resolvedBatchId = charge.accountingBatchId ? Number(charge.accountingBatchId) : null;
     if (cType === 'DROP_WIRE' || /drop\s*wire/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DW') {
       const dwDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'DROPWIRE');
+      if (!resolvedBatchId && dwDev?.accountingBatchId) resolvedBatchId = Number(dwDev.accountingBatchId);
       const dwName = resolveDeviceAccountingName(dwDev, finalName);
       if (dwName) {
         finalName = cleanAccountingItemLabel(dwName);
@@ -490,6 +494,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
     } else if (cType === 'ONT' || /\bont\b/i.test(charge.name || '') || cType === 'ROUTER' || /router/i.test(charge.name || '') || String(charge.referenceId || '').toUpperCase() === 'INT-DR') {
       const ontDev = devices.find(d => ['ONT', 'ONU'].includes(String(d.deviceType || '').toUpperCase()))
         || devices.find(d => String(d.deviceType || '').toUpperCase() === 'ROUTER');
+      if (!resolvedBatchId && ontDev?.accountingBatchId) resolvedBatchId = Number(ontDev.accountingBatchId);
       const ontName = resolveDeviceAccountingName(ontDev, finalName);
       if (ontName) {
         finalName = cleanAccountingItemLabel(ontName);
@@ -497,6 +502,7 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       }
     } else if (cType === 'SET_TOP_BOX' || /\bstb\b|set\s*top\s*box/i.test(charge.name || '')) {
       const stbDev = devices.find(d => String(d.deviceType || '').toUpperCase() === 'STB');
+      if (!resolvedBatchId && stbDev?.accountingBatchId) resolvedBatchId = Number(stbDev.accountingBatchId);
       const stbName = resolveDeviceAccountingName(stbDev, finalName);
       if (stbName) {
         finalName = cleanAccountingItemLabel(stbName);
@@ -547,6 +553,18 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
         finalIsTscApplicable = parsedTax.isTscApplicable || finalIsTscApplicable;
         console.log(`[ACCOUNTING ITEM] "${finalName}" Nepurix match: Tax=${match.Tax ?? null}, IsTaxable=${match.IsTaxable}, IsExcisable=${match.IsExcisable} => final: taxable=${finalIsTaxable}, tsc=${finalIsTscApplicable}`);
       }
+
+      return {
+        itemName: finalName,
+        referenceId: charge.referenceId || null,
+        itemPrice: customVal !== undefined ? Number(customVal) : Number(charge.amount || 0),
+        isTaxable: finalIsTaxable,
+        isTscApplicable: finalIsTscApplicable,
+        allowDiscount: finalAllowDiscount,
+        quantity: 1,
+        batchId: Number.isInteger(resolvedBatchId) && resolvedBatchId > 0 ? resolvedBatchId : null,
+        accountingItemId: match?.Id != null ? String(match.Id) : (charge.accountingItemId ? String(charge.accountingItemId) : null)
+      };
     }
 
     return {
@@ -556,7 +574,9 @@ async function buildAccountingItems(prisma, ispId, order, service = null, { bypa
       isTaxable: finalIsTaxable,
       isTscApplicable: finalIsTscApplicable,
       allowDiscount: finalAllowDiscount,
-      quantity: 1
+      quantity: 1,
+      batchId: Number.isInteger(resolvedBatchId) && resolvedBatchId > 0 ? resolvedBatchId : null,
+      accountingItemId: charge.accountingItemId ? String(charge.accountingItemId) : null
     };
   });
 
@@ -658,12 +678,50 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
   const allocation = allocateOrderDiscountWithGuard(itemsToUse, order, tscRate, discModeSetting?.value || 'PROPORTIONAL_AMOUNT');
 
+  // Resolve any missing batchId from local InventoryItemBatch cache using accountingItemId or itemName
+  const missingBatchLines = allocation.lines.filter(l => !l.batchId);
+  const batchFallbackByAccId = new Map();
+  const batchFallbackByName = new Map();
+  if (missingBatchLines.length > 0 && prisma?.inventoryItemBatch) {
+    const accIds = [...new Set(missingBatchLines.map(l => l.accountingItemId).filter(Boolean).map(String))];
+    const names = [...new Set(missingBatchLines.map(l => l.itemName).filter(Boolean).map(String))];
+    const candidateBatches = (accIds.length || names.length)
+      ? await prisma.inventoryItemBatch.findMany({
+          where: {
+            ispId: Number(ispId),
+            stockQty: { gt: 0 },
+            OR: [
+              ...(accIds.length ? [{ accountingItemId: { in: accIds } }] : []),
+              ...(names.length ? [{ itemName: { in: names } }] : [])
+            ]
+          },
+          orderBy: [{ accountingBatchId: 'asc' }],
+          select: { accountingBatchId: true, accountingItemId: true, itemName: true }
+        }).catch(() => [])
+      : [];
+    for (const cb of candidateBatches) {
+      if (cb.accountingItemId && !batchFallbackByAccId.has(String(cb.accountingItemId))) {
+        batchFallbackByAccId.set(String(cb.accountingItemId), Number(cb.accountingBatchId));
+      }
+      const nKey = String(cb.itemName || '').trim().toLowerCase();
+      if (nKey && !batchFallbackByName.has(nKey)) {
+        batchFallbackByName.set(nKey, Number(cb.accountingBatchId));
+      }
+    }
+  }
+
   const detail = allocation.lines.map(line => {
     const qty = line.quantity || 1;
     const netLineAmount = round(line.newAmount);
     const netUnitRate = qty > 1 ? round(netLineAmount / qty) : netLineAmount;
+    const resolvedBatchId =
+      (Number.isInteger(Number(line.batchId)) && Number(line.batchId) > 0 ? Number(line.batchId) : null) ||
+      (line.accountingItemId ? batchFallbackByAccId.get(String(line.accountingItemId)) : null) ||
+      batchFallbackByName.get(String(line.itemName || '').trim().toLowerCase()) ||
+      null;
     return {
       item: line.itemName,
+      ...(resolvedBatchId ? { batchId: resolvedBatchId } : {}),
       quantity: qty,
       rate: netUnitRate,
       basicAmount: netLineAmount,

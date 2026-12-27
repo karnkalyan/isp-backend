@@ -51,6 +51,14 @@ async function syncChargePackages(prisma, chargeId, packageIds = []) {
 
 async function createOneTimeCharge(req, res, next) {
   try {
+    const { getMasterInventorySettings } = require('../utils/nepurixBatchHelper');
+    const masterSettings = await getMasterInventorySettings(req.prisma, req.ispId);
+    if (!masterSettings.allowLocalOneTimeChargeCreation) {
+      return res.status(403).json({
+        error: 'Local add-on / one-time charge creation is disabled in Master Settings. Please pull charges from Nepurix or enable local creation in System Settings.'
+      });
+    }
+
     const {
       name,
       code,
@@ -356,6 +364,24 @@ async function syncOneTimeCharges(req, res, next) {
       const inferredInvGroup = itemGroupStr || (inferredType === 'DROP_WIRE' ? 'Drop Wire' : (['ONT', 'ROUTER'].includes(inferredType) ? 'router' : null));
 
       const { isTaxable: parsedIsTaxable, isTscApplicable: parsedIsTsc } = parseAccountingItemTaxFlags(item, true, false);
+      const extItemId = item.Id ?? item.id ?? null;
+      const extItemIdStr = extItemId !== null && extItemId !== undefined ? String(extItemId) : null;
+
+      let resolvedBatchId = null;
+      if (extItemIdStr && client?.itemBatch?.list) {
+        try {
+          const batchResp = await client.itemBatch.list(extItemIdStr);
+          const batchList = Array.isArray(batchResp)
+            ? batchResp
+            : (Array.isArray(batchResp?.Data) ? batchResp.Data : (Array.isArray(batchResp?.data) ? batchResp.data : []));
+          if (batchList.length > 0) {
+            const firstB = Number(batchList[0]?.BatchId ?? batchList[0]?.batchId ?? batchList[0]?.Id ?? batchList[0]?.id);
+            if (Number.isInteger(firstB) && firstB > 0) resolvedBatchId = firstB;
+          }
+        } catch (_) {
+          // Non-fatal: some items may not have batches
+        }
+      }
 
       // Check if a non-deleted OneTimeCharge already exists by referenceId, code, or name
       const matchOr = [{ referenceId }];
@@ -381,6 +407,8 @@ async function syncOneTimeCharges(req, res, next) {
             amount: item.SalesRate !== undefined ? parseFloat(item.SalesRate) : existing.amount,
             isTaxable: parsedIsTaxable,
             isTscApplicable: parsedIsTsc,
+            ...(extItemIdStr ? { accountingItemId: extItemIdStr } : {}),
+            ...(resolvedBatchId ? { accountingBatchId: resolvedBatchId } : {}),
             ...(shouldUpgradeType ? { itemType: inferredType } : {}),
             ...(shouldUpgradeType && inferredDropWireDynamic ? { isDropWireDynamic: true } : {}),
             ...(!existing.inventoryItemGroup && inferredInvGroup ? { inventoryItemGroup: inferredInvGroup } : {}),
@@ -398,6 +426,8 @@ async function syncOneTimeCharges(req, res, next) {
             amount: item.SalesRate !== undefined ? parseFloat(item.SalesRate) : 0,
             isTaxable: parsedIsTaxable,
             isTscApplicable: parsedIsTsc,
+            accountingItemId: extItemIdStr,
+            accountingBatchId: resolvedBatchId,
             itemType: inferredType,
             isDropWireDynamic: inferredDropWireDynamic,
             inventoryItemGroup: inferredInvGroup,

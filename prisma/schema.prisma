@@ -432,6 +432,8 @@ model OneTimeCharge {
   itemType           String?        @default("OTHER")
   allowDiscount      Boolean        @default(false)
   inventoryItemGroup String?
+  accountingItemId   String?
+  accountingBatchId  Int?
   ispId              Int?
   isActive           Boolean        @default(true)
   isDeleted          Boolean        @default(false)
@@ -633,6 +635,8 @@ model CustomerDevice {
   provisioningStatus  String   @default("pending")
   notes               String?
   inventoryItemId     Int?
+  accountingItemId    String?
+  accountingBatchId   Int?
   accountingItemName  String?
   quantity            Float?   @default(1)
   createdAt           DateTime @default(now())
@@ -1294,9 +1298,10 @@ model OrderDetail {
   referenceId String?
   itemPrice   Float
   rate        Float?
-  discountAmount Float?               @default(0)
-  quantity    Float?                  @default(1)
-  createdAt   DateTime                @default(now())
+  discountAmount    Float?          @default(0)
+  quantity          Float?          @default(1)
+  accountingBatchId Int?
+  createdAt         DateTime        @default(now())
 }
 
 // ==================== SERVICE MODELS ====================
@@ -1852,6 +1857,7 @@ model InventoryItem {
   vendor              Vendor?              @relation(fields: [vendorId], references: [id], onDelete: SetNull)
   accountingItemId    String?
   accountingItemKey   String?
+  accountingBatchId   Int?
   accountingProvider  String?
   itemGroup           String?
   itemCode            String?
@@ -3181,4 +3187,37 @@ model CustomReportTemplate {
 
   @@index([ispId, isActive], map: "crt_isp_active_idx")
   @@map("custom_report_templates")
+}
+
+model InventoryItemBatch {
+  id                 Int      @id @default(autoincrement())
+  ispId              Int
+  inventoryItemId    Int?
+  accountingItemId   String   @db.VarChar(80)
+  accountingBatchId  Int
+  accountingProvider String   @default("NEPURIX") @db.VarChar(40)
+  itemName           String?  @db.VarChar(255)
+  batchNo            String?  @db.VarChar(120)
+  serialNumber       String?  @db.VarChar(120)
+  ponSerialNumber    String?  @db.VarChar(120)
+  stockQty           Float    @default(1)
+  rawAttributesJson  String?  @db.Text
+  status             String   @default("IN_STOCK") @db.VarChar(40)
+  branchId           Int?
+  userId             Int?
+  customerId         Int?
+  lastSyncedAt       DateTime @default(now())
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([ispId, accountingProvider, accountingBatchId], map: "inv_batch_isp_provider_batch_uniq")
+  @@index([ispId, inventoryItemId], map: "inv_batch_isp_item_idx")
+  @@index([ispId, accountingItemId], map: "inv_batch_isp_acc_item_idx")
+  @@index([ispId, status], map: "inv_batch_isp_status_idx")
+  @@index([branchId], map: "inv_batch_branch_idx")
+  @@index([userId], map: "inv_batch_user_idx")
+  @@index([customerId], map: "inv_batch_customer_idx")
+  @@index([batchNo], map: "inv_batch_no_idx")
+  @@index([serialNumber], map: "inv_batch_sno_idx")
+  @@map("inventory_item_batches")
 }

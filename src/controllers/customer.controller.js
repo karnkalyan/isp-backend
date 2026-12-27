@@ -1401,6 +1401,8 @@ async function createCustomer(req, res, next) {
                     ponSerial: normalizedPonSerial ?? existing.ponSerial,
                     ponVendorIdIncluded: device.ponVendorIdIncluded !== false,
                     inventoryItemId: device.inventoryItemId ? Number(device.inventoryItemId) : existing.inventoryItemId,
+                    accountingItemId: device.accountingItemId ? String(device.accountingItemId) : existing.accountingItemId,
+                    accountingBatchId: device.accountingBatchId ? Number(device.accountingBatchId) : existing.accountingBatchId,
                     accountingItemName: normalizedAccountingName || existing.accountingItemName || null,
                     quantity: deviceQty ?? (existing.quantity ?? 1),
                     provisioningStatus: 'pending',
@@ -1427,6 +1429,8 @@ async function createCustomer(req, res, next) {
                   ponSerial: normalizedPonSerial,
                   ponVendorIdIncluded: device.ponVendorIdIncluded !== false,
                   inventoryItemId: device.inventoryItemId ? Number(device.inventoryItemId) : null,
+                  accountingItemId: device.accountingItemId ? String(device.accountingItemId) : null,
+                  accountingBatchId: device.accountingBatchId ? Number(device.accountingBatchId) : null,
                   accountingItemName: normalizedAccountingName,
                   quantity: deviceQty,
                   provisioningStatus: 'pending',
@@ -1468,9 +1472,33 @@ async function createCustomer(req, res, next) {
                 if (savedCustomerDevice && !savedCustomerDevice.accountingItemName) {
                   await tx.customerDevice.update({
                     where: { id: savedCustomerDevice.id },
-                    data: { accountingItemName: candidateItem.name }
+                    data: {
+                      accountingItemName: candidateItem.name,
+                      ...(candidateItem.accountingItemId && !savedCustomerDevice.accountingItemId ? { accountingItemId: String(candidateItem.accountingItemId) } : {})
+                    }
                   }).catch(() => {});
                 }
+              }
+            }
+
+            // If a specific Nepurix batch was selected, mark it assigned to this customer
+            const selectedBatchId = device.accountingBatchId ? Number(device.accountingBatchId) : null;
+            if (selectedBatchId && Number.isInteger(selectedBatchId) && selectedBatchId > 0) {
+              const matchedBatch = await tx.inventoryItemBatch.findFirst({
+                where: { ispId: req.ispId, accountingBatchId: selectedBatchId }
+              }).catch(() => null);
+              if (matchedBatch) {
+                if (matchedBatch.customerId && matchedBatch.customerId !== createdCustomer.id) {
+                  throw Object.assign(new Error(`Selected batch #${selectedBatchId} (${matchedBatch.batchNo || matchedBatch.serialNumber || ''}) is already assigned to another customer.`), { statusCode: 400 });
+                }
+                await tx.inventoryItemBatch.update({
+                  where: { id: matchedBatch.id },
+                  data: {
+                    customerId: createdCustomer.id,
+                    status: 'ASSIGNED_TO_CUSTOMER',
+                    stockQty: Math.max(0, Number(matchedBatch.stockQty || 1) - 1)
+                  }
+                }).catch(() => {});
               }
             }
 

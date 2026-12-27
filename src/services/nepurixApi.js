@@ -261,13 +261,15 @@ class NepurixClient {
       const isListEndpoint = 
         urlPath.includes('/sales-invoices') ||
         urlPath.includes('/customer') ||
+        urlPath.includes('/item-batch') ||
         urlPath.includes('/item') ||
         urlPath.includes('/payment-mode') ||
         urlPath.includes('/package') ||
         urlPath.includes('/tax') ||
         urlPath.includes('/fintag') ||
         urlPath.includes('/company');
-      const isSingleGet = urlPath.includes('id=') || urlPath.includes('invoiceId=');
+      const isBatchList = urlPath.includes('/item-batch');
+      const isSingleGet = !isBatchList && (/(?:^|[?&])id=/i.test(urlPath) || /(?:^|[?&])invoiceId=/i.test(urlPath));
 
       if (method === 'GET' && res.status === 404 && isListEndpoint && !isSingleGet) {
         console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: 404 (Empty List) - Data: {"Data":[]}`);
@@ -291,7 +293,7 @@ class NepurixClient {
 
       const apiErr = NepurixClient.#pickApiError(res.data, res.status);
       if (res.status >= 200 && res.status < 300 && !apiErr) {
-        const isBulkItemList = method === 'GET' && urlPath === '/api/v1/item';
+        const isBulkItemList = method === 'GET' && (urlPath === '/api/v1/item' || urlPath.startsWith('/api/v1/item-batch'));
         if (isBulkItemList) {
           const itemCount = Array.isArray(res.data?.Data) ? res.data.Data.length : (Array.isArray(res.data) ? res.data.length : 0);
           console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Items: ${itemCount}`);
@@ -505,6 +507,16 @@ class NepurixClient {
     delete: async (id) => {
       const res = await this.#apiRequest(`/api/v1/item?id=${id}`, 'DELETE');
       return this.#normalizeResult(res);
+    },
+  };
+
+  itemBatch = {
+    list: async (itemId) => {
+      const q = itemId !== undefined && itemId !== null && String(itemId).trim() !== ''
+        ? `?itemid=${encodeURIComponent(String(itemId).trim())}`
+        : '';
+      const res = await this.#apiRequest(`/api/v1/item-batch${q}`, 'GET');
+      return this.#normalizeResult(res, []);
     },
   };
 
