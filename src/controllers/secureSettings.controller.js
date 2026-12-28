@@ -873,6 +873,10 @@ const ALLOWED_UI_THEME_TEMPLATES = new Set([
   'metronic',
 ]);
 
+function getThemeSettingKey(ispId, suffix) {
+  return `isp_${Number(ispId) || 0}_${suffix}`;
+}
+
 async function resolvePublicIspId(prisma, req) {
   const queryIspId = Number(req.query?.ispId || req.ispId || req.user?.ispId || 0);
   if (queryIspId > 0) return queryIspId;
@@ -885,10 +889,8 @@ async function resolvePublicIspId(prisma, req) {
   if (domain && domain !== 'localhost' && domain !== '127.0.0.1') {
     const byDomain = await prisma.iSP.findFirst({
       where: {
-        isDeleted: false,
         OR: [
           { website: { contains: domain } },
-          { domain: { contains: domain } },
         ],
       },
       select: { id: true },
@@ -898,14 +900,18 @@ async function resolvePublicIspId(prisma, req) {
 
   // Prefer any ISP that explicitly configured uiThemeTemplate, otherwise first active ISP
   const existingSetting = await prisma.iSPSettings.findFirst({
-    where: { key: 'uiThemeTemplate' },
+    where: {
+      OR: [
+        { key: { endsWith: '_uiThemeTemplate' } },
+        { key: 'uiThemeTemplate' },
+      ],
+    },
     orderBy: { updatedAt: 'desc' },
     select: { ispId: true },
   }).catch(() => null);
   if (existingSetting?.ispId) return existingSetting.ispId;
 
   const firstIsp = await prisma.iSP.findFirst({
-    where: { isDeleted: false },
     orderBy: { id: 'asc' },
     select: { id: true },
   }).catch(() => null);
@@ -949,23 +955,33 @@ async function readThemeSettingsForIsp(prisma, ispId) {
   let updatedAt = null;
   if (!ispId) return { templateId, layoutConfig, updatedAt };
 
+  const scopedTplKey = getThemeSettingKey(ispId, 'uiThemeTemplate');
+  const scopedCfgKey = getThemeSettingKey(ispId, 'uiThemeConfig');
+
   const rows = await prisma.iSPSettings.findMany({
-    where: { ispId, key: { in: ['uiThemeTemplate', 'uiThemeConfig'] } },
+    where: {
+      ispId: Number(ispId),
+      key: { in: [scopedTplKey, scopedCfgKey, 'uiThemeTemplate', 'uiThemeConfig'] },
+    },
     select: { key: true, value: true, updatedAt: true },
   }).catch(() => []);
 
-  for (const row of rows) {
-    if (row.key === 'uiThemeTemplate') {
-      const val = String(row.value || '').trim().toLowerCase();
-      if (ALLOWED_UI_THEME_TEMPLATES.has(val)) templateId = val;
-      if (row.updatedAt) updatedAt = row.updatedAt;
-    } else if (row.key === 'uiThemeConfig' && row.value) {
-      try {
-        layoutConfig = sanitizeLayoutConfig(JSON.parse(row.value));
-        if (!updatedAt && row.updatedAt) updatedAt = row.updatedAt;
-      } catch {
-        // ignore malformed json
-      }
+  // Scoped keys take priority over legacy unscoped keys
+  const byKey = new Map(rows.map((r) => [r.key, r]));
+  const tplRow = byKey.get(scopedTplKey) || byKey.get('uiThemeTemplate');
+  const cfgRow = byKey.get(scopedCfgKey) || byKey.get('uiThemeConfig');
+
+  if (tplRow) {
+    const val = String(tplRow.value || '').trim().toLowerCase();
+    if (ALLOWED_UI_THEME_TEMPLATES.has(val)) templateId = val;
+    if (tplRow.updatedAt) updatedAt = tplRow.updatedAt;
+  }
+  if (cfgRow && cfgRow.value) {
+    try {
+      layoutConfig = sanitizeLayoutConfig(JSON.parse(cfgRow.value));
+      if (!updatedAt && cfgRow.updatedAt) updatedAt = cfgRow.updatedAt;
+    } catch {
+      // ignore malformed json
     }
   }
   return { templateId, layoutConfig, updatedAt };
@@ -1022,26 +1038,41 @@ async function saveThemeTemplate(req, res, next) {
     }
 
     const sanitizedConfig = sanitizeLayoutConfig(req.body?.layoutConfig);
+    const now = new Date();
+    const tplKey = getThemeSettingKey(ispId, 'uiThemeTemplate');
+    const cfgKey = getThemeSettingKey(ispId, 'uiThemeConfig');
 
     const [savedTpl] = await Promise.all([
       req.prisma.iSPSettings.upsert({
-        where: { ispId_key: { ispId, key: 'uiThemeTemplate' } },
-        update: { value: requested, category: 'appearance' },
+        where: { key: tplKey },
+        update: {
+          ispId,
+          value: requested,
+          description: 'Default UI theme template',
+          updatedAt: now,
+        },
         create: {
           ispId,
-          key: 'uiThemeTemplate',
+          key: tplKey,
           value: requested,
-          category: 'appearance',
+          description: 'Default UI theme template',
+          updatedAt: now,
         },
       }),
       req.prisma.iSPSettings.upsert({
-        where: { ispId_key: { ispId, key: 'uiThemeConfig' } },
-        update: { value: JSON.stringify(sanitizedConfig), category: 'appearance' },
+        where: { key: cfgKey },
+        update: {
+          ispId,
+          value: JSON.stringify(sanitizedConfig),
+          description: 'Default UI layout & appearance configuration',
+          updatedAt: now,
+        },
         create: {
           ispId,
-          key: 'uiThemeConfig',
+          key: cfgKey,
           value: JSON.stringify(sanitizedConfig),
-          category: 'appearance',
+          description: 'Default UI layout & appearance configuration',
+          updatedAt: now,
         },
       }),
     ]);
