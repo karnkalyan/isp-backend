@@ -78,6 +78,7 @@ module.exports = (prisma) => {
     router.post('/:itemId/return', auth, checkPermission('inventory_return_to_stock'), inventoryController.returnItem);
     router.put('/:itemId/assign', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve']), inventoryController.assignInventoryItem);
     router.get('/:itemId/batches', auth, checkAnyPermission(['inventory_read', 'inventory_manage', 'customer_create', 'customer_update']), inventoryController.getItemBatches);
+    router.post('/:itemId/batches', auth, checkPermission('inventory_manage'), inventoryController.createLocalItemBatch);
     router.post('/:itemId/batches/sync', auth, checkPermission('inventory_manage'), inventoryController.syncItemBatches);
     router.put('/batches/:batchId/assign', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve']), inventoryController.assignItemBatch);
     router.put('/batches/:batchId', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve']), inventoryController.updateItemBatch);

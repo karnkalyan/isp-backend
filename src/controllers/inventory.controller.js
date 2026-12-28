@@ -2077,6 +2077,104 @@ async function listAllInventoryBatches(req, res, next) {
     }
 }
 
+async function createLocalItemBatch(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const itemId = Number(req.params.itemId);
+        const { getMasterInventorySettings, recalculateInventoryItemQtyFromBatches } = require('../utils/nepurixBatchHelper');
+
+        const settings = await getMasterInventorySettings(req.prisma, ispId);
+        if (!settings.allowLocalInventoryItemCreation) {
+            return res.status(403).json({
+                error: 'Local inventory & batch creation is disabled in System Settings. Enable "Allow Local Inventory Item Creation" in System Settings to add batches manually.'
+            });
+        }
+
+        const item = await req.prisma.InventoryItem.findFirst({
+            where: { id: itemId, ispId }
+        });
+        if (!item) {
+            return res.status(404).json({ error: 'Inventory item not found' });
+        }
+
+        const rawRows = Array.isArray(req.body?.batches) ? req.body.batches : [req.body || {}];
+        const validRows = rawRows.filter((r) => r && (String(r.batchNo || '').trim() || String(r.serialNumber || '').trim()));
+        if (!validRows.length) {
+            return res.status(400).json({ error: 'Batch No is required.' });
+        }
+
+        // Next unique accountingBatchId under provider='LOCAL' (never collides with accounting provider IDs)
+        const latestLocal = await req.prisma.inventoryItemBatch.findFirst({
+            where: { ispId, accountingProvider: 'LOCAL' },
+            orderBy: { accountingBatchId: 'desc' },
+            select: { accountingBatchId: true }
+        });
+        let nextLocalBatchId = Math.max(900000, Number(latestLocal?.accountingBatchId || 0)) + 1;
+
+        const created = [];
+        for (const row of validRows) {
+            const batchNo = String(row.batchNo || '').trim() || null;
+            const serialNumber = String(row.serialNumber || '').trim() || null;
+            const ponSerialNumber = String(row.ponSerialNumber || '').trim() || null;
+            const stockQty = row.stockQty !== undefined && row.stockQty !== null && !isNaN(Number(row.stockQty))
+                ? Math.max(1, Number(row.stockQty))
+                : 1;
+
+            let rawAttributesJson = null;
+            if (Array.isArray(row.attributes) && row.attributes.length > 0) {
+                const cleaned = row.attributes
+                    .map((a) => ({
+                        Attribute: String(a.attribute || a.Attribute || '').trim(),
+                        Value: String(a.value || a.Value || '').trim()
+                    }))
+                    .filter((a) => a.Attribute || a.Value);
+                if (cleaned.length) rawAttributesJson = JSON.stringify(cleaned);
+            } else if (serialNumber || ponSerialNumber) {
+                const attrs = [];
+                if (serialNumber) attrs.push({ Attribute: 'SNO', Value: serialNumber });
+                if (ponSerialNumber) attrs.push({ Attribute: 'PON SNO', Value: ponSerialNumber });
+                rawAttributesJson = JSON.stringify(attrs);
+            }
+
+            const batchRow = await req.prisma.inventoryItemBatch.create({
+                data: {
+                    ispId,
+                    inventoryItemId: item.id,
+                    accountingItemId: String(item.accountingItemId || `LOCAL-${item.id}`),
+                    accountingBatchId: nextLocalBatchId++,
+                    accountingProvider: 'LOCAL',
+                    itemName: item.name || null,
+                    batchNo,
+                    serialNumber,
+                    ponSerialNumber,
+                    stockQty,
+                    rawAttributesJson,
+                    status: 'IN_STOCK',
+                    lastSyncedAt: new Date()
+                }
+            });
+            created.push(batchRow);
+        }
+
+        if (!item.accountingBatchId && created[0]?.accountingBatchId) {
+            await req.prisma.InventoryItem.update({
+                where: { id: item.id },
+                data: { accountingBatchId: created[0].accountingBatchId }
+            }).catch(() => {});
+        }
+
+        await recalculateInventoryItemQtyFromBatches(req.prisma, ispId, item.id, item.accountingItemId);
+
+        return res.status(201).json({
+            success: true,
+            createdCount: created.length,
+            data: created.length === 1 ? created[0] : created
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     listInventoryItems,
     listInventoryItemGroups,
@@ -2095,6 +2193,7 @@ module.exports = {
     getItemBatches,
     listAllInventoryBatches,
     syncItemBatches,
+    createLocalItemBatch,
     assignItemBatch,
     updateItemBatch
 };
