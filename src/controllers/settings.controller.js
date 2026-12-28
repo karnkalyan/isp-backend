@@ -2,6 +2,7 @@
  * Get all ISP settings
  */
 function isSystemAdmin(req) {
+    if (req.user?.isPlatformSuperAdmin) return true;
     const role = String(req.user?.role || '').toLowerCase();
     return role === 'administrator' || role === 'admin' || role === 'isp_admin' || role === 'isp admin' || role === 'super admin' || role.startsWith('global');
 }

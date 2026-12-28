@@ -422,6 +422,16 @@ async function me(req, res) {
     }
 
     const safeUser = serializeAuthUser(user);
+    if (safeUser.isPlatformSuperAdmin) {
+      const allPerms = await prisma.permission.findMany({
+        select: { id: true, name: true, menuName: true }
+      }).catch(() => []);
+      safeUser.effectivePermissions = allPerms;
+      safeUser.deniedPermissionNames = [];
+      safeUser.role = safeUser.role
+        ? { ...safeUser.role, permissions: allPerms }
+        : { id: 0, name: 'Super Admin', permissions: allPerms };
+    }
     safeUser.platformDisabledPermissions = safeUser.isPlatformSuperAdmin
       ? []
       : (req.user?.platformDisabledPermissions || []);

@@ -8,6 +8,7 @@ function getRoleNameLower(user) {
 }
 
 function isAdminOrGlobalReviewer(user) {
+    if (user?.isPlatformSuperAdmin) return true;
     const roleName = getRoleNameLower(user);
     if (!roleName) return false;
     if (roleName.includes('branch')) return false;

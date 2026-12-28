@@ -13,6 +13,7 @@ const DEFAULT_WALLET_PAYMENT_METHODS = [
 ];
 
 function isAdminOrFinanceGlobal(req) {
+  if (req.user?.isPlatformSuperAdmin) return true;
   // Branch or Organization scoped users MUST NEVER access Company Main Account details
   if (req.branchId) return false;
   const role = String(req.user?.role || '').trim().toLowerCase();

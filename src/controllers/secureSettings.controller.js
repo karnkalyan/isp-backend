@@ -13,8 +13,8 @@ const TRUNCATE_SECRET = 'Kasvian@123Kalyan!@#';
 const activeBackupTasks = new Map();
 
 function isSystemAdmin(req) {
-  const role = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').toLowerCase();
-  return ['admin', 'isp_admin', 'administrator', 'super_admin', 'global admin', 'global_admin', 'super admin'].includes(role);
+  // Secure Settings is strictly restricted to Platform Super Admin (Software Team) ONLY
+  return Boolean(req.user?.isPlatformSuperAdmin);
 }
 
 function parseMysqlUrl(dbUrl) {
@@ -988,6 +988,9 @@ async function getPublicThemeTemplate(req, res, next) {
 
 async function getThemeTemplate(req, res, next) {
   try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only Super Admin can access Secure Settings theme configuration.' });
+    }
     const ispId = Number(req.ispId || req.user?.ispId || 0);
     const { templateId, layoutConfig, updatedAt } = await readThemeSettingsForIsp(req.prisma, ispId);
     return res.json({

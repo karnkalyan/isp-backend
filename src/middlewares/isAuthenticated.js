@@ -14,6 +14,22 @@ const ACCESS_SECRET = process.env.ACCESS_SECRET;
 const DEFAULT_READ_PERM_CACHE = new Map();
 const DEFAULT_READ_PERM_TTL_MS = 15 * 1000;
 
+// Cache all system permission names for Platform Super Admin default full access (60s)
+let ALL_PERMISSION_NAMES_CACHE = { names: null, expiresAt: 0 };
+async function getAllPermissionNames(prisma) {
+  if (ALL_PERMISSION_NAMES_CACHE.names && Date.now() < ALL_PERMISSION_NAMES_CACHE.expiresAt) {
+    return ALL_PERMISSION_NAMES_CACHE.names;
+  }
+  try {
+    const rows = await prisma.permission.findMany({ select: { name: true } });
+    const names = rows.map((r) => r.name).filter(Boolean);
+    ALL_PERMISSION_NAMES_CACHE = { names, expiresAt: Date.now() + 60 * 1000 };
+    return names;
+  } catch (_) {
+    return ALL_PERMISSION_NAMES_CACHE.names || [];
+  }
+}
+
 async function getDefaultReadPermissionsEnabled(prisma, ispId) {
   if (!ispId) return true;
   const key = String(ispId);
@@ -214,24 +230,33 @@ const isAuthenticatedMiddleware = (prisma) => {
     }
 
     const disabledSet = new Set(platformDisabledPermissions.map((p) => String(p).toLowerCase()));
+    const superAdminAllPerms = isPlatformSuperAdmin ? await getAllPermissionNames(prisma) : [];
     const finalPermissions = isPlatformSuperAdmin
-      ? resolvedPermissions.permissionNames
+      ? Array.from(new Set([...resolvedPermissions.permissionNames, ...superAdminAllPerms]))
       : resolvedPermissions.permissionNames.filter((p) => !disabledSet.has(String(p).toLowerCase()));
     const finalDenied = isPlatformSuperAdmin
       ? []
       : [...new Set([...resolvedPermissions.deniedPermissionNames, ...platformDisabledPermissions])];
 
+    // Ensure Platform Super Admin always carries an Admin-recognized role name as default
+    // so every legacy role-name admin check grants Super Admin all Admin permissions automatically.
+    const adminRoleNames = new Set(['administrator', 'admin', 'super admin', 'superadmin', 'super_admin', 'isp_admin', 'isp admin', 'global admin', 'global_admin']);
+    const normalizedRoleForReq = isPlatformSuperAdmin
+      ? (adminRoleNames.has(roleName) ? (user.role?.name || 'Super Admin') : 'Super Admin')
+      : (user.role?.name ?? null);
+
     // 5) Attach normalized auth context
     req.user = {
       id: user.id,
       email: user.email,
-      role: user.role?.name ?? null,
+      role: normalizedRoleForReq,
+      originalRole: user.role?.name ?? null,
       isPlatformSuperAdmin,
       permissions: finalPermissions,
       deniedPermissions: finalDenied,
       platformDisabledPermissions,
       ispId: user.ispId,
-      branchId: user.branchId, // User's primary branch
+      branchId: isPlatformSuperAdmin ? null : user.branchId, // Super Admin is always global (unscoped)
       departmentId: user.departmentId || null,
       department: user.department || null,
       userBranches: user.userBranches || [],
