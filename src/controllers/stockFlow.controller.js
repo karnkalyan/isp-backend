@@ -268,7 +268,16 @@ async function getStockFlowContext(req, res, next) {
             generateNextDocNo(req.prisma, req.ispId, 'stock_issues', 'issueNo', 'STKISU', fiscalYear),
             buildCatalogItems(req.prisma, req.ispId, sourceBranchId, accountingOnly),
             req.prisma.user.findMany({
-                where: { ispId: Number(req.ispId), isDeleted: false },
+                where: {
+                    ispId: Number(req.ispId),
+                    isDeleted: false,
+                    isPlatformSuperAdmin: false,
+                    customerId: null,
+                    OR: [
+                        { role: null },
+                        { role: { name: { notIn: ['customer', 'Customer', 'CUSTOMER'] } } }
+                    ]
+                },
                 select: { id: true, name: true, email: true, branchId: true },
                 orderBy: { name: 'asc' }
             }).catch(() => [])
@@ -1379,6 +1388,42 @@ async function createStockIssue(req, res, next) {
             return res.status(400).json({ error: 'Please include at least one item to issue' });
         }
 
+        // Strictly validate batch-tracked lines (not already assigned to customer/another branch & issueQty <= batch stockQty)
+        if (status !== 'Draft') {
+            const batchTotals = new Map();
+            for (const it of normalizedItems) {
+                if (!it.accountingBatchId) continue;
+                batchTotals.set(it.accountingBatchId, (batchTotals.get(it.accountingBatchId) || 0) + Number(it.issueQty || 0));
+            }
+            if (batchTotals.size > 0) {
+                const batchIds = Array.from(batchTotals.keys());
+                const dbBatches = await req.prisma.inventoryItemBatch.findMany({
+                    where: { ispId: Number(req.ispId), accountingBatchId: { in: batchIds } }
+                });
+                const dbBatchMap = new Map(dbBatches.map(b => [Number(b.accountingBatchId), b]));
+                const srcBranchId = fromSel.branchId ? Number(fromSel.branchId) : null;
+                for (const [bId, totalReqQty] of batchTotals.entries()) {
+                    const b = dbBatchMap.get(Number(bId));
+                    if (!b) {
+                        return res.status(400).json({ error: `Batch #${bId} was not found in inventory.` });
+                    }
+                    if (b.customerId || String(b.status || '').toUpperCase() === 'ASSIGNED_TO_CUSTOMER') {
+                        return res.status(400).json({ error: `Batch ${b.batchNo || `#${bId}`} is already assigned to a customer and cannot be issued.` });
+                    }
+                    if (srcBranchId ? (b.branchId && Number(b.branchId) !== srcBranchId) : Boolean(b.branchId)) {
+                        return res.status(400).json({ error: `Batch ${b.batchNo || `#${bId}`} is already assigned to a branch and cannot be issued from this source.` });
+                    }
+                    const avail = Number(b.stockQty ?? 0);
+                    if (avail <= 0) {
+                        return res.status(400).json({ error: `Batch ${b.batchNo || `#${bId}`} has 0 available stock.` });
+                    }
+                    if (totalReqQty > avail) {
+                        return res.status(400).json({ error: `Issue Qty (${totalReqQty}) exceeds available stock (${avail}) for batch ${b.batchNo || `#${bId}`}.` });
+                    }
+                }
+            }
+        }
+
         const handledById = body.handledById ? Number(body.handledById) : null;
         let handledByName = body.handledByName ? String(body.handledByName).trim() : null;
         if (handledById && !handledByName) {
@@ -1668,7 +1713,35 @@ async function receiveStockIssue(req, res, next) {
 async function resolveBatchesForIssue(req, res, next) {
     try {
         const ispId = Number(req.ispId);
-        const { query, rows } = req.body || {};
+        const { query, rows, sourceBranchId } = req.body || {};
+        const srcBranchId = sourceBranchId && !isNaN(Number(sourceBranchId)) ? Number(sourceBranchId) : null;
+
+        const validateBatchEligibility = async (batch, requestedQty = 1) => {
+            if (!batch) return { ok: false, reason: 'Batch not found in inventory' };
+            if (batch.customerId || String(batch.status || '').toUpperCase() === 'ASSIGNED_TO_CUSTOMER') {
+                const cust = batch.customerId
+                    ? await req.prisma.customer.findUnique({ where: { id: Number(batch.customerId) }, select: { customerUniqueId: true } }).catch(() => null)
+                    : null;
+                return { ok: false, reason: `Already assigned to customer ${cust?.customerUniqueId || `#${batch.customerId}`}` };
+            }
+            if (srcBranchId) {
+                if (batch.branchId && Number(batch.branchId) !== srcBranchId) {
+                    const br = await req.prisma.Branch.findUnique({ where: { id: Number(batch.branchId) }, select: { name: true } }).catch(() => null);
+                    return { ok: false, reason: `Already assigned to branch ${br?.name || `#${batch.branchId}`}` };
+                }
+            } else if (batch.branchId) {
+                const br = await req.prisma.Branch.findUnique({ where: { id: Number(batch.branchId) }, select: { name: true } }).catch(() => null);
+                return { ok: false, reason: `Already assigned to branch ${br?.name || `#${batch.branchId}`}` };
+            }
+            const avail = Number(batch.stockQty ?? 0);
+            if (avail <= 0) {
+                return { ok: false, reason: 'No available stock (0 remaining in this batch)' };
+            }
+            if (requestedQty > avail) {
+                return { ok: false, reason: `Requested qty (${requestedQty}) exceeds batch available qty (${avail})` };
+            }
+            return { ok: true, availableQty: avail };
+        };
 
         const lookupSingle = async (rawCode) => {
             const code = String(rawCode || '').trim();
@@ -1703,104 +1776,67 @@ async function resolveBatchesForIssue(req, res, next) {
                     : null);
 
             return {
-                accountingBatchId: batch.accountingBatchId,
-                batchNo: batch.batchNo || String(batch.accountingBatchId),
-                serialNumber: batch.serialNumber || null,
-                ponSerialNumber: batch.ponSerialNumber || null,
-                stockQty: Number(batch.stockQty ?? 1),
-                inventoryItemId: parent?.id || batch.inventoryItemId || null,
-                itemName: parent?.name || batch.itemName || `Item #${batch.accountingItemId}`,
-                itemCode: parent?.itemCode || null,
-                itemGroup: parent?.itemGroup || 'Inventory',
-                unit: parent?.unit || 'Pieces',
-                unitSymbol: parent?.unitSymbol || parent?.unit || 'Pcs',
-                onHandQty: Number(parent?.availableQty ?? batch.stockQty ?? 1),
-                unitPrice: Number(parent?.salesRate ?? parent?.purchaseRate ?? 0)
+                batch,
+                data: {
+                    accountingBatchId: batch.accountingBatchId,
+                    batchNo: batch.batchNo || String(batch.accountingBatchId),
+                    serialNumber: batch.serialNumber || null,
+                    ponSerialNumber: batch.ponSerialNumber || null,
+                    stockQty: Number(batch.stockQty ?? 0),
+                    inventoryItemId: parent?.id || batch.inventoryItemId || null,
+                    itemName: parent?.name || batch.itemName || `Item #${batch.accountingItemId}`,
+                    itemCode: parent?.itemCode || null,
+                    itemGroup: parent?.itemGroup || 'Inventory',
+                    unit: parent?.unit || 'Pieces',
+                    unitSymbol: parent?.unitSymbol || parent?.unit || 'Pcs',
+                    onHandQty: Number(batch.stockQty ?? 0),
+                    unitPrice: Number(parent?.salesRate ?? parent?.purchaseRate ?? 0)
+                }
             };
         };
 
         if (Array.isArray(rows)) {
             const matched = [];
+            const rejected = [];
             const unmatched = [];
+            const usedQtyByBatchId = new Map();
+
             for (const r of rows) {
                 const bn = String(r.batchNumber ?? r.BatchNumber ?? r.batchNo ?? r.batch ?? '').trim();
-                const qty = Math.max(1, Number(r.qty ?? r.Qty ?? 1) || 1);
+                const qty = Number(r.qty ?? r.Qty ?? 1);
                 if (!bn) continue;
-                const found = await lookupSingle(bn);
-                if (found) {
-                    matched.push({ ...found, inputBatchNumber: bn, issueQty: qty });
-                } else {
-                    unmatched.push({ batchNumber: bn, qty });
+                if (!Number.isFinite(qty) || qty <= 0) {
+                    rejected.push({ batchNumber: bn, qty, reason: 'Quantity must be greater than 0' });
+                    continue;
                 }
+                const found = await lookupSingle(bn);
+                if (!found) {
+                    unmatched.push({ batchNumber: bn, qty, reason: 'Batch number not found in inventory' });
+                    continue;
+                }
+                const prevUsed = usedQtyByBatchId.get(found.batch.accountingBatchId) || 0;
+                const check = await validateBatchEligibility(found.batch, prevUsed + qty);
+                if (!check.ok) {
+                    rejected.push({ batchNumber: bn, qty, itemName: found.data.itemName, reason: check.reason });
+                    continue;
+                }
+                usedQtyByBatchId.set(found.batch.accountingBatchId, prevUsed + qty);
+                matched.push({ ...found.data, inputBatchNumber: bn, issueQty: qty });
             }
-            return res.json({ success: true, matched, unmatched });
+            return res.json({ success: true, matched, rejected, unmatched });
         }
 
         const q = String(query || '').trim();
-        if (!q) return res.json({ success: true, matches: [] });
-        const norm = q.replace(/[^a-zA-Z0-9]/g, '');
-        const num = /^\d+$/.test(q) ? Number(q) : null;
-        const orConds = [
-            { batchNo: { contains: q } },
-            { serialNumber: { contains: q } },
-            { ponSerialNumber: { contains: q } },
-            { itemName: { contains: q } }
-        ];
-        if (norm && norm !== q) {
-            orConds.push(
-                { batchNo: { contains: norm } },
-                { serialNumber: { contains: norm } },
-                { ponSerialNumber: { contains: norm } }
-            );
+        if (!q) return res.json({ success: true, matches: [], rejected: [] });
+        const found = await lookupSingle(q);
+        if (!found) {
+            return res.json({ success: true, matches: [], rejected: [{ batchNumber: q, reason: 'Batch not found in inventory' }] });
         }
-        if (num && Number.isInteger(num)) {
-            orConds.push({ accountingBatchId: num });
+        const check = await validateBatchEligibility(found.batch, 1);
+        if (!check.ok) {
+            return res.json({ success: true, matches: [], rejected: [{ batchNumber: found.data.batchNo, itemName: found.data.itemName, reason: check.reason }] });
         }
-
-        const batches = await req.prisma.inventoryItemBatch.findMany({
-            where: { ispId, customerId: null, OR: orConds },
-            orderBy: [{ accountingBatchId: 'asc' }],
-            take: 25
-        });
-
-        const invIds = [...new Set(batches.map(b => b.inventoryItemId).filter(Boolean))];
-        const accIds = [...new Set(batches.map(b => b.accountingItemId).filter(Boolean).map(String))];
-        const parents = (invIds.length || accIds.length)
-            ? await req.prisma.InventoryItem.findMany({
-                where: {
-                    ispId,
-                    OR: [
-                        ...(invIds.length ? [{ id: { in: invIds } }] : []),
-                        ...(accIds.length ? [{ accountingItemId: { in: accIds } }] : [])
-                    ]
-                }
-            })
-            : [];
-        const pById = new Map(parents.map(p => [p.id, p]));
-        const pByAcc = new Map(parents.filter(p => p.accountingItemId).map(p => [String(p.accountingItemId), p]));
-
-        const matches = batches.map(b => {
-            const parent = (b.inventoryItemId ? pById.get(b.inventoryItemId) : null)
-                || (b.accountingItemId ? pByAcc.get(String(b.accountingItemId)) : null)
-                || null;
-            return {
-                accountingBatchId: b.accountingBatchId,
-                batchNo: b.batchNo || String(b.accountingBatchId),
-                serialNumber: b.serialNumber || null,
-                ponSerialNumber: b.ponSerialNumber || null,
-                stockQty: Number(b.stockQty ?? 1),
-                inventoryItemId: parent?.id || b.inventoryItemId || null,
-                itemName: parent?.name || b.itemName || `Item #${b.accountingItemId}`,
-                itemCode: parent?.itemCode || null,
-                itemGroup: parent?.itemGroup || 'Inventory',
-                unit: parent?.unit || 'Pieces',
-                unitSymbol: parent?.unitSymbol || parent?.unit || 'Pcs',
-                onHandQty: Number(parent?.availableQty ?? b.stockQty ?? 1),
-                unitPrice: Number(parent?.salesRate ?? parent?.purchaseRate ?? 0)
-            };
-        });
-
-        return res.json({ success: true, matches });
+        return res.json({ success: true, matches: [found.data], rejected: [] });
     } catch (err) {
         next(err);
     }
