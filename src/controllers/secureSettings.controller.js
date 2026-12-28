@@ -862,6 +862,149 @@ async function revertChangeHistoryAction(req, res, next) {
   }
 }
 
+const ALLOWED_UI_THEME_TEMPLATES = new Set([
+  'simul-oss-bss',
+  'skote',
+  'oneui',
+  'isomorphic',
+  'materialize',
+  'velzon',
+  'vuexy',
+  'metronic',
+]);
+
+async function resolvePublicIspId(prisma, req) {
+  const queryIspId = Number(req.query?.ispId || req.ispId || req.user?.ispId || 0);
+  if (queryIspId > 0) return queryIspId;
+
+  const domain = String(req.query?.domain || req.headers?.['x-forwarded-host'] || req.headers?.host || '')
+    .split(':')[0]
+    .trim()
+    .toLowerCase();
+
+  if (domain && domain !== 'localhost' && domain !== '127.0.0.1') {
+    const byDomain = await prisma.iSP.findFirst({
+      where: {
+        isDeleted: false,
+        OR: [
+          { website: { contains: domain } },
+          { domain: { contains: domain } },
+        ],
+      },
+      select: { id: true },
+    }).catch(() => null);
+    if (byDomain?.id) return byDomain.id;
+  }
+
+  // Prefer any ISP that explicitly configured uiThemeTemplate, otherwise first active ISP
+  const existingSetting = await prisma.iSPSettings.findFirst({
+    where: { key: 'uiThemeTemplate' },
+    orderBy: { updatedAt: 'desc' },
+    select: { ispId: true },
+  }).catch(() => null);
+  if (existingSetting?.ispId) return existingSetting.ispId;
+
+  const firstIsp = await prisma.iSP.findFirst({
+    where: { isDeleted: false },
+    orderBy: { id: 'asc' },
+    select: { id: true },
+  }).catch(() => null);
+  return firstIsp?.id || null;
+}
+
+async function getPublicThemeTemplate(req, res, next) {
+  try {
+    const ispId = await resolvePublicIspId(req.prisma, req);
+    let templateId = 'simul-oss-bss';
+    if (ispId) {
+      const setting = await req.prisma.iSPSettings.findUnique({
+        where: { ispId_key: { ispId, key: 'uiThemeTemplate' } },
+        select: { value: true },
+      }).catch(() => null);
+      const val = String(setting?.value || '').trim().toLowerCase();
+      if (ALLOWED_UI_THEME_TEMPLATES.has(val)) {
+        templateId = val;
+      }
+    }
+    return res.json({
+      success: true,
+      templateId,
+      ispId: ispId || null,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function getThemeTemplate(req, res, next) {
+  try {
+    const ispId = Number(req.ispId || req.user?.ispId || 0);
+    let templateId = 'simul-oss-bss';
+    if (ispId) {
+      const setting = await req.prisma.iSPSettings.findUnique({
+        where: { ispId_key: { ispId, key: 'uiThemeTemplate' } },
+        select: { value: true, updatedAt: true },
+      }).catch(() => null);
+      const val = String(setting?.value || '').trim().toLowerCase();
+      if (ALLOWED_UI_THEME_TEMPLATES.has(val)) {
+        templateId = val;
+      }
+      return res.json({
+        success: true,
+        templateId,
+        updatedAt: setting?.updatedAt || null,
+        availableTemplates: Array.from(ALLOWED_UI_THEME_TEMPLATES),
+      });
+    }
+    return res.json({
+      success: true,
+      templateId,
+      updatedAt: null,
+      availableTemplates: Array.from(ALLOWED_UI_THEME_TEMPLATES),
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function saveThemeTemplate(req, res, next) {
+  try {
+    if (!isSystemAdmin(req)) {
+      return res.status(403).json({ error: 'Only system administrators can change the default theme template.' });
+    }
+    const ispId = Number(req.ispId || req.user?.ispId || 0);
+    if (!ispId) {
+      return res.status(400).json({ error: 'Missing ISP context' });
+    }
+    const requested = String(req.body?.templateId || '').trim().toLowerCase();
+    if (!ALLOWED_UI_THEME_TEMPLATES.has(requested)) {
+      return res.status(400).json({
+        error: `Invalid theme template "${requested}". Allowed: ${Array.from(ALLOWED_UI_THEME_TEMPLATES).join(', ')}`,
+      });
+    }
+
+    const saved = await req.prisma.iSPSettings.upsert({
+      where: { ispId_key: { ispId, key: 'uiThemeTemplate' } },
+      update: { value: requested, category: 'appearance' },
+      create: {
+        ispId,
+        key: 'uiThemeTemplate',
+        value: requested,
+        category: 'appearance',
+      },
+    });
+
+    return res.json({
+      success: true,
+      message: 'Default UI theme template saved successfully.',
+      templateId: requested,
+      updatedAt: saved.updatedAt,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   truncateDatabase,
   downloadBackup,
@@ -877,5 +1020,8 @@ module.exports = {
   revalidateAccountingCustomers,
   getChangeHistory,
   redoChangeHistoryAction,
-  revertChangeHistoryAction
+  revertChangeHistoryAction,
+  getPublicThemeTemplate,
+  getThemeTemplate,
+  saveThemeTemplate
 };
