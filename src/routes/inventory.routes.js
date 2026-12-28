@@ -44,6 +44,7 @@ module.exports = (prisma) => {
 
     // Stock Requisition, Stock Out / Issue, and Stock Receive routes (must appear before /:itemId routes)
     router.get('/stock-flow/context', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_inventory_stock_out', 'nav_inventory_stock_receive', 'nav_finance_requests', 'inventory_read', 'billing_read']), stockFlowController.getStockFlowContext);
+    router.post('/stock-flow/resolve-batches', auth, checkAnyPermission(['nav_inventory_stock_out', 'nav_inventory_stock_receive', 'inventory_read', 'inventory_manage']), stockFlowController.resolveBatchesForIssue);
     router.get('/requisitions', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_finance_requests', 'inventory_read', 'billing_read']), stockFlowController.listRequisitions);
     router.get('/requisitions/:id', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_inventory_stock_out', 'nav_finance_requests', 'inventory_read', 'billing_read']), stockFlowController.getRequisitionById);
     router.post('/requisitions', auth, checkAnyPermission(['nav_inventory_requisition', 'nav_finance_requests', 'inventory_read', 'inventory_manage', 'billing_read', 'branches_read']), stockFlowController.createRequisition);
@@ -73,8 +74,8 @@ module.exports = (prisma) => {
     router.put('/:itemId/transfer', auth, checkPermission('inventory_manage'), inventoryController.transferItem);
     router.post('/bulk-import', auth, checkPermission('inventory_manage'), inventoryController.bulkAddInventoryItems);
     router.post('/bulk-transfer', auth, checkPermission('inventory_manage'), inventoryController.bulkTransferItems);
-    router.put('/:itemId/return', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve']), inventoryController.returnItem);
-    router.post('/:itemId/return', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve']), inventoryController.returnItem);
+    router.put('/:itemId/return', auth, checkPermission('inventory_return_to_stock'), inventoryController.returnItem);
+    router.post('/:itemId/return', auth, checkPermission('inventory_return_to_stock'), inventoryController.returnItem);
     router.put('/:itemId/assign', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve']), inventoryController.assignInventoryItem);
     router.get('/:itemId/batches', auth, checkAnyPermission(['inventory_read', 'inventory_manage', 'customer_create', 'customer_update']), inventoryController.getItemBatches);
     router.post('/:itemId/batches/sync', auth, checkPermission('inventory_manage'), inventoryController.syncItemBatches);

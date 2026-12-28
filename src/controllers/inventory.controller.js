@@ -1262,101 +1262,138 @@ async function assignInventoryItem(req, res, next) {
 
         let updated;
 
-        if (reqQty < item.availableQty) {
-            // Partial Assignment: Split the item
-            const newParentAvailable = item.availableQty - reqQty;
-            
-            // 1. Update parent item availableQty
-            await req.prisma.InventoryItem.update({
-                where: { id: item.id },
-                data: {
-                    availableQty: newParentAvailable,
-                    updatedAt: new Date()
-                }
-            });
-
-            // 2. Create parent log for the split
-            await req.prisma.InventoryLog.create({
-                data: {
-                    inventoryItemId: item.id,
-                    fromStatus,
-                    toStatus: fromStatus,
-                    toEntityId: targetBranchId || item.branchId,
-                    entityType: 'BRANCH',
-                    actionByUserId: req.user.id,
-                    note: `Split off ${reqQty} unit(s) for assignment. Remaining available: ${newParentAvailable}`
-                }
-            });
-
-            // 3. Create new child item representing assigned portion
-            const childSerialNumber = item.serialNumber ? `${item.serialNumber}-part-${Date.now()}` : null;
-            updated = await req.prisma.InventoryItem.create({
-                data: {
-                    type: item.type,
-                    name: item.name,
-                    serialNumber: childSerialNumber,
-                    ponSerialNumber: item.ponSerialNumber,
-                    macAddress: item.macAddress,
-                    model: item.model,
-                    condition: item.condition,
-                    ispId: item.ispId,
-                    branchId: targetBranchId || item.branchId,
-                    status: toStatus,
-                    qty: reqQty,
-                    availableQty: reqQty,
-                    customerId: customerId ? Number(customerId) : null,
-                    userId: targetUserId,
-                    assignedRoleId: assignedRoleId ? Number(assignedRoleId) : null,
-                    updatedAt: new Date()
-                }
-            });
-        } else {
-            // Full Assignment: Update existing item
-            updated = await req.prisma.InventoryItem.update({
-                where: { id: Number(itemId) },
-                data: {
-                    status: toStatus,
-                    branchId: targetBranchId !== null ? targetBranchId : item.branchId,
-                    customerId: customerId ? Number(customerId) : null,
-                    userId: targetUserId,
-                    assignedRoleId: assignedRoleId ? Number(assignedRoleId) : null,
-                    updatedAt: new Date()
-                }
-            });
-        }
-
-        await req.prisma.InventoryLog.create({
-            data: {
-                inventoryItemId: updated.id,
-                fromStatus,
-                toStatus,
-                entityType: customerId ? 'CUSTOMER' : (targetUserId ? 'USER' : (targetBranchId ? 'BRANCH' : 'ROLE')),
-                toEntityId: customerId ? Number(customerId) : (targetUserId ? Number(targetUserId) : (targetBranchId ? Number(targetBranchId) : Number(assignedRoleId))),
-                actionByUserId: req.user.id,
-                note: note || `Assigned ${reqQty} unit(s) to ${customerId ? 'customer' : (targetUserId ? 'user' : (targetBranchId ? 'branch' : 'role'))}`
-            }
-        });
-
-        // If assigned to customer, also create a CustomerDevice entry for tracking
+        // If assigning to a customer, validate BEFORE mutating inventory so duplicate MAC/SNO never leaves orphan splits
         if (customerId) {
-            await req.prisma.CustomerDevice.create({
+            const cleanMac = String(item.macAddress || '').trim() || null;
+            const cleanSn = String(item.serialNumber || '').trim() || null;
+            const dupOr = [];
+            if (cleanMac) dupOr.push({ macAddress: cleanMac });
+            if (cleanSn && reqQty >= item.availableQty) dupOr.push({ serialNumber: cleanSn });
+            if (dupOr.length > 0) {
+                const existingDev = await req.prisma.CustomerDevice.findFirst({
+                    where: { OR: dupOr },
+                    include: {
+                        customer: { select: { id: true, customerUniqueId: true } }
+                    }
+                });
+                if (existingDev) {
+                    const ownerLabel = existingDev.customer?.customerUniqueId || (existingDev.customerId ? `Customer #${existingDev.customerId}` : 'another customer');
+                    return res.status(409).json({
+                        error: `This device (${cleanMac ? `MAC: ${cleanMac}` : `S/N: ${cleanSn}`}) is already assigned to ${ownerLabel}. Please select a different device or batch unit.`
+                    });
+                }
+            }
+        }
+
+        updated = await req.prisma.$transaction(async (tx) => {
+            let assignedItem;
+            if (reqQty < item.availableQty) {
+                // Partial Assignment: Split the item atomically
+                const newParentAvailable = item.availableQty - reqQty;
+
+                await tx.InventoryItem.update({
+                    where: { id: item.id },
+                    data: {
+                        availableQty: newParentAvailable,
+                        updatedAt: new Date()
+                    }
+                });
+
+                await tx.InventoryLog.create({
+                    data: {
+                        inventoryItemId: item.id,
+                        fromStatus,
+                        toStatus: fromStatus,
+                        toEntityId: targetBranchId || item.branchId,
+                        entityType: 'BRANCH',
+                        actionByUserId: req.user.id,
+                        note: `Split off ${reqQty} unit(s) for assignment. Remaining available: ${newParentAvailable}`
+                    }
+                });
+
+                const childSerialNumber = item.serialNumber ? `${item.serialNumber}-part-${Date.now()}` : null;
+                assignedItem = await tx.InventoryItem.create({
+                    data: {
+                        type: item.type,
+                        name: item.name,
+                        serialNumber: childSerialNumber,
+                        ponSerialNumber: item.ponSerialNumber,
+                        macAddress: item.macAddress,
+                        model: item.model,
+                        condition: item.condition,
+                        ispId: item.ispId,
+                        branchId: targetBranchId || item.branchId,
+                        status: toStatus,
+                        qty: reqQty,
+                        availableQty: reqQty,
+                        customerId: customerId ? Number(customerId) : null,
+                        userId: targetUserId,
+                        assignedRoleId: assignedRoleId ? Number(assignedRoleId) : null,
+                        updatedAt: new Date()
+                    }
+                });
+            } else {
+                assignedItem = await tx.InventoryItem.update({
+                    where: { id: Number(itemId) },
+                    data: {
+                        status: toStatus,
+                        branchId: targetBranchId !== null ? targetBranchId : item.branchId,
+                        customerId: customerId ? Number(customerId) : null,
+                        userId: targetUserId,
+                        assignedRoleId: assignedRoleId ? Number(assignedRoleId) : null,
+                        updatedAt: new Date()
+                    }
+                });
+            }
+
+            await tx.InventoryLog.create({
                 data: {
-                    customerId: Number(customerId),
-                    deviceType: item.type,
-                    brand: item.name || 'Unknown',
-                    model: item.model || 'Unknown',
-                    serialNumber: updated.serialNumber || '',
-                    macAddress: updated.macAddress || '',
-                    ponSerial: updated.ponSerialNumber || updated.serialNumber || '',
-                    ponVendorIdIncluded: updated.ponVendorIdIncluded,
-                    provisioningStatus: 'PENDING',
-                    updatedAt: new Date()
+                    inventoryItemId: assignedItem.id,
+                    fromStatus,
+                    toStatus,
+                    entityType: customerId ? 'CUSTOMER' : (targetUserId ? 'USER' : (targetBranchId ? 'BRANCH' : 'ROLE')),
+                    toEntityId: customerId ? Number(customerId) : (targetUserId ? Number(targetUserId) : (targetBranchId ? Number(targetBranchId) : Number(assignedRoleId))),
+                    actionByUserId: req.user.id,
+                    note: note || `Assigned ${reqQty} unit(s) to ${customerId ? 'customer' : (targetUserId ? 'user' : (targetBranchId ? 'branch' : 'role'))}`
                 }
             });
-        }
+
+            if (customerId) {
+                await tx.CustomerDevice.create({
+                    data: {
+                        customerId: Number(customerId),
+                        deviceType: item.type,
+                        brand: item.name || 'Unknown',
+                        model: item.model || 'Unknown',
+                        serialNumber: assignedItem.serialNumber || null,
+                        macAddress: assignedItem.macAddress ? String(assignedItem.macAddress).trim() : null,
+                        ponSerial: assignedItem.ponSerialNumber || assignedItem.serialNumber || null,
+                        ponVendorIdIncluded: assignedItem.ponVendorIdIncluded,
+                        inventoryItemId: assignedItem.id,
+                        accountingItemId: item.accountingItemId ? String(item.accountingItemId) : null,
+                        accountingBatchId: item.accountingBatchId ? Number(item.accountingBatchId) : null,
+                        accountingItemName: item.name || null,
+                        provisioningStatus: 'PENDING',
+                        updatedAt: new Date()
+                    }
+                });
+            }
+
+            return assignedItem;
+        });
 
         res.json(updated);
     } catch (err) {
+        if (err?.code === 'P2002') {
+            const target = String(err?.meta?.target || '');
+            if (target.includes('macAddress')) {
+                return res.status(409).json({ error: 'A device with this MAC address is already assigned to a customer. Please select a different device or batch.' });
+            }
+            if (target.includes('serialNumber')) {
+                return res.status(409).json({ error: 'A device with this Serial Number is already assigned to a customer. Please select a different device or batch.' });
+            }
+            return res.status(409).json({ error: 'This device or identifier is already assigned to an existing record.' });
+        }
         next(err);
     }
 }

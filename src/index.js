@@ -288,9 +288,32 @@ app.use((req, res) => {
 // Error handling middleware
 app.use((err, req, res, next) => {
     console.error(err.stack);
+    if (err?.code === 'P2002') {
+        const target = Array.isArray(err?.meta?.target) ? err.meta.target.join(', ') : String(err?.meta?.target || '');
+        let friendly = 'An item with this identifier already exists.';
+        if (/macAddress/i.test(target)) {
+            friendly = 'This MAC address is already assigned to an existing device. Please select a different device or batch.';
+        } else if (/serialNumber/i.test(target)) {
+            friendly = 'This Serial Number is already assigned to an existing device. Please select a different device or batch.';
+        } else if (/ponSerial/i.test(target)) {
+            friendly = 'This PON Serial Number is already assigned to an existing device.';
+        } else if (/email/i.test(target)) {
+            friendly = 'This email address is already registered.';
+        } else if (/username/i.test(target)) {
+            friendly = 'This username is already taken.';
+        } else if (target) {
+            friendly = `Duplicate entry already exists (${target.replace(/_key$/i, '').replace(/_/g, ' ')}).`;
+        }
+        return res.status(409).json({ success: false, error: friendly });
+    }
     const status = err.status || err.statusCode || 500;
+    const rawMsg = String(err.message || '');
+    const safeMsg = rawMsg.includes('Invalid `prisma.')
+        ? 'Could not save record due to a duplicate or invalid value. Please check your input and try again.'
+        : (rawMsg || (status >= 500 ? 'Internal Server Error' : 'Request failed'));
     res.status(status).json({
-        error: err.message || (status >= 500 ? 'Internal Server Error' : 'Request failed'),
+        success: false,
+        error: safeMsg,
         details: process.env.NODE_ENV === 'development' ? err : {},
     });
 });

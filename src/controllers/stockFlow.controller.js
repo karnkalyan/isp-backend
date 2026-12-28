@@ -263,10 +263,15 @@ async function getStockFlowContext(req, res, next) {
             : null;
 
         const accountingOnly = await isCatalogAccountingOnly(req.prisma, req.ispId);
-        const [nextRequisitionNo, nextIssueNo, catalogItems] = await Promise.all([
+        const [nextRequisitionNo, nextIssueNo, catalogItems, staffUsers] = await Promise.all([
             generateNextDocNo(req.prisma, req.ispId, 'stock_requisitions', 'requisitionNo', 'SR', fiscalYear),
             generateNextDocNo(req.prisma, req.ispId, 'stock_issues', 'issueNo', 'STKISU', fiscalYear),
-            buildCatalogItems(req.prisma, req.ispId, sourceBranchId, accountingOnly)
+            buildCatalogItems(req.prisma, req.ispId, sourceBranchId, accountingOnly),
+            req.prisma.user.findMany({
+                where: { ispId: Number(req.ispId), isDeleted: false },
+                select: { id: true, name: true, email: true, branchId: true },
+                orderBy: { name: 'asc' }
+            }).catch(() => [])
         ]);
 
         const userBranchId = req.branchId || req.user?.branchId || null;
@@ -292,6 +297,7 @@ async function getStockFlowContext(req, res, next) {
             companyInfo: isp,
             branches,
             catalogItems,
+            users: staffUsers,
             inventoryCatalogAccountingOnly: accountingOnly
         });
     } catch (err) {
@@ -1138,6 +1144,7 @@ async function listStockIssues(req, res, next) {
                     from: buildFinTagLabel(i.fromEntityType, i.fromOrgId, i.fromBranchId, branchMap, isp?.companyName),
                     to: buildFinTagLabel(i.toEntityType, i.toOrgId, i.toBranchId, branchMap, isp?.companyName),
                     issuedByName: userMap.get(i.issuedById) || `User #${i.issuedById}`,
+                    handledByName: i.handledByName || (i.handledById ? (userMap.get(i.handledById) || `User #${i.handledById}`) : null),
                     receivedByName: i.receivedByName || (i.receivedById ? (userMap.get(i.receivedById) || `User #${i.receivedById}`) : null),
                     totalQty,
                     items
@@ -1359,6 +1366,7 @@ async function createStockIssue(req, res, next) {
                 itemCode: row.itemCode || cat?.itemCode || null,
                 itemGroup: row.itemGroup || cat?.itemGroup || 'Inventory',
                 batchInfo: row.batchInfo ? String(row.batchInfo).trim() : (cat?.itemCode || null),
+                accountingBatchId: row.accountingBatchId ? Number(row.accountingBatchId) : null,
                 unit: row.unit || cat?.unit || 'Pieces',
                 unitSymbol: row.unitSymbol || cat?.unitSymbol || 'Pcs',
                 onHandQty: Number(row.onHandQty ?? (fromSel.branchId ? cat?.sourceStockQty : cat?.totalStockQty) ?? 0),
@@ -1371,6 +1379,13 @@ async function createStockIssue(req, res, next) {
             return res.status(400).json({ error: 'Please include at least one item to issue' });
         }
 
+        const handledById = body.handledById ? Number(body.handledById) : null;
+        let handledByName = body.handledByName ? String(body.handledByName).trim() : null;
+        if (handledById && !handledByName) {
+            const hUser = await req.prisma.user.findUnique({ where: { id: handledById }, select: { name: true, email: true } }).catch(() => null);
+            handledByName = hUser?.name || hUser?.email || `User #${handledById}`;
+        }
+
         const issueNo = body.issueNo
             ? String(body.issueNo).trim()
             : await generateNextDocNo(req.prisma, req.ispId, 'stock_issues', 'issueNo', 'STKISU', fiscalYear);
@@ -1378,11 +1393,12 @@ async function createStockIssue(req, res, next) {
         const createdId = await req.prisma.$transaction(async (tx) => {
             await tx.$executeRawUnsafe(
                 `INSERT INTO \`stock_issues\`
-                 (ispId, issueNo, requisitionId, requisitionNo, dateAd, dateBs, fromEntityType, fromOrgId, fromBranchId, toEntityType, toOrgId, toBranchId, status, remarks, issuedById, createdAt, updatedAt)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
+                 (ispId, issueNo, requisitionId, requisitionNo, dateAd, dateBs, fromEntityType, fromOrgId, fromBranchId, toEntityType, toOrgId, toBranchId, status, remarks, issuedById, handledById, handledByName, createdAt, updatedAt)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
                 Number(req.ispId), issueNo, requisition?.id || null, requisition?.requisitionNo || null,
                 dateAd, dateBs, fromSel.entityType, fromSel.orgId, fromSel.branchId,
-                toSel.entityType, toSel.orgId, toSel.branchId, status, remarks, Number(req.user.id)
+                toSel.entityType, toSel.orgId, toSel.branchId, status, remarks, Number(req.user.id),
+                handledById, handledByName
             );
             const idRes = await tx.$queryRawUnsafe(`SELECT LAST_INSERT_ID() AS id`);
             const issueId = Number(idRes?.[0]?.id || 0);
@@ -1391,10 +1407,10 @@ async function createStockIssue(req, res, next) {
                 const it = normalizedItems[i];
                 await tx.$executeRawUnsafe(
                     `INSERT INTO \`stock_issue_items\`
-                     (issueId, requisitionItemId, lineOrder, inventoryItemId, itemName, itemCode, itemGroup, batchInfo, unit, unitSymbol, onHandQty, requestedQty, issueQty, unitPrice, createdAt)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3))`,
+                     (issueId, requisitionItemId, lineOrder, inventoryItemId, itemName, itemCode, itemGroup, batchInfo, accountingBatchId, unit, unitSymbol, onHandQty, requestedQty, issueQty, receiveStatus, unitPrice, createdAt)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, NOW(3))`,
                     issueId, it.requisitionItemId, i, it.inventoryItemId, it.itemName, it.itemCode, it.itemGroup,
-                    it.batchInfo, it.unit, it.unitSymbol, it.onHandQty, it.requestedQty, it.issueQty, it.unitPrice
+                    it.batchInfo, it.accountingBatchId, it.unit, it.unitSymbol, it.onHandQty, it.requestedQty, it.issueQty, it.unitPrice
                 );
             }
 
@@ -1458,118 +1474,169 @@ async function receiveStockIssue(req, res, next) {
             `SELECT * FROM \`stock_issue_items\` WHERE issueId = ? ORDER BY lineOrder ASC, id ASC`,
             id
         );
-        const overrides = new Map(
-            (Array.isArray(req.body?.items) ? req.body.items : []).map(x => [Number(x.id), Number(x.receivedQty)])
-        );
-        const receiverName = req.user?.name || req.user?.email || `User #${req.user.id}`;
+        const rawItemInputs = Array.isArray(req.body?.items) ? req.body.items : [];
+        const hasSelectiveItems = rawItemInputs.length > 0;
+        const inputById = new Map(rawItemInputs.map(x => [Number(x.id), x]));
+
+        const receivedById = req.body?.receivedById ? Number(req.body.receivedById) : Number(req.user.id);
+        let receiverName = req.body?.receivedByName ? String(req.body.receivedByName).trim() : '';
+        if (!receiverName && receivedById && receivedById !== Number(req.user.id)) {
+            const rUser = await req.prisma.user.findUnique({ where: { id: receivedById }, select: { name: true, email: true } }).catch(() => null);
+            receiverName = rUser?.name || rUser?.email || `User #${receivedById}`;
+        }
+        if (!receiverName) {
+            receiverName = req.user?.name || req.user?.email || `User #${req.user.id}`;
+        }
         const receiveRemarks = req.body?.receiveRemarks ? String(req.body.receiveRemarks).trim() : null;
         const destBranchId = issue.toBranchId || issue.toOrgId || null;
 
+        let finalIssueStatus = 'Received';
+
         await req.prisma.$transaction(async (tx) => {
-            await tx.$executeRawUnsafe(
-                `UPDATE \`stock_issues\`
-                 SET status = 'Received', receivedById = ?, receivedByName = ?, receivedAt = NOW(3), receiveRemarks = ?, updatedAt = NOW(3)
-                 WHERE id = ?`,
-                Number(req.user.id), receiverName, receiveRemarks, id
-            );
+            let allFullyReceived = true;
+            let anyReceivedThisCall = false;
 
             for (const it of issueItems) {
-                const overrideVal = overrides.get(Number(it.id));
-                const receivedQty = overrideVal !== undefined && !isNaN(overrideVal)
-                    ? Math.max(0, overrideVal)
-                    : Number(it.issueQty || 0);
+                const alreadyReceived = Number(it.receivedQty || 0);
+                const issuedQty = Number(it.issueQty || 0);
+                const remainingQty = Math.max(0, issuedQty - alreadyReceived);
 
-                await tx.$executeRawUnsafe(
-                    `UPDATE \`stock_issue_items\` SET receivedQty = ? WHERE id = ?`,
-                    receivedQty, it.id
-                );
+                const itemInput = inputById.get(Number(it.id));
+                const isSelected = hasSelectiveItems
+                    ? (itemInput ? itemInput.selected !== false : false)
+                    : true;
 
-                if (it.requisitionItemId && receivedQty > 0) {
-                    await tx.$executeRawUnsafe(
-                        `UPDATE \`stock_requisition_items\` SET receivedQty = COALESCE(receivedQty, 0) + ? WHERE id = ?`,
-                        receivedQty, it.requisitionItemId
-                    );
+                let receiveNow = 0;
+                if (isSelected && remainingQty > 0) {
+                    const requestedNow = itemInput && itemInput.receivedQty !== undefined && !isNaN(Number(itemInput.receivedQty))
+                        ? Math.max(0, Number(itemInput.receivedQty))
+                        : remainingQty;
+                    receiveNow = Math.min(remainingQty, requestedNow);
                 }
 
-                // Credit destination branch stock cleanly
-                if (destBranchId && receivedQty > 0) {
-                    const addInt = Math.max(1, Math.round(receivedQty));
-                    const existingBranchStock = await tx.inventoryItem.findFirst({
-                        where: {
-                            ispId: Number(req.ispId),
-                            branchId: Number(destBranchId),
-                            customerId: null,
-                            serialNumber: null,
-                            OR: [
-                                ...(it.itemCode ? [{ itemCode: String(it.itemCode) }] : []),
-                                { name: String(it.itemName) }
-                            ]
-                        }
-                    });
+                const newCumulativeReceived = alreadyReceived + receiveNow;
+                const itemStatus = newCumulativeReceived >= issuedQty
+                    ? 'Received'
+                    : (newCumulativeReceived > 0 ? 'Partially Received' : 'Pending');
 
-                    if (existingBranchStock) {
-                        const nextQty = Number(existingBranchStock.qty || 0) + addInt;
-                        const nextAvail = Number(existingBranchStock.availableQty || 0) + addInt;
-                        await tx.inventoryItem.update({
-                            where: { id: existingBranchStock.id },
-                            data: {
-                                qty: nextQty,
-                                availableQty: nextAvail,
-                                status: 'ASSIGNED_TO_BRANCH',
-                                ...(it.unit ? { unit: it.unit } : {}),
-                                ...(it.unitSymbol ? { unitSymbol: it.unitSymbol } : {}),
-                                updatedAt: new Date()
-                            }
-                        });
-                        await tx.inventoryLog.create({
-                            data: {
-                                inventoryItemId: existingBranchStock.id,
-                                fromStatus: existingBranchStock.status,
-                                toStatus: 'ASSIGNED_TO_BRANCH',
-                                fromEntityId: issue.fromBranchId || null,
-                                toEntityId: Number(destBranchId),
-                                entityType: 'BRANCH',
-                                actionByUserId: Number(req.user.id),
-                                note: `Received ${receivedQty} ${it.unitSymbol || it.unit || 'unit'} via ${issue.issueNo}`
-                            }
-                        });
-                    } else {
-                        const template = it.inventoryItemId
-                            ? await tx.inventoryItem.findUnique({ where: { id: Number(it.inventoryItemId) } })
-                            : null;
-                        const createdItem = await tx.inventoryItem.create({
-                            data: {
-                                name: it.itemName,
-                                type: template?.type || 'OTHER',
-                                status: 'ASSIGNED_TO_BRANCH',
-                                condition: 'Good',
+                if (newCumulativeReceived < issuedQty) {
+                    allFullyReceived = false;
+                }
+
+                if (receiveNow > 0) {
+                    anyReceivedThisCall = true;
+                    await tx.$executeRawUnsafe(
+                        `UPDATE \`stock_issue_items\` SET receivedQty = ?, receiveStatus = ? WHERE id = ?`,
+                        newCumulativeReceived, itemStatus, it.id
+                    );
+
+                    if (it.requisitionItemId) {
+                        await tx.$executeRawUnsafe(
+                            `UPDATE \`stock_requisition_items\` SET receivedQty = COALESCE(receivedQty, 0) + ? WHERE id = ?`,
+                            receiveNow, it.requisitionItemId
+                        );
+                    }
+
+                    // If specific batch was issued, assign that batch to destination branch / receiver
+                    if (it.accountingBatchId && destBranchId) {
+                        await tx.inventoryItemBatch.updateMany({
+                            where: { ispId: Number(req.ispId), accountingBatchId: Number(it.accountingBatchId), customerId: null },
+                            data: { branchId: Number(destBranchId), status: 'ASSIGNED_TO_BRANCH' }
+                        }).catch(() => {});
+                    }
+
+                    // Credit destination branch stock cleanly for newly received delta
+                    if (destBranchId) {
+                        const addInt = Math.max(1, Math.round(receiveNow));
+                        const existingBranchStock = await tx.inventoryItem.findFirst({
+                            where: {
                                 ispId: Number(req.ispId),
                                 branchId: Number(destBranchId),
-                                qty: addInt,
-                                availableQty: addInt,
-                                itemGroup: it.itemGroup || template?.itemGroup || null,
-                                itemCode: it.itemCode || template?.itemCode || null,
-                                unit: it.unit || template?.unit || null,
-                                unitSymbol: it.unitSymbol || template?.unitSymbol || null,
-                                salesRate: Number(it.unitPrice || template?.salesRate || 0) || null,
-                                purchaseRate: template?.purchaseRate ?? null,
-                                updatedAt: new Date()
+                                customerId: null,
+                                serialNumber: null,
+                                OR: [
+                                    ...(it.itemCode ? [{ itemCode: String(it.itemCode) }] : []),
+                                    { name: String(it.itemName) }
+                                ]
                             }
                         });
-                        await tx.inventoryLog.create({
-                            data: {
-                                inventoryItemId: createdItem.id,
-                                toStatus: 'ASSIGNED_TO_BRANCH',
-                                fromEntityId: issue.fromBranchId || null,
-                                toEntityId: Number(destBranchId),
-                                entityType: 'BRANCH',
-                                actionByUserId: Number(req.user.id),
-                                note: `Received ${receivedQty} ${it.unitSymbol || it.unit || 'unit'} via ${issue.issueNo}`
-                            }
-                        });
+
+                        if (existingBranchStock) {
+                            const nextQty = Number(existingBranchStock.qty || 0) + addInt;
+                            const nextAvail = Number(existingBranchStock.availableQty || 0) + addInt;
+                            await tx.inventoryItem.update({
+                                where: { id: existingBranchStock.id },
+                                data: {
+                                    qty: nextQty,
+                                    availableQty: nextAvail,
+                                    status: 'ASSIGNED_TO_BRANCH',
+                                    ...(it.unit ? { unit: it.unit } : {}),
+                                    ...(it.unitSymbol ? { unitSymbol: it.unitSymbol } : {}),
+                                    updatedAt: new Date()
+                                }
+                            });
+                            await tx.inventoryLog.create({
+                                data: {
+                                    inventoryItemId: existingBranchStock.id,
+                                    fromStatus: existingBranchStock.status,
+                                    toStatus: 'ASSIGNED_TO_BRANCH',
+                                    fromEntityId: issue.fromBranchId || null,
+                                    toEntityId: Number(destBranchId),
+                                    entityType: 'BRANCH',
+                                    actionByUserId: Number(receivedById),
+                                    note: `Received ${receiveNow} ${it.unitSymbol || it.unit || 'unit'} via ${issue.issueNo}${it.batchInfo ? ` (Batch: ${it.batchInfo})` : ''}`
+                                }
+                            });
+                        } else {
+                            const template = it.inventoryItemId
+                                ? await tx.inventoryItem.findUnique({ where: { id: Number(it.inventoryItemId) } })
+                                : null;
+                            const createdItem = await tx.inventoryItem.create({
+                                data: {
+                                    name: it.itemName,
+                                    type: template?.type || 'OTHER',
+                                    status: 'ASSIGNED_TO_BRANCH',
+                                    condition: 'Good',
+                                    ispId: Number(req.ispId),
+                                    branchId: Number(destBranchId),
+                                    qty: addInt,
+                                    availableQty: addInt,
+                                    itemGroup: it.itemGroup || template?.itemGroup || null,
+                                    itemCode: it.itemCode || template?.itemCode || null,
+                                    unit: it.unit || template?.unit || null,
+                                    unitSymbol: it.unitSymbol || template?.unitSymbol || null,
+                                    salesRate: Number(it.unitPrice || template?.salesRate || 0) || null,
+                                    purchaseRate: template?.purchaseRate ?? null,
+                                    updatedAt: new Date()
+                                }
+                            });
+                            await tx.inventoryLog.create({
+                                data: {
+                                    inventoryItemId: createdItem.id,
+                                    toStatus: 'ASSIGNED_TO_BRANCH',
+                                    fromEntityId: issue.fromBranchId || null,
+                                    toEntityId: Number(destBranchId),
+                                    entityType: 'BRANCH',
+                                    actionByUserId: Number(receivedById),
+                                    note: `Received ${receiveNow} ${it.unitSymbol || it.unit || 'unit'} via ${issue.issueNo}${it.batchInfo ? ` (Batch: ${it.batchInfo})` : ''}`
+                                }
+                            });
+                        }
                     }
                 }
             }
+
+            if (!anyReceivedThisCall) {
+                throw Object.assign(new Error('Please select at least one pending item with Receive Qty > 0 to approve.'), { statusCode: 400 });
+            }
+
+            finalIssueStatus = allFullyReceived ? 'Received' : 'Partially Received';
+            await tx.$executeRawUnsafe(
+                `UPDATE \`stock_issues\`
+                 SET status = ?, receivedById = ?, receivedByName = ?, receivedAt = NOW(3), receiveRemarks = ?, updatedAt = NOW(3)
+                 WHERE id = ?`,
+                finalIssueStatus, receivedById, receiverName, receiveRemarks, id
+            );
 
             if (issue.requisitionId) {
                 const reqItems = await tx.$queryRawUnsafe(
@@ -1585,7 +1652,155 @@ async function receiveStockIssue(req, res, next) {
             }
         });
 
-        res.json({ success: true, message: `Stock issue ${issue.issueNo} marked as Received`, receivedByName: receiverName });
+        res.json({
+            success: true,
+            status: finalIssueStatus,
+            message: finalIssueStatus === 'Received'
+                ? `Stock issue ${issue.issueNo} fully received by ${receiverName}`
+                : `Selected items on ${issue.issueNo} approved as Partially Received by ${receiverName}`,
+            receivedByName: receiverName
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function resolveBatchesForIssue(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const { query, rows } = req.body || {};
+
+        const lookupSingle = async (rawCode) => {
+            const code = String(rawCode || '').trim();
+            if (!code) return null;
+            const norm = code.replace(/[^a-zA-Z0-9]/g, '');
+            const num = /^\d+$/.test(code) ? Number(code) : null;
+            const orConds = [
+                { batchNo: { contains: code } },
+                { serialNumber: { contains: code } },
+                { ponSerialNumber: { contains: code } }
+            ];
+            if (norm && norm !== code) {
+                orConds.push(
+                    { batchNo: { contains: norm } },
+                    { serialNumber: { contains: norm } },
+                    { ponSerialNumber: { contains: norm } }
+                );
+            }
+            if (num && Number.isInteger(num)) {
+                orConds.push({ accountingBatchId: num });
+            }
+            const batch = await req.prisma.inventoryItemBatch.findFirst({
+                where: { ispId, OR: orConds },
+                orderBy: [{ accountingBatchId: 'asc' }]
+            });
+            if (!batch) return null;
+
+            const parent = batch.inventoryItemId
+                ? await req.prisma.InventoryItem.findUnique({ where: { id: batch.inventoryItemId } })
+                : (batch.accountingItemId
+                    ? await req.prisma.InventoryItem.findFirst({ where: { ispId, accountingItemId: String(batch.accountingItemId) } })
+                    : null);
+
+            return {
+                accountingBatchId: batch.accountingBatchId,
+                batchNo: batch.batchNo || String(batch.accountingBatchId),
+                serialNumber: batch.serialNumber || null,
+                ponSerialNumber: batch.ponSerialNumber || null,
+                stockQty: Number(batch.stockQty ?? 1),
+                inventoryItemId: parent?.id || batch.inventoryItemId || null,
+                itemName: parent?.name || batch.itemName || `Item #${batch.accountingItemId}`,
+                itemCode: parent?.itemCode || null,
+                itemGroup: parent?.itemGroup || 'Inventory',
+                unit: parent?.unit || 'Pieces',
+                unitSymbol: parent?.unitSymbol || parent?.unit || 'Pcs',
+                onHandQty: Number(parent?.availableQty ?? batch.stockQty ?? 1),
+                unitPrice: Number(parent?.salesRate ?? parent?.purchaseRate ?? 0)
+            };
+        };
+
+        if (Array.isArray(rows)) {
+            const matched = [];
+            const unmatched = [];
+            for (const r of rows) {
+                const bn = String(r.batchNumber ?? r.BatchNumber ?? r.batchNo ?? r.batch ?? '').trim();
+                const qty = Math.max(1, Number(r.qty ?? r.Qty ?? 1) || 1);
+                if (!bn) continue;
+                const found = await lookupSingle(bn);
+                if (found) {
+                    matched.push({ ...found, inputBatchNumber: bn, issueQty: qty });
+                } else {
+                    unmatched.push({ batchNumber: bn, qty });
+                }
+            }
+            return res.json({ success: true, matched, unmatched });
+        }
+
+        const q = String(query || '').trim();
+        if (!q) return res.json({ success: true, matches: [] });
+        const norm = q.replace(/[^a-zA-Z0-9]/g, '');
+        const num = /^\d+$/.test(q) ? Number(q) : null;
+        const orConds = [
+            { batchNo: { contains: q } },
+            { serialNumber: { contains: q } },
+            { ponSerialNumber: { contains: q } },
+            { itemName: { contains: q } }
+        ];
+        if (norm && norm !== q) {
+            orConds.push(
+                { batchNo: { contains: norm } },
+                { serialNumber: { contains: norm } },
+                { ponSerialNumber: { contains: norm } }
+            );
+        }
+        if (num && Number.isInteger(num)) {
+            orConds.push({ accountingBatchId: num });
+        }
+
+        const batches = await req.prisma.inventoryItemBatch.findMany({
+            where: { ispId, customerId: null, OR: orConds },
+            orderBy: [{ accountingBatchId: 'asc' }],
+            take: 25
+        });
+
+        const invIds = [...new Set(batches.map(b => b.inventoryItemId).filter(Boolean))];
+        const accIds = [...new Set(batches.map(b => b.accountingItemId).filter(Boolean).map(String))];
+        const parents = (invIds.length || accIds.length)
+            ? await req.prisma.InventoryItem.findMany({
+                where: {
+                    ispId,
+                    OR: [
+                        ...(invIds.length ? [{ id: { in: invIds } }] : []),
+                        ...(accIds.length ? [{ accountingItemId: { in: accIds } }] : [])
+                    ]
+                }
+            })
+            : [];
+        const pById = new Map(parents.map(p => [p.id, p]));
+        const pByAcc = new Map(parents.filter(p => p.accountingItemId).map(p => [String(p.accountingItemId), p]));
+
+        const matches = batches.map(b => {
+            const parent = (b.inventoryItemId ? pById.get(b.inventoryItemId) : null)
+                || (b.accountingItemId ? pByAcc.get(String(b.accountingItemId)) : null)
+                || null;
+            return {
+                accountingBatchId: b.accountingBatchId,
+                batchNo: b.batchNo || String(b.accountingBatchId),
+                serialNumber: b.serialNumber || null,
+                ponSerialNumber: b.ponSerialNumber || null,
+                stockQty: Number(b.stockQty ?? 1),
+                inventoryItemId: parent?.id || b.inventoryItemId || null,
+                itemName: parent?.name || b.itemName || `Item #${b.accountingItemId}`,
+                itemCode: parent?.itemCode || null,
+                itemGroup: parent?.itemGroup || 'Inventory',
+                unit: parent?.unit || 'Pieces',
+                unitSymbol: parent?.unitSymbol || parent?.unit || 'Pcs',
+                onHandQty: Number(parent?.availableQty ?? b.stockQty ?? 1),
+                unitPrice: Number(parent?.salesRate ?? parent?.purchaseRate ?? 0)
+            };
+        });
+
+        return res.json({ success: true, matches });
     } catch (err) {
         next(err);
     }
@@ -1602,5 +1817,6 @@ module.exports = {
     listStockIssues,
     getStockIssueById,
     createStockIssue,
-    receiveStockIssue
+    receiveStockIssue,
+    resolveBatchesForIssue
 };

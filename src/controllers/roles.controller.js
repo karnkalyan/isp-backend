@@ -405,6 +405,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'finance_discount_up_to_90', menuName: 'special_finance', legacy: [] },
   { name: 'finance_discount_100_no_invoice', menuName: 'special_finance', legacy: [] },
   { name: 'finance_first_invoice_full_settlement', menuName: 'special_finance', legacy: [] },
+  { name: 'finance_edit_paid_invoice_items', menuName: 'special_finance', legacy: [] },
   { name: 'finance_disable_remove_invoice_rows', menuName: 'special_finance', legacy: [] },
   { name: 'finance_adjust_amount', menuName: 'special_finance', legacy: ['billing_update'] },
   { name: 'finance_approve_for_gateway', menuName: 'special_finance', legacy: ['billing_update'] },
@@ -417,6 +418,7 @@ const UI_PERMISSION_DEFINITIONS = [
   { name: 'finance_request_approvals', menuName: 'special_finance', legacy: ['billing_update'] },
 
   // Special Permissions - Tickets, ACS, Inventory, Network, Workforce & Customer Tabs
+  { name: 'inventory_return_to_stock', menuName: 'special_inventory', legacy: [] },
   { name: 'ticket_read_write', menuName: 'special_tickets', legacy: ['tickets_manage'] },
   { name: 'ticket_delete', menuName: 'special_tickets', legacy: ['tickets_delete'] },
   { name: 'ticket_reassign', menuName: 'special_tickets', legacy: ['tickets_manage'] },

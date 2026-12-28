@@ -3036,6 +3036,8 @@ model StockIssue {
   status         String    @default("InTransit") @db.VarChar(40)
   remarks        String?   @db.Text
   issuedById     Int
+  handledById    Int?
+  handledByName  String?   @db.VarChar(150)
   receivedById   Int?
   receivedByName String?   @db.VarChar(150)
   receivedAt     DateTime?
@@ -3060,12 +3062,14 @@ model StockIssueItem {
   itemCode          String?  @db.VarChar(100)
   itemGroup         String?  @db.VarChar(120)
   batchInfo         String?  @db.VarChar(255)
+  accountingBatchId Int?
   unit              String?  @db.VarChar(60)
   unitSymbol        String?  @db.VarChar(40)
   onHandQty         Float    @default(0)
   requestedQty      Float    @default(0)
   issueQty          Float    @default(0)
   receivedQty       Float    @default(0)
+  receiveStatus     String?  @db.VarChar(30)
   unitPrice         Float    @default(0)
   createdAt         DateTime @default(now())
 

@@ -967,6 +967,33 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
     return { skipped: true, reason: 'Accounting sync is disabled for this Reseller branch' };
   }
 
+  // Respect System Settings: skip 100% Discount & 100% Settlement invoices by default (only send if explicitly enabled)
+  const [fullDiscountSetting, fullSettlementSetting] = await Promise.all([
+    prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'syncFullDiscountInvoicesToAccounting' }, select: { value: true } }).catch(() => null),
+    prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'syncFullSettlementInvoicesToAccounting' }, select: { value: true } }).catch(() => null)
+  ]);
+  const allowFullDiscountSync = String(fullDiscountSetting?.value || 'false').toLowerCase() === 'true';
+  const allowFullSettlementSync = String(fullSettlementSetting?.value || 'false').toLowerCase() === 'true';
+
+  const payIdUpper = String(order.paymentId || '').trim().toUpperCase();
+  const isFullSettlementOrder =
+    payIdUpper.includes('FULL_SETTLE') ||
+    payIdUpper.includes('SETTLE_100') ||
+    (Array.isArray(order.items) && order.items.some(it => String(it?.referenceId || '').trim().toUpperCase().includes('FULL_SETTLE')));
+  const isFullDiscountOrder =
+    Number(order.totalAmount || 0) <= 0 ||
+    payIdUpper.includes('DISCOUNT_100') ||
+    payIdUpper.includes('100_DISCOUNT');
+
+  if (isFullSettlementOrder && !allowFullSettlementSync) {
+    console.log(`[ACCOUNTING SYNC] Skipped 100% settled invoice #${order.id} (syncFullSettlementInvoicesToAccounting=false)`);
+    return { skipped: true, reason: '100% Settled invoices are excluded from Accounting sync in System Settings' };
+  }
+  if (isFullDiscountOrder && !allowFullDiscountSync) {
+    console.log(`[ACCOUNTING SYNC] Skipped 100% discounted/zero invoice #${order.id} (syncFullDiscountInvoicesToAccounting=false)`);
+    return { skipped: true, reason: '100% Discounted / zero-amount invoices are excluded from Accounting sync in System Settings' };
+  }
+
   // Respect System Setting: syncFirstInvoiceToAccounting (default true)
   const firstInvSetting = await prisma.iSPSettings.findFirst({
     where: { ispId: Number(ispId), key: 'syncFirstInvoiceToAccounting' },

@@ -135,6 +135,19 @@ async function resolveActiveFiscalYear(prisma, ispId, fiscalYearId) {
     });
 }
 
+function isAdminUser(req) {
+    if (req.user?.isPlatformSuperAdmin) return true;
+    const role = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
+    return ['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(role);
+}
+
+function userHasPermission(req, permName) {
+    if (isAdminUser(req)) return true;
+    const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+    const denied = Array.isArray(req.user?.deniedPermissions) ? req.user.deniedPermissions : [];
+    return perms.includes(permName) && !denied.includes(permName);
+}
+
 function getMaxAllowedDiscountPercent(req) {
     const role = String(typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || '').trim().toLowerCase();
     if (['admin', 'isp_admin', 'administrator', 'super_admin', 'super admin', 'global admin', 'global_admin'].includes(role)) {
@@ -1188,7 +1201,10 @@ async function addAdjustmentItem(req, res, next) {
             }
         }
 
-        if (order.isPaid) return res.status(400).json({ error: 'Cannot add adjustment to a paid invoice.' });
+        const canEditPaid = isAdminUser(req) || userHasPermission(req, 'finance_edit_paid_invoice_items');
+        if (order.isPaid && !canEditPaid) {
+            return res.status(403).json({ error: 'Only Admin or users with Edit Paid Invoice Items permission can add items to a paid invoice.' });
+        }
         if (!order.isActive || String(order.paymentId || '').toUpperCase() === 'CANCELLED') {
             return res.status(400).json({ error: 'Cannot adjust a cancelled invoice.' });
         }
@@ -2008,7 +2024,10 @@ async function updateAdjustmentItem(req, res, next) {
         });
 
         if (!detail) return res.status(404).json({ error: 'Invoice item not found' });
-        if (detail.order.isPaid) return res.status(400).json({ error: 'Cannot modify items on a paid invoice.' });
+        const canEditPaid = isAdminUser(req) || userHasPermission(req, 'finance_edit_paid_invoice_items');
+        if (detail.order.isPaid && !canEditPaid) {
+            return res.status(403).json({ error: 'Only Admin or users with Edit Paid Invoice Items permission can modify items on a paid invoice.' });
+        }
 
         if (parsedPrice < 0 || Number(detail.itemPrice || 0) < 0) {
             const maxAllowedDiscountPct = getMaxAllowedDiscountPercent(req);
@@ -2170,7 +2189,10 @@ async function removeAdjustmentItem(req, res, next) {
 
         if (!detail) return res.status(404).json({ error: 'Item not found' });
 
-        if (detail.order.isPaid) return res.status(400).json({ error: 'Cannot remove items from a paid invoice.' });
+        const canEditPaid = isAdminUser(req) || userHasPermission(req, 'finance_edit_paid_invoice_items');
+        if (detail.order.isPaid && !canEditPaid) {
+            return res.status(403).json({ error: 'Only Admin or users with Edit Paid Invoice Items permission can remove items from a paid invoice.' });
+        }
 
         const updatedOrder = await prisma.$transaction(async (tx) => {
             await tx.orderDetail.delete({ where: { id: detail.id } });
