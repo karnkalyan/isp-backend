@@ -474,41 +474,11 @@ class NepurixClient {
         console.error('[NEPURIX] Failed to check existing customers:', err.message);
       }
 
-      // 2. Call real POST /api/v1/customer endpoint (never silently fake MOCK_KEY)
-      const resolvedUsername = String(payload?.Username || payload?.UserName || payload?.username || payload?.userName || payload?.referenceId || '').trim();
-      const createBody = {
-        Name: String(payload?.Name || payload?.name || '').trim(),
-        ...(resolvedUsername ? { Username: resolvedUsername, UserName: resolvedUsername } : {}),
-        Phone: String(payload?.Phone || payload?.phone || '').trim(),
-        Mobile: String(payload?.Mobile || payload?.Phone || payload?.phone || '').trim(),
-        Email: String(payload?.Email || payload?.email || '').trim(),
-        Address: String(payload?.Address || payload?.address || '').trim(),
-        PanNo: String(payload?.PanNo || payload?.panNo || '').trim(),
-        City: String(payload?.City || payload?.city || '').trim(),
-        Province: String(payload?.Province || payload?.province || '').trim(),
-        Country: String(payload?.Country || payload?.country || 'Nepal').trim(),
-      };
-
-      const postRes = await this.#apiRequest('/api/v1/customer', 'POST', createBody);
-      const normalized = this.#normalizeResult(postRes);
-
-      if (normalized && !normalized.Error) {
-        if (typeof normalized === 'object' && (normalized.Id != null || normalized.id != null)) {
-          return normalized;
-        }
-        try {
-          const listAfter = await this.customer.list();
-          const verified = findInList(listAfter);
-          if (verified) return verified;
-        } catch (_) {}
-        return normalized;
-      }
-
+      // Nepurix does not provide a standalone POST /api/v1/customer endpoint;
+      // customers are created automatically in Nepurix when a sales invoice is pushed.
       return {
-        Error: normalized?.Error || postRes?.Error || 'Nepurix customer creation failed',
-        Status: postRes?.Status || normalized?.Status || null,
-        Data: postRes?.Data || normalized?.Data || null,
-        endpointUnsupported: postRes?.Status === 404 || postRes?.Status === 405,
+        Error: 'Customer not found in Nepurix. Nepurix creates customers automatically when a sales invoice is synced.',
+        endpointUnsupported: true,
       };
     },
     get: async (id) => {

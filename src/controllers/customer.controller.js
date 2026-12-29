@@ -7844,8 +7844,9 @@ async function reprovisionAccount(req, res, next) {
         if (billingClient.code === 'NEPURIX') {
           let realId = result?.Id ?? result?.id ?? result?.Data?.Id ?? result?.Data?.id ?? null;
 
-          // Fallback: if Nepurix does not allow standalone customer POST (404/405),
-          // sync the customer's eligible unsynced paid/credit invoice so Nepurix creates the account automatically.
+          // Nepurix creates customers automatically via Sales Invoice sync (no standalone customer POST endpoint).
+          // If not already in Nepurix, sync the customer's eligible unsynced paid/credit invoice and re-link.
+          let invoiceSyncNote = '';
           if (!realId && (result?.endpointUnsupported || result?.Error)) {
             const pendingOrder = await prisma.customerOrderManagement.findFirst({
               where: {
@@ -7861,7 +7862,7 @@ async function reprovisionAccount(req, res, next) {
                 ],
               },
               orderBy: { id: 'desc' },
-              select: { id: true },
+              select: { id: true, invoiceId: true },
             });
 
             if (pendingOrder) {
@@ -7882,15 +7883,19 @@ async function reprovisionAccount(req, res, next) {
                   result = matched;
                   realId = matched?.Id ?? matched?.id ?? null;
                 }
+              } else {
+                invoiceSyncNote = ` (Invoice #${pendingOrder.invoiceId || pendingOrder.id} sync: ${syncRes?.error || syncRes?.reason || 'failed'})`;
               }
+            } else {
+              invoiceSyncNote = ' (No eligible paid/credit invoice found — Trial/zero-amount accounts are created in Nepurix once their first paid/credit invoice is synced)';
             }
           }
 
           const apiError = result?.Error || result?.Errors || result?.error;
-          if (apiError || !realId || result?.Key === 'MOCK_KEY') {
-            const detail = apiError
-              ? (Array.isArray(apiError) ? apiError.join(', ') : String(apiError))
-              : 'Nepurix did not return a customer ID. Nepurix creates accounts via POST /api/v1/customer or when a paid/credit invoice is synced (Trial / zero-amount accounts without a paid invoice cannot be auto-created if Nepurix disables customer POST).';
+          if (!realId || result?.Key === 'MOCK_KEY') {
+            const detail = invoiceSyncNote
+              ? `Customer not found in Nepurix${invoiceSyncNote}`
+              : (apiError ? (Array.isArray(apiError) ? apiError.join(', ') : String(apiError)) : 'Customer not found in Nepurix.');
             throw new Error(detail);
           }
 
