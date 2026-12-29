@@ -293,10 +293,15 @@ class NepurixClient {
 
       const apiErr = NepurixClient.#pickApiError(res.data, res.status);
       if (res.status >= 200 && res.status < 300 && !apiErr) {
-        const isBulkItemList = method === 'GET' && (urlPath === '/api/v1/item' || urlPath.startsWith('/api/v1/item-batch'));
-        if (isBulkItemList) {
+        const isBulkList =
+          method === 'GET' &&
+          (urlPath === '/api/v1/item' ||
+            urlPath.startsWith('/api/v1/item-batch') ||
+            urlPath === '/api/v1/customer' ||
+            urlPath === '/api/v1/sales-invoices');
+        if (isBulkList) {
           const itemCount = Array.isArray(res.data?.Data) ? res.data.Data.length : (Array.isArray(res.data) ? res.data.length : 0);
-          console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Items: ${itemCount}`);
+          console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Records: ${itemCount}`);
         } else {
           const rawJson = JSON.stringify(res.data);
           const preview = rawJson.length > 2000 ? `${rawJson.slice(0, 2000)}... [truncated ${rawJson.length} chars]` : rawJson;
@@ -312,8 +317,8 @@ class NepurixClient {
             message: `Status: ${res.status}`,
             data: {
               request: { data },
-              response: isBulkItemList
-                ? { cachedSummary: true, count: Array.isArray(res.data?.Data) ? res.data.Data.length : 0 }
+              response: isBulkList
+                ? { cachedSummary: true, count: Array.isArray(res.data?.Data) ? res.data.Data.length : (Array.isArray(res.data) ? res.data.length : 0) }
                 : res.data
             }
           }
