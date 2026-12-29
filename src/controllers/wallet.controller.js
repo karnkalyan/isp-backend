@@ -583,17 +583,23 @@ async function listWalletTransactions(req, res, next) {
         fromLabel:
           isFromCompany
             ? (canSeeCompany ? 'Company Main Account' : 'Head Office')
-            : tx.fromEntityType === 'EXTERNAL'
-              ? 'External / Capital Deposit'
-              : (fromBranch?.name || `Branch #${tx.fromBranchId}`),
+            : tx.fromEntityType === 'EXTERNAL_GATEWAY'
+              ? (String(tx.paymentMethod || '').toUpperCase() === 'NEPALPAY_QR'
+                  ? 'NEPALPAY QR'
+                  : (tx.paymentMethod ? `${tx.paymentMethod} Gateway` : 'Payment Gateway'))
+              : tx.fromEntityType === 'EXTERNAL'
+                ? 'External / Capital Deposit'
+                : tx.fromEntityType === 'CUSTOMER'
+                  ? 'Customer'
+                  : (fromBranch?.name || (tx.fromBranchId ? `Branch #${tx.fromBranchId}` : (tx.paymentMethod || 'External'))),
         toEntityType: tx.toEntityType,
         toBranchId: tx.toBranchId ? Number(tx.toBranchId) : null,
         toLabel:
-          tx.toEntityType === 'COMPANY'
+          tx.toEntityType === 'COMPANY' || tx.toEntityType === 'ISP'
             ? 'Company Main Account'
             : tx.toEntityType === 'CUSTOMER'
               ? 'Customer Recharge'
-              : (toBranch?.name || `Branch #${tx.toBranchId}`),
+              : (toBranch?.name || (tx.toBranchId ? `Branch #${tx.toBranchId}` : 'Company Main Account')),
         amount: roundMoney(tx.amount),
         paymentMethod: tx.paymentMethod,
         referenceNumber: tx.referenceNumber || null,

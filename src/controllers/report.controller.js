@@ -2964,12 +2964,16 @@ async function getWalletTransactionsReport(req, res, next) {
                 const toBranch = toBId ? branchById.get(toBId) : null;
                 const fromLabel = tx.fromEntityType === 'COMPANY'
                     ? (canSeeCompany ? 'Company Main Account' : 'Head Office')
-                    : tx.fromEntityType === 'EXTERNAL'
-                        ? 'External Deposit'
-                        : tx.fromEntityType === 'CUSTOMER'
-                            ? 'Customer'
-                            : (fromBranch?.name || (fromBId ? `Branch #${fromBId}` : '-'));
-                const toLabel = tx.toEntityType === 'COMPANY'
+                    : tx.fromEntityType === 'EXTERNAL_GATEWAY'
+                        ? (String(tx.paymentMethod || '').toUpperCase() === 'NEPALPAY_QR'
+                            ? 'NEPALPAY QR'
+                            : (tx.paymentMethod ? `${tx.paymentMethod} Gateway` : 'Payment Gateway'))
+                        : tx.fromEntityType === 'EXTERNAL'
+                            ? 'External Deposit'
+                            : tx.fromEntityType === 'CUSTOMER'
+                                ? 'Customer'
+                                : (fromBranch?.name || (fromBId ? `Branch #${fromBId}` : (tx.paymentMethod || '-')));
+                const toLabel = (tx.toEntityType === 'COMPANY' || tx.toEntityType === 'ISP')
                     ? 'Company Main Account'
                     : tx.toEntityType === 'CUSTOMER'
                         ? 'Customer'
