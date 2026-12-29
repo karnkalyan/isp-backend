@@ -17,6 +17,7 @@ const LICENSE_GENERATOR_SECRET = process.env.LICENSE_GENERATOR_SECRET || process
 const GENERATOR_ACCESS_COOKIE = 'license_generator_access';
 
 function isSystemAdmin(req) {
+  if (req.user?.isPlatformSuperAdmin) return true;
   const role = String(req.user?.role || '').toLowerCase();
   return role === 'administrator' || role === 'admin';
 }
@@ -30,6 +31,8 @@ module.exports = (prisma) => {
   }
 
   function hasGeneratorAccess(req) {
+    // Platform Super Admin ("Software Team") bypasses the separate access secret prompt
+    if (req.user?.isPlatformSuperAdmin) return true;
     const token = req.cookies?.[GENERATOR_ACCESS_COOKIE];
     if (!token || !ACCESS_SECRET) return false;
     try {
