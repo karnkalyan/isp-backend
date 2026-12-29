@@ -253,6 +253,89 @@ async function buildCatalogItems(prisma, ispId, sourceBranchId = null, accountin
     return Array.from(catalogMap.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
+async function buildAvailableBatches(prisma, ispId, sourceBranchId = null) {
+    const batches = await prisma.inventoryItemBatch.findMany({
+        where: {
+            ispId: Number(ispId),
+            customerId: null,
+            NOT: { status: 'ASSIGNED_TO_CUSTOMER' },
+            stockQty: { gt: 0 },
+            ...(sourceBranchId ? { branchId: Number(sourceBranchId) } : { branchId: null })
+        },
+        select: {
+            accountingBatchId: true,
+            accountingItemId: true,
+            inventoryItemId: true,
+            itemName: true,
+            batchNo: true,
+            serialNumber: true,
+            ponSerialNumber: true,
+            stockQty: true,
+            status: true,
+            branchId: true
+        },
+        orderBy: [{ itemName: 'asc' }, { accountingBatchId: 'asc' }],
+        take: 5000
+    });
+
+    if (!batches.length) return [];
+
+    const invIds = [...new Set(batches.map((b) => b.inventoryItemId).filter(Boolean).map(Number))];
+    const accItemIds = [...new Set(batches.map((b) => b.accountingItemId).filter(Boolean).map(String))];
+
+    const parents = await prisma.inventoryItem.findMany({
+        where: {
+            ispId: Number(ispId),
+            OR: [
+                ...(invIds.length ? [{ id: { in: invIds } }] : []),
+                ...(accItemIds.length ? [{ accountingItemId: { in: accItemIds } }] : [])
+            ]
+        },
+        select: {
+            id: true,
+            name: true,
+            type: true,
+            itemGroup: true,
+            itemCode: true,
+            accountingItemId: true,
+            unit: true,
+            unitSymbol: true,
+            salesRate: true,
+            purchaseRate: true
+        }
+    });
+
+    const parentById = new Map(parents.map((p) => [p.id, p]));
+    const parentByAccId = new Map();
+    for (const p of parents) {
+        if (p.accountingItemId && !parentByAccId.has(String(p.accountingItemId))) {
+            parentByAccId.set(String(p.accountingItemId), p);
+        }
+    }
+
+    return batches.map((b) => {
+        const parent =
+            (b.inventoryItemId ? parentById.get(Number(b.inventoryItemId)) : null) ||
+            (b.accountingItemId ? parentByAccId.get(String(b.accountingItemId)) : null) ||
+            null;
+        return {
+            accountingBatchId: b.accountingBatchId,
+            batchNo: b.batchNo || String(b.accountingBatchId),
+            serialNumber: b.serialNumber || null,
+            ponSerialNumber: b.ponSerialNumber || null,
+            stockQty: Number(b.stockQty ?? 0),
+            inventoryItemId: parent?.id || b.inventoryItemId || null,
+            accountingItemId: b.accountingItemId ? String(b.accountingItemId) : null,
+            itemName: parent?.name || b.itemName || `Item #${b.accountingItemId}`,
+            itemCode: parent?.itemCode || null,
+            itemGroup: parent?.itemGroup || parent?.type || 'Inventory',
+            unit: parent?.unit || 'Pieces',
+            unitSymbol: parent?.unitSymbol || parent?.unit || 'Pcs',
+            unitPrice: Number(parent?.salesRate ?? parent?.purchaseRate ?? 0)
+        };
+    });
+}
+
 async function getStockFlowContext(req, res, next) {
     try {
         await ensureFinanceSchemaOnce(req.prisma);
@@ -264,10 +347,11 @@ async function getStockFlowContext(req, res, next) {
             : null;
 
         const accountingOnly = await isCatalogAccountingOnly(req.prisma, req.ispId);
-        const [nextRequisitionNo, nextIssueNo, catalogItems, staffUsers] = await Promise.all([
+        const [nextRequisitionNo, nextIssueNo, catalogItems, availableBatches, staffUsers] = await Promise.all([
             generateNextDocNo(req.prisma, req.ispId, 'stock_requisitions', 'requisitionNo', 'SR', fiscalYear),
             generateNextDocNo(req.prisma, req.ispId, 'stock_issues', 'issueNo', 'STKISU', fiscalYear),
             buildCatalogItems(req.prisma, req.ispId, sourceBranchId, accountingOnly),
+            buildAvailableBatches(req.prisma, req.ispId, sourceBranchId).catch(() => []),
             req.prisma.user.findMany({
                 where: {
                     ispId: Number(req.ispId),
@@ -307,6 +391,7 @@ async function getStockFlowContext(req, res, next) {
             companyInfo: isp,
             branches,
             catalogItems,
+            availableBatches,
             users: staffUsers,
             inventoryCatalogAccountingOnly: accountingOnly
         });
