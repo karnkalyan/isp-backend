@@ -2820,17 +2820,29 @@ async function provisionCustomer(req, res, next) {
                 for (const billingClient of clientsToProvision) {
                   try {
                     const resData = await billingClient.client.customer.create(data);
+                    const realAccId = resData?.Id ?? resData?.id ?? resData?.Data?.Id ?? resData?.Data?.id;
+                    if (resData?.Error && !resData?.endpointUnsupported) {
+                      throw new Error(String(resData.Error));
+                    }
+                    if (realAccId != null && String(realAccId).trim()) {
+                      await prisma.customer.update({
+                        where: { id: customerId },
+                        data: { accountingCustomerId: String(realAccId).trim() },
+                      }).catch(() => {});
+                    }
                     const sId = await getServiceIdByCode(billingClient.code);
-                    await prisma.customerSubscribedService.upsert({
-                      where: { customerId_serviceId: { customerId, serviceId: sId } },
-                      update: { status: 'active', serviceData: resData },
-                      create: {
-                        customerId,
-                        serviceId: sId,
-                        status: 'active',
-                        serviceData: resData,
-                      },
-                    });
+                    if (sId && !resData?.endpointUnsupported) {
+                      await prisma.customerSubscribedService.upsert({
+                        where: { customerId_serviceId: { customerId, serviceId: sId } },
+                        update: { status: 'active', serviceData: resData },
+                        create: {
+                          customerId,
+                          serviceId: sId,
+                          status: 'active',
+                          serviceData: resData,
+                        },
+                      });
+                    }
                     results.push({ service: billingClient.code, success: true, data: resData });
                   } catch (err) {
                     console.error(`${billingClient.code} provisioning error:`, err);
@@ -7697,12 +7709,28 @@ async function reprovisionAccount(req, res, next) {
   try {
     const customer = await prisma.customer.findFirst({
       where: { id: customerId, isDeleted: false, ispId: req.ispId },
-      include: { lead: true }
+      include: {
+        lead: true,
+        connectionUsers: {
+          where: { isDeleted: false },
+          orderBy: { id: 'asc' },
+          take: 1,
+          select: { username: true },
+        },
+      },
     });
 
     if (!customer) return res.status(404).json({ error: 'Customer not found' });
 
-    const name = `${customer.lead?.firstName || customer.firstName || ''} ${customer.lead?.lastName || customer.lastName || ''}`.trim() || `Customer ${customer.id}`;
+    const combinedFirst = [customer.lead?.firstName || customer.firstName, customer.lead?.middleName]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+      .join(' ');
+    const name = [combinedFirst, String(customer.lead?.lastName || customer.lastName || '').trim()]
+      .filter(Boolean)
+      .join(' ')
+      .trim() || `Customer ${customer.id}`;
+    const radiusUsername = String(customer.connectionUsers?.[0]?.username || customer.customerUniqueId || '').trim();
     const addressParts = [
       customer.lead?.street || customer.street || customer.address,
       customer.lead?.city || customer.city,
@@ -7713,8 +7741,10 @@ async function reprovisionAccount(req, res, next) {
     // Base customer data (provider-neutral)
     const baseData = {
       name: name,
-      referenceId: customer.customerUniqueId || `cust_${customer.id}`,
-      panNo: customer.panNumber || customer.lead?.panNumber || '',
+      username: radiusUsername,
+      referenceId: customer.customerUniqueId || radiusUsername || `cust_${customer.id}`,
+      accountingCustomerId: customer.accountingCustomerId || null,
+      panNo: customer.panNumber || customer.panNo || customer.lead?.panNumber || '',
       address: addressParts.join(', ') || customer.lead?.address || customer.address || '',
       city: customer.lead?.city || customer.city || '',
       province: customer.lead?.province || customer.state || '',
@@ -7732,7 +7762,7 @@ async function reprovisionAccount(req, res, next) {
       notes: `Reprovisioned from customer profile. Customer ID: ${customer.id}`,
     };
 
-    // TSHUL uses PascalCase keys, NEPURIX uses camelCase keys
+    // TSHUL uses PascalCase keys, NEPURIX uses camelCase/PascalCase keys with Username
     const buildProviderPayload = (code, data) => {
       if (code === 'TSHUL') {
         return {
@@ -7756,9 +7786,14 @@ async function reprovisionAccount(req, res, next) {
           Notes: data.notes,
         };
       }
-      // NEPURIX uses camelCase
       return {
         name: data.name,
+        Name: data.name,
+        username: data.username,
+        Username: data.username,
+        UserName: data.username,
+        referenceId: data.referenceId,
+        accountingCustomerId: data.accountingCustomerId,
         panNo: data.panNo,
         address: data.address,
         city: data.city,
@@ -7795,15 +7830,105 @@ async function reprovisionAccount(req, res, next) {
       return ispService?.service?.id;
     };
 
+    const { syncOrderToAccounting } = require('../services/accountingInvoice.service');
     const results = [];
+    let linkedAccountingCustomer = null;
+    let linkedAccountingCustomerId = null;
+
     for (const billingClient of activeBillingClients) {
       try {
         const providerPayload = buildProviderPayload(billingClient.code, baseData);
         const payload = { ...providerPayload, ...requestPayload };
-        const result = await billingClient.client.customer.create(payload);
-        const apiError = result?.Error || result?.Errors || result?.error;
-        if (apiError) {
-          throw new Error(Array.isArray(apiError) ? apiError.join(', ') : String(apiError));
+        let result = await billingClient.client.customer.create(payload);
+
+        if (billingClient.code === 'NEPURIX') {
+          let realId = result?.Id ?? result?.id ?? result?.Data?.Id ?? result?.Data?.id ?? null;
+
+          // Fallback: if Nepurix does not allow standalone customer POST (404/405),
+          // sync the customer's eligible unsynced paid/credit invoice so Nepurix creates the account automatically.
+          if (!realId && (result?.endpointUnsupported || result?.Error)) {
+            const pendingOrder = await prisma.customerOrderManagement.findFirst({
+              where: {
+                customerId,
+                isDeleted: false,
+                isActive: true,
+                accountingInvoiceId: null,
+                totalAmount: { gt: 0 },
+                items: { none: { referenceId: 'CANCELLED' } },
+                AND: [
+                  { OR: [{ paymentId: null }, { NOT: { paymentId: { contains: 'CANCEL' } } }] },
+                  { OR: [{ isPaid: true }, { paymentId: { contains: 'CREDIT' } }] },
+                ],
+              },
+              orderBy: { id: 'desc' },
+              select: { id: true },
+            });
+
+            if (pendingOrder) {
+              const syncRes = await syncOrderToAccounting(prisma, req.ispId, pendingOrder.id).catch((e) => ({ error: e.message }));
+              if (syncRes?.id) {
+                const listAfter = await billingClient.client.customer.list().catch(() => []);
+                const norm = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+                const targetU = norm(radiusUsername);
+                const targetUid = norm(customer.customerUniqueId);
+                const targetN = norm(name);
+                const matched = Array.isArray(listAfter)
+                  ? listAfter.find((c) => {
+                      const u = norm(c?.Username ?? c?.UserName ?? c?.username ?? c?.ReferenceId);
+                      return (targetU && u === targetU) || (targetUid && u === targetUid) || (targetN && norm(c?.Name ?? c?.name) === targetN);
+                    })
+                  : null;
+                if (matched) {
+                  result = matched;
+                  realId = matched?.Id ?? matched?.id ?? null;
+                }
+              }
+            }
+          }
+
+          const apiError = result?.Error || result?.Errors || result?.error;
+          if (apiError || !realId || result?.Key === 'MOCK_KEY') {
+            const detail = apiError
+              ? (Array.isArray(apiError) ? apiError.join(', ') : String(apiError))
+              : 'Nepurix did not return a customer ID. Nepurix creates accounts via POST /api/v1/customer or when a paid/credit invoice is synced (Trial / zero-amount accounts without a paid invoice cannot be auto-created if Nepurix disables customer POST).';
+            throw new Error(detail);
+          }
+
+          // Ensure Nepurix Username matches our RADIUS username / customerUniqueId
+          const remoteUname = String(result?.Username ?? result?.UserName ?? result?.username ?? '').trim();
+          if (radiusUsername && remoteUname.toLowerCase() !== radiusUsername.toLowerCase() && typeof billingClient.client.customer.update === 'function') {
+            try {
+              await billingClient.client.customer.update(
+                { username: remoteUname || radiusUsername, id: String(realId) },
+                { Username: radiusUsername, Name: name },
+                'POST'
+              );
+              result = { ...result, Username: radiusUsername, Name: name };
+            } catch (updErr) {
+              console.warn(`[NEPURIX] Non-fatal username sync warning for customer #${customerId}:`, updErr.message);
+            }
+          }
+
+          linkedAccountingCustomerId = String(realId).trim();
+          linkedAccountingCustomer = result;
+          await prisma.customer.update({
+            where: { id: customerId },
+            data: { accountingCustomerId: linkedAccountingCustomerId },
+          });
+        } else {
+          const apiError = result?.Error || result?.Errors || result?.error;
+          if (apiError) {
+            throw new Error(Array.isArray(apiError) ? apiError.join(', ') : String(apiError));
+          }
+          const realId = result?.Id ?? result?.id ?? result?.ReferenceId ?? result?.Data?.Id ?? null;
+          if (realId != null && String(realId).trim()) {
+            linkedAccountingCustomerId = String(realId).trim();
+            linkedAccountingCustomer = result;
+            await prisma.customer.update({
+              where: { id: customerId },
+              data: { accountingCustomerId: linkedAccountingCustomerId },
+            }).catch(() => {});
+          }
         }
 
         const serviceId = await getServiceIdByCode(billingClient.code);
@@ -7815,7 +7940,7 @@ async function reprovisionAccount(req, res, next) {
           });
         }
 
-        results.push({ service: billingClient.code, success: true, data: result });
+        results.push({ service: billingClient.code, success: true, accountingCustomerId: linkedAccountingCustomerId, data: result });
       } catch (err) {
         console.error(`${billingClient.code} account reprovision error:`, err);
         results.push({ service: billingClient.code, success: false, message: err.message });
@@ -7823,10 +7948,16 @@ async function reprovisionAccount(req, res, next) {
     }
 
     const failed = results.filter((result) => !result.success);
+    const firstErr = failed[0]?.message || null;
     return res.status(failed.length === results.length ? 502 : 200).json({
       success: failed.length === 0,
       partialSuccess: failed.length > 0 && failed.length < results.length,
-      message: failed.length === 0 ? 'Account reprovisioned successfully' : 'Account reprovision completed with errors',
+      message: failed.length === 0
+        ? `Account provisioned and linked${linkedAccountingCustomerId ? ` (ID: ${linkedAccountingCustomerId})` : ''}`
+        : (firstErr || 'Account reprovision completed with errors'),
+      error: failed.length === results.length ? (firstErr || 'Account reprovisioning failed') : undefined,
+      accountingCustomerId: linkedAccountingCustomerId,
+      accountingCustomer: linkedAccountingCustomer,
       services: results,
     });
   } catch (error) {

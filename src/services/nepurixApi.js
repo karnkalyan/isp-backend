@@ -430,20 +430,86 @@ class NepurixClient {
       return this.#normalizeResult(res, []);
     },
     create: async (payload) => {
+      const norm = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const normPhone = (v) => {
+        const d = String(v || '').replace(/\D/g, '');
+        return d.length >= 7 ? d.slice(-10) : d;
+      };
+      const targetName = norm(payload?.name || payload?.Name);
+      const targetUser = norm(payload?.username || payload?.Username || payload?.UserName || payload?.userName);
+      const targetRef = norm(payload?.referenceId || payload?.ReferenceId);
+      const targetPhone = normPhone(payload?.phone || payload?.Phone || payload?.mobile || payload?.Mobile);
+      const targetId = payload?.accountingCustomerId ? String(payload.accountingCustomerId).trim() : '';
+
+      const findInList = (list) => {
+        if (!Array.isArray(list) || !list.length) return null;
+        if (targetId) {
+          const hit = list.find(c => String(c?.Id ?? c?.id ?? '').trim() === targetId);
+          if (hit) return hit;
+        }
+        if (targetUser || targetRef) {
+          const hit = list.find(c => {
+            const u = norm(c?.Username ?? c?.UserName ?? c?.username ?? c?.ReferenceId ?? c?.referenceId);
+            return u && ((targetUser && u === targetUser) || (targetRef && u === targetRef));
+          });
+          if (hit) return hit;
+        }
+        if (targetPhone) {
+          const hit = list.find(c => normPhone(c?.Phone ?? c?.phone ?? c?.Mobile ?? c?.mobile) === targetPhone);
+          if (hit) return hit;
+        }
+        if (targetName) {
+          const hit = list.find(c => norm(c?.Name ?? c?.name) === targetName);
+          if (hit) return hit;
+        }
+        return null;
+      };
+
+      // 1. Check if customer already exists in Nepurix (match by ID, username, referenceId, phone, or full name)
       try {
         const list = await this.customer.list();
-        const nameToMatch = (payload.name || payload.Name || '').toLowerCase().trim();
-        const existing = Array.isArray(list)
-          ? list.find(c => (c.Name || c.name || '').toLowerCase().trim() === nameToMatch)
-          : null;
-        if (existing) return existing;
+        const existing = findInList(list);
+        if (existing) return { ...existing, _matchedExisting: true };
       } catch (err) {
         console.error('[NEPURIX] Failed to check existing customers:', err.message);
       }
 
-      // Since Nepurix creates customers automatically on invoice creation,
-      // and has no customer POST endpoint, we return a mock success object.
-      return { Name: payload.name || payload.Name || 'Created Customer', Key: 'MOCK_KEY' };
+      // 2. Call real POST /api/v1/customer endpoint (never silently fake MOCK_KEY)
+      const resolvedUsername = String(payload?.Username || payload?.UserName || payload?.username || payload?.userName || payload?.referenceId || '').trim();
+      const createBody = {
+        Name: String(payload?.Name || payload?.name || '').trim(),
+        ...(resolvedUsername ? { Username: resolvedUsername, UserName: resolvedUsername } : {}),
+        Phone: String(payload?.Phone || payload?.phone || '').trim(),
+        Mobile: String(payload?.Mobile || payload?.Phone || payload?.phone || '').trim(),
+        Email: String(payload?.Email || payload?.email || '').trim(),
+        Address: String(payload?.Address || payload?.address || '').trim(),
+        PanNo: String(payload?.PanNo || payload?.panNo || '').trim(),
+        City: String(payload?.City || payload?.city || '').trim(),
+        Province: String(payload?.Province || payload?.province || '').trim(),
+        Country: String(payload?.Country || payload?.country || 'Nepal').trim(),
+      };
+
+      const postRes = await this.#apiRequest('/api/v1/customer', 'POST', createBody);
+      const normalized = this.#normalizeResult(postRes);
+
+      if (normalized && !normalized.Error) {
+        if (typeof normalized === 'object' && (normalized.Id != null || normalized.id != null)) {
+          return normalized;
+        }
+        try {
+          const listAfter = await this.customer.list();
+          const verified = findInList(listAfter);
+          if (verified) return verified;
+        } catch (_) {}
+        return normalized;
+      }
+
+      return {
+        Error: normalized?.Error || postRes?.Error || 'Nepurix customer creation failed',
+        Status: postRes?.Status || normalized?.Status || null,
+        Data: postRes?.Data || normalized?.Data || null,
+        endpointUnsupported: postRes?.Status === 404 || postRes?.Status === 405,
+      };
     },
     get: async (id) => {
       const res = await this.#apiRequest(`/api/v1/customer?id=${id}`, 'GET');
