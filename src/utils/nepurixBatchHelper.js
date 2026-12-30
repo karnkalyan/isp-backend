@@ -160,17 +160,219 @@ async function recalculateInventoryItemQtyFromBatches(prisma, ispId, inventoryIt
   if (inventoryItemId) {
     const intTotal = Math.max(1, Math.round(summary.totalQty));
     const intAvail = Math.max(0, Math.round(summary.remainingQty));
+    const masterCleanup = batches.length > 1
+      ? {
+          status: 'IN_STOCK',
+          branchId: null,
+          userId: null,
+          customerId: null,
+          assignedRoleId: null,
+          serialNumber: null,
+          macAddress: null,
+          ponSerialNumber: null
+        }
+      : {
+          ...(intAvail > 0 ? { status: 'IN_STOCK', customerId: null } : {})
+        };
     await prisma.inventoryItem.update({
       where: { id: Number(inventoryItemId) },
       data: {
         qty: intTotal,
         availableQty: intAvail,
+        ...masterCleanup,
         updatedAt: new Date()
       }
     }).catch(() => {});
   }
 
   return summary;
+}
+
+function normalizeMacCompact(value) {
+  if (!value) return '';
+  return String(value).replace(/[^a-fA-F0-9]/g, '').toUpperCase();
+}
+
+function formatMacDotted(value) {
+  const hex = normalizeMacCompact(value).toLowerCase();
+  if (hex.length !== 12) return null;
+  return hex.match(/.{1,4}/g)?.join('.') || null;
+}
+
+function isCustomerPortalUser(user) {
+  if (!user) return true;
+  if (user.customerId !== null && user.customerId !== undefined) return true;
+  const roleName = String(typeof user.role === 'string' ? user.role : user.role?.name || '').trim().toLowerCase();
+  return roleName === 'customer';
+}
+
+async function validateStaffReceiver(prisma, ispId, receivedByUserId) {
+  const numericId = Number(receivedByUserId);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    const err = new Error('Please select the staff user who physically received this device.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const user = await prisma.user.findFirst({
+    where: { id: numericId, ispId: Number(ispId), isDeleted: false },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      branchId: true,
+      customerId: true,
+      role: { select: { name: true } }
+    }
+  });
+
+  if (!user || isCustomerPortalUser(user)) {
+    const err = new Error('Selected receiving user must be an active staff member (not a customer).');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  return {
+    id: user.id,
+    name: user.name || user.email || `User #${user.id}`,
+    email: user.email || null,
+    branchId: user.branchId ? Number(user.branchId) : null,
+    roleName: user.role?.name || null
+  };
+}
+
+function canGlobalReturnOrReassignBatch(req) {
+  if (req.user?.isPlatformSuperAdmin) return true;
+  const roleLower = String(
+    typeof req.user?.role === 'string' ? req.user.role : req.user?.role?.name || ''
+  ).trim().toLowerCase();
+  const isBranchScoped = Boolean(req.user?.branchId && !req.user?.isPlatformSuperAdmin && !roleLower.includes('global') && !['administrator', 'admin', 'isp_admin', 'isp admin', 'super_admin', 'super admin', 'superadmin'].includes(roleLower));
+  if (!isBranchScoped && (
+    ['administrator', 'admin', 'isp_admin', 'isp admin', 'super_admin', 'super admin', 'superadmin'].includes(roleLower) ||
+    roleLower.startsWith('global') ||
+    roleLower.includes('support')
+  )) {
+    return true;
+  }
+  const perms = Array.isArray(req.user?.permissions) ? req.user.permissions : [];
+  return perms.includes('inventory_return_to_stock') || perms.includes('inventory_manage');
+}
+
+async function getItemBatchCount(prisma, ispId, item) {
+  if (!item) return 0;
+  const orConds = [{ inventoryItemId: Number(item.id) }];
+  if (item.accountingItemId) orConds.push({ accountingItemId: String(item.accountingItemId) });
+  return prisma.inventoryItemBatch.count({
+    where: { ispId: Number(ispId), OR: orConds }
+  }).catch(() => 0);
+}
+
+async function findMatchingBatchForDevice(prisma, ispId, device, customerId = null) {
+  if (!device) return null;
+  const numericIspId = Number(ispId);
+  const numericCustomerId = customerId ? Number(customerId) : null;
+
+  // 1. Direct accountingBatchId match
+  if (device.accountingBatchId && Number(device.accountingBatchId) > 0) {
+    const byAccBatch = await prisma.inventoryItemBatch.findFirst({
+      where: {
+        ispId: numericIspId,
+        accountingBatchId: Number(device.accountingBatchId)
+      }
+    }).catch(() => null);
+    if (byAccBatch) return byAccBatch;
+  }
+
+  // 2. Match by serial / PON serial / MAC (both compact & dotted)
+  const serialCandidates = [...new Set([device.serialNumber, device.ponSerial].filter(Boolean).map(s => String(s).trim()).filter(Boolean))];
+  const compactMac = normalizeMacCompact(device.macAddress);
+  const dottedMac = formatMacDotted(device.macAddress);
+  const batchNoCandidates = [...new Set([
+    device.macAddress ? String(device.macAddress).trim() : null,
+    compactMac || null,
+    compactMac ? compactMac.toLowerCase() : null,
+    dottedMac,
+    dottedMac ? dottedMac.toUpperCase() : null
+  ].filter(Boolean))];
+
+  const identifierOr = [
+    ...batchNoCandidates.map(bn => ({ batchNo: bn })),
+    ...serialCandidates.flatMap(sn => [{ serialNumber: sn }, { ponSerialNumber: sn }])
+  ];
+
+  if (numericCustomerId && identifierOr.length > 0) {
+    const exactForCust = await prisma.inventoryItemBatch.findFirst({
+      where: {
+        ispId: numericIspId,
+        customerId: numericCustomerId,
+        OR: identifierOr
+      }
+    }).catch(() => null);
+    if (exactForCust) return exactForCust;
+  }
+
+  if (identifierOr.length > 0) {
+    const byIdentifier = await prisma.inventoryItemBatch.findFirst({
+      where: {
+        ispId: numericIspId,
+        ...(device.inventoryItemId ? { inventoryItemId: Number(device.inventoryItemId) } : {}),
+        OR: identifierOr
+      }
+    }).catch(() => null);
+    if (byIdentifier) return byIdentifier;
+
+    const anyByIdentifier = await prisma.inventoryItemBatch.findFirst({
+      where: {
+        ispId: numericIspId,
+        OR: identifierOr
+      }
+    }).catch(() => null);
+    if (anyByIdentifier) return anyByIdentifier;
+  }
+
+  if (numericCustomerId && device.inventoryItemId) {
+    const byCustAndItem = await prisma.inventoryItemBatch.findFirst({
+      where: {
+        ispId: numericIspId,
+        customerId: numericCustomerId,
+        inventoryItemId: Number(device.inventoryItemId)
+      }
+    }).catch(() => null);
+    if (byCustAndItem) return byCustAndItem;
+  }
+
+  return null;
+}
+
+function buildCustodyReturnNote({
+  actionLabel = 'Device Returned',
+  actorName,
+  actorId,
+  receiverName,
+  receiverId,
+  customerUniqueId,
+  batchNo,
+  accountingBatchId,
+  serialNumber,
+  destinationLabel,
+  extraNote
+}) {
+  const parts = [actionLabel];
+  if (customerUniqueId) parts.push(`From Customer: ${customerUniqueId}`);
+  if (batchNo || accountingBatchId) {
+    parts.push(`Batch: ${batchNo || `#${accountingBatchId}`}${accountingBatchId ? ` (#${accountingBatchId})` : ''}`);
+  } else if (serialNumber) {
+    parts.push(`S/N: ${serialNumber}`);
+  }
+  if (actorName || actorId) {
+    parts.push(`Return Initiated By: ${actorName || `User #${actorId}`}${actorId ? ` (#${actorId})` : ''}`);
+  }
+  if (receiverName || receiverId) {
+    parts.push(`Device Received By: ${receiverName || `User #${receiverId}`}${receiverId ? ` (#${receiverId})` : ''}`);
+  }
+  if (destinationLabel) parts.push(`Destination: ${destinationLabel}`);
+  if (extraNote && String(extraNote).trim()) parts.push(`Note: ${String(extraNote).trim()}`);
+  return parts.join(' | ');
 }
 
 async function syncBatchesForAccountingItem(prisma, ispId, { accountingItemId, inventoryItemId = null, itemName = null, client = null, providerCode = 'NEPURIX' }) {
@@ -306,5 +508,13 @@ module.exports = {
   isBatchUsed,
   computeBatchQtySummary,
   recalculateInventoryItemQtyFromBatches,
-  syncBatchesForAccountingItem
+  syncBatchesForAccountingItem,
+  normalizeMacCompact,
+  formatMacDotted,
+  isCustomerPortalUser,
+  validateStaffReceiver,
+  canGlobalReturnOrReassignBatch,
+  getItemBatchCount,
+  findMatchingBatchForDevice,
+  buildCustodyReturnNote
 };

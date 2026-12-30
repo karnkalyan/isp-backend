@@ -1439,6 +1439,17 @@ async function createCustomer(req, res, next) {
             }
 
             let inventoryItem = null;
+            const selectedBatchId = device.accountingBatchId ? Number(device.accountingBatchId) : null;
+            let matchedBatch = null;
+            if (selectedBatchId && Number.isInteger(selectedBatchId) && selectedBatchId > 0) {
+              matchedBatch = await tx.inventoryItemBatch.findFirst({
+                where: { ispId: req.ispId, accountingBatchId: selectedBatchId }
+              }).catch(() => null);
+              if (matchedBatch && matchedBatch.customerId && matchedBatch.customerId !== createdCustomer.id) {
+                throw Object.assign(new Error(`Selected batch #${selectedBatchId} (${matchedBatch.batchNo || matchedBatch.serialNumber || ''}) is already assigned to another customer.`), { statusCode: 400 });
+              }
+            }
+
             if (device.inventoryItemId) {
               const candidateItem = await tx.InventoryItem.findFirst({
                 where: { id: Number(device.inventoryItemId), ispId: req.ispId }
@@ -1446,20 +1457,21 @@ async function createCustomer(req, res, next) {
               if (!candidateItem) {
                 throw Object.assign(new Error('Selected inventory device was not found.'), { statusCode: 400 });
               }
-              if (candidateItem.customerId && candidateItem.customerId !== createdCustomer.id) {
+              if (!matchedBatch && candidateItem.customerId && candidateItem.customerId !== createdCustomer.id) {
                 throw Object.assign(new Error('Selected inventory device is already assigned to another customer.'), { statusCode: 400 });
               }
 
+              const ownershipTarget = matchedBatch || candidateItem;
               if (resellerCtx.isReseller && resellerCtx.resellerRootBranchId) {
                 const resellerBranchIds = await getAllSubBranchIds(tx, resellerCtx.resellerRootBranchId);
-                if (!candidateItem.branchId || !resellerBranchIds.includes(Number(candidateItem.branchId))) {
+                if (!ownershipTarget.branchId || !resellerBranchIds.includes(Number(ownershipTarget.branchId))) {
                   throw Object.assign(new Error('Reseller branches can only assign devices from their own reseller inventory.'), { statusCode: 403 });
                 }
               } else {
                 const reqBranchFilter = await getBranchFilter(req);
                 if (reqBranchFilter) {
                   // Branch-scoped / non-global user: must be assigned to this user
-                  if (!(candidateItem.status === 'ASSIGNED_TO_USER' && Number(candidateItem.userId) === Number(req.user.id)) && candidateItem.customerId !== createdCustomer.id) {
+                  if (!(ownershipTarget.status === 'ASSIGNED_TO_USER' && Number(ownershipTarget.userId) === Number(req.user.id)) && ownershipTarget.customerId !== createdCustomer.id) {
                     throw Object.assign(new Error('You can only assign devices currently assigned to your user.'), { statusCode: 403 });
                   }
                 }
@@ -1481,54 +1493,33 @@ async function createCustomer(req, res, next) {
               }
             }
 
-            // If a specific Accounting batch was selected, mark it assigned to this customer
-            const selectedBatchId = device.accountingBatchId ? Number(device.accountingBatchId) : null;
-            let matchedBatch = null;
-            if (selectedBatchId && Number.isInteger(selectedBatchId) && selectedBatchId > 0) {
-              matchedBatch = await tx.inventoryItemBatch.findFirst({
-                where: { ispId: req.ispId, accountingBatchId: selectedBatchId }
-              }).catch(() => null);
-              if (matchedBatch) {
-                if (matchedBatch.customerId && matchedBatch.customerId !== createdCustomer.id) {
-                  throw Object.assign(new Error(`Selected batch #${selectedBatchId} (${matchedBatch.batchNo || matchedBatch.serialNumber || ''}) is already assigned to another customer.`), { statusCode: 400 });
+            if (matchedBatch) {
+              await tx.inventoryItemBatch.update({
+                where: { id: matchedBatch.id },
+                data: {
+                  customerId: createdCustomer.id,
+                  userId: null,
+                  status: 'ASSIGNED_TO_CUSTOMER',
+                  stockQty: Math.max(0, Number(matchedBatch.stockQty || 1) - 1)
                 }
-                await tx.inventoryItemBatch.update({
-                  where: { id: matchedBatch.id },
-                  data: {
-                    customerId: createdCustomer.id,
-                    status: 'ASSIGNED_TO_CUSTOMER',
-                    stockQty: Math.max(0, Number(matchedBatch.stockQty || 1) - 1)
-                  }
-                }).catch(() => {});
-              }
+              }).catch(() => {});
             }
 
             if (inventoryItem) {
               const reqQty = Math.max(1, Math.round(deviceQty));
               const currentAvail = Number(inventoryItem.availableQty ?? inventoryItem.qty ?? 1);
               let assignedInvId = inventoryItem.id;
+              const { recalculateInventoryItemQtyFromBatches, getItemBatchCount } = require('../utils/nepurixBatchHelper');
+              const itemBatchCount = matchedBatch ? 1 : await getItemBatchCount(tx, req.ispId, inventoryItem);
 
-              if (matchedBatch) {
-                // Batch-tracked item: recalculate master item qty/availableQty from batches instead of locking entire item
-                const { recalculateInventoryItemQtyFromBatches } = require('../utils/nepurixBatchHelper');
-                const batchSummary = await recalculateInventoryItemQtyFromBatches(
+              if (matchedBatch || itemBatchCount > 0) {
+                // Batch-tracked parent item: NEVER overwrite parent status/branch/SN/MAC; only recalculate qty from batches
+                await recalculateInventoryItemQtyFromBatches(
                   tx,
                   req.ispId,
                   inventoryItem.id,
-                  inventoryItem.accountingItemId || matchedBatch.accountingItemId
+                  inventoryItem.accountingItemId || matchedBatch?.accountingItemId
                 );
-                if (batchSummary && batchSummary.remainingQty <= 0 && batchSummary.batchCount <= 1) {
-                  await tx.InventoryItem.update({
-                    where: { id: inventoryItem.id },
-                    data: {
-                      status: 'ASSIGNED_TO_CUSTOMER',
-                      customerId: createdCustomer.id,
-                      userId: null,
-                      availableQty: 0,
-                      updatedAt: new Date(),
-                    },
-                  });
-                }
               } else if ((isDropWire || inventoryItem.type === 'DROPWIRE' || currentAvail > 1) && currentAvail > reqQty) {
                 await tx.InventoryItem.update({
                   where: { id: inventoryItem.id },
@@ -1587,12 +1578,12 @@ async function createCustomer(req, res, next) {
               await tx.InventoryLog.create({
                 data: {
                   inventoryItemId: assignedInvId,
-                  fromStatus: inventoryItem.status,
+                  fromStatus: matchedBatch?.status || inventoryItem.status,
                   toStatus: 'ASSIGNED_TO_CUSTOMER',
                   entityType: 'CUSTOMER',
                   toEntityId: createdCustomer.id,
                   actionByUserId: req.user.id,
-                  note: `Assigned ${reqQty > 1 ? `(${reqQty} ${inventoryItem.unit || 'units'}) ` : ''}to customer ${createdCustomer.customerUniqueId}`,
+                  note: `Assigned ${reqQty > 1 ? `(${reqQty} ${inventoryItem.unit || 'units'}) ` : ''}to customer ${createdCustomer.customerUniqueId}${matchedBatch ? ` | Batch: ${matchedBatch.batchNo || `#${matchedBatch.accountingBatchId}`} (#${matchedBatch.accountingBatchId})` : ''}`,
                 },
               });
             }
@@ -5148,7 +5139,7 @@ async function deleteCustomer(req, res, next) {
     }
 
     await req.prisma.$transaction(async (tx) => {
-      // 1. Automatically release assigned inventory items
+      // 1. Automatically release assigned inventory items & batches
       for (const item of assignedInventory) {
         const targetStatus = item.branchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
         await tx.InventoryItem.update({
@@ -5171,6 +5162,44 @@ async function deleteCustomer(req, res, next) {
             note: `Unassigned: customer deleted`
           }
         });
+      }
+
+      const assignedBatches = await tx.inventoryItemBatch.findMany({
+        where: { ispId: req.ispId, customerId: id }
+      });
+      if (assignedBatches.length > 0) {
+        const { recalculateInventoryItemQtyFromBatches } = require('../utils/nepurixBatchHelper');
+        const touchedParentItems = new Map();
+        for (const b of assignedBatches) {
+          const targetBatchStatus = b.branchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
+          await tx.inventoryItemBatch.update({
+            where: { id: b.id },
+            data: {
+              customerId: null,
+              userId: null,
+              status: targetBatchStatus,
+              stockQty: Number(b.stockQty || 0) <= 0 ? 1 : Number(b.stockQty)
+            }
+          });
+          if (b.inventoryItemId) {
+            touchedParentItems.set(b.inventoryItemId, b.accountingItemId || null);
+            await tx.InventoryLog.create({
+              data: {
+                inventoryItemId: b.inventoryItemId,
+                fromStatus: 'ASSIGNED_TO_CUSTOMER',
+                toStatus: targetBatchStatus,
+                fromEntityId: id,
+                toEntityId: b.branchId || null,
+                entityType: b.branchId ? 'BRANCH' : 'HEAD_OFFICE',
+                actionByUserId: req.user.id,
+                note: `Batch ${b.batchNo || `#${b.accountingBatchId}`} (#${b.accountingBatchId}) unassigned: customer ${existing.customerUniqueId || `#${id}`} deleted`
+              }
+            });
+          }
+        }
+        for (const [parentId, accId] of touchedParentItems.entries()) {
+          await recalculateInventoryItemQtyFromBatches(tx, req.ispId, parentId, accId);
+        }
       }
 
       // 2. Automatically delete customer device links and clean up ONT records
@@ -6548,11 +6577,32 @@ async function deleteCustomerDevice(req, res, next) {
   }
 
   try {
+    const {
+      validateStaffReceiver,
+      findMatchingBatchForDevice,
+      recalculateInventoryItemQtyFromBatches,
+      getItemBatchCount,
+      buildCustodyReturnNote
+    } = require('../utils/nepurixBatchHelper');
+
+    const rawReceivedByUserId = req.body?.receivedByUserId ?? req.query?.receivedByUserId;
+    const returnNote = String(req.body?.note ?? req.query?.note ?? '').trim();
+
+    // Compulsory: always verify who physically received the device from the customer
+    let receiver;
+    try {
+      receiver = await validateStaffReceiver(prisma, req.ispId, rawReceivedByUserId);
+    } catch (valErr) {
+      return res.status(valErr.statusCode || 400).json({ error: valErr.message });
+    }
+
     const device = await prisma.customerDevice.findFirst({
       where: { id: deviceId, customerId, customer: { ispId: req.ispId } },
       include: {
         customer: {
           select: {
+            id: true,
+            customerUniqueId: true,
             oltId: true,
             serviceDetails: { where: { oltId: { not: null } }, orderBy: { updatedAt: 'desc' }, take: 1 }
           }
@@ -6563,6 +6613,11 @@ async function deleteCustomerDevice(req, res, next) {
     if (!device) {
       return res.status(404).json({ error: 'Device not found' });
     }
+
+    const actorUser = req.user?.id
+      ? await prisma.user.findUnique({ where: { id: Number(req.user.id) }, select: { id: true, name: true, email: true } }).catch(() => null)
+      : null;
+    const actorName = actorUser?.name || req.user?.name || req.user?.email || `User #${req.user?.id || ''}`;
 
     let oltDeletion = null;
     let ont = null;
@@ -6630,6 +6685,8 @@ async function deleteCustomerDevice(req, res, next) {
       }
     }
 
+    let releasedBatchSummary = null;
+
     // Perform database operations in transaction to guarantee consistency
     await prisma.$transaction(async (tx) => {
       // 1. Delete CustomerDevice
@@ -6685,7 +6742,69 @@ async function deleteCustomerDevice(req, res, next) {
         }
       }
 
-      // 2. Unassign corresponding InventoryItem if it exists and is assigned to this customer
+      // 2. Release linked InventoryItemBatch & assign physical custody to receiving staff user
+      const matchedBatch = await findMatchingBatchForDevice(tx, req.ispId, device, customerId);
+      if (matchedBatch) {
+        const nextStockQty = Number(matchedBatch.stockQty || 0) <= 0 ? 1 : Number(matchedBatch.stockQty);
+        const targetBranchId = receiver.branchId || matchedBatch.branchId || null;
+        await tx.inventoryItemBatch.update({
+          where: { id: matchedBatch.id },
+          data: {
+            customerId: null,
+            userId: receiver.id,
+            branchId: targetBranchId,
+            status: 'ASSIGNED_TO_USER',
+            stockQty: nextStockQty
+          }
+        });
+
+        let parentItemId = matchedBatch.inventoryItemId || (device.inventoryItemId ? Number(device.inventoryItemId) : null);
+        if (!parentItemId && matchedBatch.accountingItemId) {
+          const parentByAcc = await tx.InventoryItem.findFirst({
+            where: { ispId: req.ispId, accountingItemId: String(matchedBatch.accountingItemId) },
+            select: { id: true }
+          }).catch(() => null);
+          parentItemId = parentByAcc?.id || null;
+        }
+
+        if (parentItemId) {
+          await recalculateInventoryItemQtyFromBatches(tx, req.ispId, parentItemId, matchedBatch.accountingItemId);
+          await tx.InventoryLog.create({
+            data: {
+              inventoryItemId: parentItemId,
+              fromStatus: 'ASSIGNED_TO_CUSTOMER',
+              toStatus: 'ASSIGNED_TO_USER',
+              fromEntityId: customerId,
+              toEntityId: receiver.id,
+              entityType: 'USER',
+              actionByUserId: req.user?.id || null,
+              note: buildCustodyReturnNote({
+                actionLabel: 'Returned from Customer',
+                actorName,
+                actorId: req.user?.id,
+                receiverName: receiver.name,
+                receiverId: receiver.id,
+                customerUniqueId: device.customer?.customerUniqueId || `Customer #${customerId}`,
+                batchNo: matchedBatch.batchNo,
+                accountingBatchId: matchedBatch.accountingBatchId,
+                serialNumber: device.serialNumber,
+                destinationLabel: `${receiver.name} (My Assigned Devices)`,
+                extraNote: returnNote
+              })
+            }
+          });
+        }
+
+        releasedBatchSummary = {
+          id: matchedBatch.id,
+          accountingBatchId: matchedBatch.accountingBatchId,
+          batchNo: matchedBatch.batchNo,
+          assignedToUserId: receiver.id,
+          assignedToUserName: receiver.name
+        };
+      }
+
+      // 3. Unassign corresponding non-batch InventoryItem if it exists and is directly assigned to this customer
       const invOr = [
         ...(device.inventoryItemId ? [{ id: Number(device.inventoryItemId) }] : []),
         ...[...new Set([device.serialNumber, device.ponSerial].filter(Boolean).map(s => String(s).trim()))].flatMap(s => [
@@ -6702,12 +6821,21 @@ async function deleteCustomerDevice(req, res, next) {
           }
         });
         for (const invItem of matchedInvItems) {
-          const targetStatus = invItem.branchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
+          const itemBatchCount = await getItemBatchCount(tx, req.ispId, invItem);
+          if (itemBatchCount > 0) {
+            // Multi-batch parent item: keep parent clean as catalog master, never assign parent to a single staff user
+            await recalculateInventoryItemQtyFromBatches(tx, req.ispId, invItem.id, invItem.accountingItemId);
+            continue;
+          }
+
+          const targetBranchId = receiver.branchId || invItem.branchId || null;
           await tx.InventoryItem.update({
             where: { id: invItem.id },
             data: {
-              status: targetStatus,
+              status: 'ASSIGNED_TO_USER',
               customerId: null,
+              userId: receiver.id,
+              branchId: targetBranchId,
               updatedAt: new Date()
             }
           });
@@ -6716,22 +6844,51 @@ async function deleteCustomerDevice(req, res, next) {
             data: {
               inventoryItemId: invItem.id,
               fromStatus: invItem.status,
-              toStatus: targetStatus,
-              toEntityId: invItem.branchId,
-              entityType: invItem.branchId ? 'BRANCH' : 'HEAD_OFFICE',
+              toStatus: 'ASSIGNED_TO_USER',
+              fromEntityId: customerId,
+              toEntityId: receiver.id,
+              entityType: 'USER',
               actionByUserId: req.user?.id || null,
-              note: `Unassigned via customer device deletion${device.serialNumber ? ` of serial: ${device.serialNumber}` : ''}`
+              note: buildCustodyReturnNote({
+                actionLabel: 'Returned from Customer',
+                actorName,
+                actorId: req.user?.id,
+                receiverName: receiver.name,
+                receiverId: receiver.id,
+                customerUniqueId: device.customer?.customerUniqueId || `Customer #${customerId}`,
+                serialNumber: device.serialNumber || invItem.serialNumber,
+                destinationLabel: `${receiver.name} (My Assigned Devices)`,
+                extraNote: returnNote
+              })
             }
           });
         }
       }
 
       if (req.user?.id) {
-        await logAudit(tx, req.user.id, 'CUSTOMER_DEVICE_DELETE', { customerId, deviceId, serialNumber: device.serialNumber }, req);
+        await logAudit(tx, req.user.id, 'CUSTOMER_DEVICE_DELETE', {
+          customerId,
+          customerUniqueId: device.customer?.customerUniqueId || null,
+          deviceId,
+          serialNumber: device.serialNumber,
+          macAddress: device.macAddress,
+          performedByUserId: req.user.id,
+          performedByName: actorName,
+          receivedByUserId: receiver.id,
+          receivedByName: receiver.name,
+          releasedBatch: releasedBatchSummary,
+          note: returnNote || null
+        }, req);
       }
     });
 
-    return res.json({ success: true, message: 'Device deleted successfully', oltDeletion });
+    return res.json({
+      success: true,
+      message: `Device removed from customer and assigned to ${receiver.name}'s custody`,
+      oltDeletion,
+      receivedBy: { id: receiver.id, name: receiver.name },
+      releasedBatch: releasedBatchSummary
+    });
   } catch (err) {
     console.error("deleteCustomerDevice error:", err);
     return next(err);

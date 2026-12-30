@@ -379,12 +379,23 @@ async function listInventoryItems(req, res, next) {
             }
             const batchSummary = mergedBatches.length ? computeBatchQtySummary(mergedBatches) : null;
             const hasBatches = Boolean(batchSummary && batchSummary.batchCount > 0);
+            const isMultiBatchParent = Boolean(batchSummary && batchSummary.batchCount > 1);
             const effectiveQty = hasBatches ? batchSummary.totalQty : Number(item.qty || 1);
             const effectiveAvail = hasBatches ? batchSummary.remainingQty : Number(item.availableQty ?? item.qty ?? 0);
             const effectiveUsed = hasBatches ? batchSummary.usedQty : Math.max(0, effectiveQty - effectiveAvail);
 
             return {
                 ...item,
+                ...(isMultiBatchParent ? {
+                    serialNumber: null,
+                    macAddress: null,
+                    ponSerialNumber: null,
+                    status: 'IN_STOCK',
+                    branchId: null,
+                    userId: null,
+                    customerId: null,
+                    assignedRoleId: null
+                } : {}),
                 qty: effectiveQty,
                 availableQty: effectiveAvail,
                 usedQty: effectiveUsed,
@@ -394,9 +405,9 @@ async function listInventoryItems(req, res, next) {
                 batchTotalQty: batchSummary ? batchSummary.totalQty : 0,
                 batchRemainingQty: batchSummary ? batchSummary.remainingQty : 0,
                 batchUsedQty: batchSummary ? batchSummary.usedQty : 0,
-                branch: item.branchId ? branchById.get(item.branchId) || null : null,
-                user: item.userId ? userById.get(item.userId) || null : null,
-                customer: item.customerId ? customerById.get(item.customerId) || null : null,
+                branch: isMultiBatchParent ? null : (item.branchId ? branchById.get(item.branchId) || null : null),
+                user: isMultiBatchParent ? null : (item.userId ? userById.get(item.userId) || null : null),
+                customer: isMultiBatchParent ? null : (item.customerId ? customerById.get(item.customerId) || null : null),
                 vendor: item.vendorId ? vendorById.get(item.vendorId) || null : null,
                 ...(includeLogsFlag && { logs: logsByItemId.get(item.id) || [] })
             };
@@ -522,11 +533,281 @@ async function listInventoryItems(req, res, next) {
 
 async function listMyAssignedInventory(req, res, next) {
     try {
-        const items = await req.prisma.InventoryItem.findMany({
-            where: { ispId: req.ispId, userId: req.user.id },
-            orderBy: { updatedAt: 'desc' }
+        const ispId = Number(req.ispId);
+        const userId = Number(req.user.id);
+
+        const [currentUser, directItems, assignedBatches] = await Promise.all([
+            req.prisma.user.findUnique({
+                where: { id: userId },
+                select: {
+                    id: true,
+                    name: true,
+                    branchId: true,
+                    branch: { select: { id: true, name: true, parentBranchId: true } }
+                }
+            }).catch(() => null),
+            req.prisma.InventoryItem.findMany({
+                where: { ispId, userId, customerId: null },
+                orderBy: { updatedAt: 'desc' }
+            }),
+            req.prisma.inventoryItemBatch.findMany({
+                where: { ispId, userId, customerId: null },
+                orderBy: { updatedAt: 'desc' }
+            })
+        ]);
+
+        const parentItemIds = [...new Set(assignedBatches.map(b => b.inventoryItemId).filter(Boolean))];
+        const parentAccIds = [...new Set(assignedBatches.map(b => b.accountingItemId).filter(Boolean).map(String))];
+        const branchIds = [...new Set([
+            ...directItems.map(i => i.branchId).filter(Boolean),
+            ...assignedBatches.map(b => b.branchId).filter(Boolean),
+            currentUser?.branchId
+        ].filter(Boolean))];
+
+        const [parentItems, branches, recentLogs] = await Promise.all([
+            (parentItemIds.length || parentAccIds.length)
+                ? req.prisma.InventoryItem.findMany({
+                    where: {
+                        ispId,
+                        OR: [
+                            ...(parentItemIds.length ? [{ id: { in: parentItemIds } }] : []),
+                            ...(parentAccIds.length ? [{ accountingItemId: { in: parentAccIds } }] : [])
+                        ]
+                    },
+                    select: { id: true, name: true, type: true, model: true, itemCode: true, unit: true, unitSymbol: true, accountingItemId: true }
+                })
+                : [],
+            branchIds.length
+                ? req.prisma.Branch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } })
+                : [],
+            (directItems.length || parentItemIds.length)
+                ? req.prisma.InventoryLog.findMany({
+                    where: {
+                        inventoryItemId: { in: [...new Set([...directItems.map(i => i.id), ...parentItemIds])] },
+                        toEntityId: userId,
+                        entityType: 'USER'
+                    },
+                    orderBy: { createdAt: 'desc' },
+                    take: 100
+                }).catch(() => [])
+                : []
+        ]);
+
+        const parentById = new Map(parentItems.map(p => [p.id, p]));
+        const parentByAccId = new Map(parentItems.filter(p => p.accountingItemId).map(p => [String(p.accountingItemId), p]));
+        const branchMap = new Map(branches.map(b => [b.id, b]));
+
+        const returnTargetBranch = currentUser?.branchId
+            ? { id: currentUser.branchId, name: currentUser.branch?.name || branchMap.get(currentUser.branchId)?.name || `Branch #${currentUser.branchId}` }
+            : { id: null, name: 'Head Office' };
+
+        const directMapped = directItems.map(item => {
+            const latestLog = recentLogs.find(l => l.inventoryItemId === item.id);
+            const itemBranch = item.branchId ? branchMap.get(item.branchId) || null : null;
+            return {
+                ...item,
+                recordKind: 'ITEM',
+                branch: itemBranch,
+                custodyNote: latestLog?.note || null,
+                returnTargetBranch: currentUser?.branchId
+                    ? returnTargetBranch
+                    : (itemBranch ? { id: itemBranch.id, name: itemBranch.name } : { id: null, name: 'Head Office' })
+            };
         });
-        res.json(items);
+
+        const batchMapped = assignedBatches.map(b => {
+            const parent = (b.inventoryItemId && parentById.get(b.inventoryItemId)) || (b.accountingItemId && parentByAccId.get(String(b.accountingItemId))) || null;
+            const batchBranch = b.branchId ? branchMap.get(b.branchId) || null : null;
+            const latestLog = recentLogs.find(l =>
+                l.inventoryItemId === (parent?.id || b.inventoryItemId) &&
+                (!b.batchNo || String(l.note || '').includes(String(b.batchNo)) || String(l.note || '').includes(`#${b.accountingBatchId}`))
+            ) || recentLogs.find(l => l.inventoryItemId === (parent?.id || b.inventoryItemId));
+            const rawHex = String(b.batchNo || '').replace(/[^a-fA-F0-9]/g, '');
+            const formattedMac = rawHex.length === 12 ? formatEponMacAddress(rawHex) : null;
+            return {
+                id: b.id,
+                recordKind: 'BATCH',
+                batchId: b.id,
+                accountingBatchId: b.accountingBatchId,
+                inventoryItemId: parent?.id || b.inventoryItemId || null,
+                name: parent?.name || b.itemName || `Item #${b.accountingItemId || b.id}`,
+                type: parent?.type || 'ONT',
+                model: parent?.model || null,
+                itemCode: parent?.itemCode || null,
+                unit: parent?.unit || null,
+                unitSymbol: parent?.unitSymbol || null,
+                batchNo: b.batchNo,
+                serialNumber: b.serialNumber || null,
+                ponSerialNumber: b.ponSerialNumber || null,
+                macAddress: formattedMac || null,
+                qty: b.stockQty ?? 1,
+                availableQty: b.stockQty ?? 1,
+                status: b.status || 'ASSIGNED_TO_USER',
+                branchId: b.branchId,
+                branch: batchBranch,
+                userId: b.userId,
+                updatedAt: b.updatedAt,
+                custodyNote: latestLog?.note || null,
+                returnTargetBranch: currentUser?.branchId
+                    ? returnTargetBranch
+                    : (batchBranch ? { id: batchBranch.id, name: batchBranch.name } : { id: null, name: 'Head Office' })
+            };
+        });
+
+        const combined = [...batchMapped, ...directMapped].sort(
+            (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+        );
+
+        if (String(req.query?.includeMeta || '').toLowerCase() === 'true') {
+            return res.json({
+                success: true,
+                items: combined,
+                returnTargetBranch
+            });
+        }
+        res.json(combined);
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Staff member returns their OWN assigned device/batch strictly to their parent branch / sub-branch (never to another user).
+ */
+async function returnMyAssignedDevice(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const userId = Number(req.user.id);
+        const { recordKind, id, note } = req.body || {};
+        const numericId = Number(id);
+        if (!Number.isInteger(numericId) || numericId <= 0) {
+            return res.status(400).json({ error: 'Valid device or batch ID is required.' });
+        }
+
+        const currentUser = await req.prisma.user.findUnique({
+            where: { id: userId },
+            select: {
+                id: true,
+                name: true,
+                email: true,
+                branchId: true,
+                branch: { select: { id: true, name: true } }
+            }
+        });
+        if (!currentUser) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+        const actorName = currentUser.name || currentUser.email || `User #${userId}`;
+        const cleanNote = String(note || '').trim();
+        const kind = String(recordKind || 'ITEM').toUpperCase();
+
+        if (kind === 'BATCH') {
+            const batch = await req.prisma.inventoryItemBatch.findFirst({
+                where: { id: numericId, ispId, userId, customerId: null }
+            });
+            if (!batch) {
+                return res.status(404).json({ error: 'Assigned batch device not found in your custody.' });
+            }
+
+            const targetBranchId = currentUser.branchId || batch.branchId || null;
+            const targetBranch = targetBranchId
+                ? await req.prisma.Branch.findUnique({ where: { id: Number(targetBranchId) }, select: { id: true, name: true } }).catch(() => null)
+                : null;
+            const targetStatus = targetBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
+            const destLabel = targetBranch ? `${targetBranch.name} (Branch Stock)` : 'Head Office (In Stock)';
+
+            const { recalculateInventoryItemQtyFromBatches } = require('../utils/nepurixBatchHelper');
+
+            const updated = await req.prisma.$transaction(async (tx) => {
+                const saved = await tx.inventoryItemBatch.update({
+                    where: { id: batch.id },
+                    data: {
+                        userId: null,
+                        branchId: targetBranchId ? Number(targetBranchId) : null,
+                        status: targetStatus,
+                        stockQty: Number(batch.stockQty || 0) <= 0 ? 1 : Number(batch.stockQty)
+                    }
+                });
+
+                let parentItemId = batch.inventoryItemId || null;
+                if (!parentItemId && batch.accountingItemId) {
+                    const p = await tx.InventoryItem.findFirst({
+                        where: { ispId, accountingItemId: String(batch.accountingItemId) },
+                        select: { id: true }
+                    }).catch(() => null);
+                    parentItemId = p?.id || null;
+                }
+                if (parentItemId) {
+                    await recalculateInventoryItemQtyFromBatches(tx, ispId, parentItemId, batch.accountingItemId);
+                    await tx.InventoryLog.create({
+                        data: {
+                            inventoryItemId: parentItemId,
+                            fromStatus: batch.status || 'ASSIGNED_TO_USER',
+                            toStatus: targetStatus,
+                            fromEntityId: userId,
+                            toEntityId: targetBranchId ? Number(targetBranchId) : null,
+                            entityType: targetBranchId ? 'BRANCH' : 'HEAD_OFFICE',
+                            actionByUserId: userId,
+                            note: `Returned to ${destLabel} | Batch: ${batch.batchNo || `#${batch.accountingBatchId}`} (#${batch.accountingBatchId}) | Returned By: ${actorName} (#${userId})${cleanNote ? ` | Note: ${cleanNote}` : ''}`
+                        }
+                    });
+                }
+                return saved;
+            });
+
+            return res.json({
+                success: true,
+                message: `Device returned to ${destLabel}`,
+                data: updated
+            });
+        }
+
+        // Direct non-batch InventoryItem assigned to this user
+        const item = await req.prisma.InventoryItem.findFirst({
+            where: { id: numericId, ispId, userId, customerId: null }
+        });
+        if (!item) {
+            return res.status(404).json({ error: 'Assigned device not found in your custody.' });
+        }
+
+        const targetBranchId = currentUser.branchId || item.branchId || null;
+        const targetBranch = targetBranchId
+            ? await req.prisma.Branch.findUnique({ where: { id: Number(targetBranchId) }, select: { id: true, name: true } }).catch(() => null)
+            : null;
+        const targetStatus = targetBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
+        const destLabel = targetBranch ? `${targetBranch.name} (Branch Stock)` : 'Head Office (In Stock)';
+
+        const updated = await req.prisma.$transaction(async (tx) => {
+            const saved = await tx.InventoryItem.update({
+                where: { id: item.id },
+                data: {
+                    userId: null,
+                    branchId: targetBranchId ? Number(targetBranchId) : null,
+                    status: targetStatus,
+                    updatedAt: new Date()
+                }
+            });
+
+            await tx.InventoryLog.create({
+                data: {
+                    inventoryItemId: item.id,
+                    fromStatus: item.status,
+                    toStatus: targetStatus,
+                    fromEntityId: userId,
+                    toEntityId: targetBranchId ? Number(targetBranchId) : null,
+                    entityType: targetBranchId ? 'BRANCH' : 'HEAD_OFFICE',
+                    actionByUserId: userId,
+                    note: `Returned to ${destLabel} | Returned By: ${actorName} (#${userId})${cleanNote ? ` | Note: ${cleanNote}` : ''}`
+                }
+            });
+            return saved;
+        });
+
+        return res.json({
+            success: true,
+            message: `Device returned to ${destLabel}`,
+            data: updated
+        });
     } catch (err) {
         next(err);
     }
@@ -658,14 +939,18 @@ async function updateInventoryItem(req, res, next) {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
+        const { getItemBatchCount } = require('../utils/nepurixBatchHelper');
+        const itemBatchCount = await getItemBatchCount(req.prisma, req.ispId, item);
+        const isMultiBatch = itemBatchCount > 1;
+
         const data = {
             ...(type !== undefined && { type: normalizeInventoryType(type) || item.type }),
             ...(name !== undefined && { name }),
-            ...(serialNumber !== undefined && { serialNumber: serialNumber || null }),
+            ...(!isMultiBatch && serialNumber !== undefined && { serialNumber: serialNumber || null }),
             ...(model !== undefined && { model: model || null }),
-            ...(ponSerialNumber !== undefined && { ponSerialNumber: ponSerialNumber || null }),
+            ...(!isMultiBatch && ponSerialNumber !== undefined && { ponSerialNumber: ponSerialNumber || null }),
             ...(ponVendorIdIncluded !== undefined && { ponVendorIdIncluded: Boolean(ponVendorIdIncluded) }),
-            ...(macAddress !== undefined && { macAddress: macAddress ? formatEponMacAddress(macAddress) : null }),
+            ...(!isMultiBatch && macAddress !== undefined && { macAddress: macAddress ? formatEponMacAddress(macAddress) : null }),
             ...(condition !== undefined && { condition: condition || null }),
             ...(unit !== undefined && { unit: unit ? String(unit) : null }),
             ...(unitSymbol !== undefined && { unitSymbol: unitSymbol ? String(unitSymbol) : null }),
@@ -675,14 +960,14 @@ async function updateInventoryItem(req, res, next) {
             updatedAt: new Date()
         };
 
-        if (branchId !== undefined) {
+        if (!isMultiBatch && branchId !== undefined) {
             data.branchId = branchId === null || branchId === '' || branchId === 'none' ? null : Number(branchId);
             if (!item.customerId && !item.userId && !item.assignedRoleId) {
                 data.status = data.branchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
             }
         }
 
-        if (qty !== undefined) {
+        if (!isMultiBatch && qty !== undefined) {
             const nextQty = Number(qty);
             if (!Number.isInteger(nextQty) || nextQty < 1) {
                 return res.status(400).json({ error: 'Quantity must be a positive whole number' });
@@ -799,6 +1084,13 @@ async function transferItem(req, res, next) {
             return res.status(404).json({ error: 'Item not found' });
         }
         await assertCanModifyApprovedUsageItem(req, item.id);
+        const { getItemBatchCount } = require('../utils/nepurixBatchHelper');
+        const transferBatchCount = await getItemBatchCount(req.prisma, req.ispId, item);
+        if (transferBatchCount > 1) {
+            return res.status(400).json({
+                error: `"${item.name || 'This item'}" has ${transferBatchCount} batches. Please assign/transfer individual batches from View Batch Details or Stock Issue instead of assigning the parent item.`
+            });
+        }
         if ((item.status === 'DAMAGED' || item.status === 'FAULTY') && req.body?.status !== 'REFURBISHED') {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
@@ -907,7 +1199,7 @@ async function transferItem(req, res, next) {
 async function returnItem(req, res, next) {
     try {
         const { itemId } = req.params;
-        const { status, note, toBranchId } = req.body || {}; // status: IN_STOCK, ASSIGNED_TO_BRANCH, or FAULTY
+        const { status, note, toBranchId, receivedByUserId, returnTarget } = req.body || {}; // status: IN_STOCK, ASSIGNED_TO_BRANCH, or FAULTY
 
         const item = await req.prisma.InventoryItem.findUnique({
             where: { id: Number(itemId) }
@@ -921,27 +1213,60 @@ async function returnItem(req, res, next) {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
         }
 
+        const {
+            validateStaffReceiver,
+            findMatchingBatchForDevice,
+            recalculateInventoryItemQtyFromBatches,
+            getItemBatchCount,
+            buildCustodyReturnNote
+        } = require('../utils/nepurixBatchHelper');
+
+        const actorUser = req.user?.id
+            ? await req.prisma.user.findUnique({ where: { id: Number(req.user.id) }, select: { id: true, name: true, email: true } }).catch(() => null)
+            : null;
+        const actorName = actorUser?.name || req.user?.name || req.user?.email || `User #${req.user?.id || ''}`;
+
+        let receiver = null;
+        if (receivedByUserId !== undefined && receivedByUserId !== null && receivedByUserId !== '') {
+            try {
+                receiver = await validateStaffReceiver(req.prisma, req.ispId, receivedByUserId);
+            } catch (valErr) {
+                return res.status(valErr.statusCode || 400).json({ error: valErr.message });
+            }
+        }
+
         const fromStatus = item.status;
-        const resolvedBranchId = toBranchId ? Number(toBranchId) : item.branchId;
-        const targetStatus = status
-            ? (status === 'IN_STOCK' && resolvedBranchId ? 'ASSIGNED_TO_BRANCH' : status)
-            : (resolvedBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK');
+        const oldCustomerId = item.customerId;
+        const oldCustomer = oldCustomerId
+            ? await req.prisma.customer.findUnique({ where: { id: oldCustomerId }, select: { customerUniqueId: true } }).catch(() => null)
+            : null;
+
+        const assignToReceiverCustody = Boolean(receiver && status !== 'FAULTY' && String(returnTarget || '').toUpperCase() !== 'STOCK');
+        const resolvedBranchId = toBranchId
+            ? Number(toBranchId)
+            : (receiver?.branchId || item.branchId || null);
+        const targetStatus = assignToReceiverCustody
+            ? 'ASSIGNED_TO_USER'
+            : (status
+                ? (status === 'IN_STOCK' && resolvedBranchId ? 'ASSIGNED_TO_BRANCH' : status)
+                : (resolvedBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK'));
+
         const deviceMatchOr = [{ inventoryItemId: Number(item.id) }];
         if (item.serialNumber) deviceMatchOr.push({ serialNumber: item.serialNumber });
         if (item.macAddress) deviceMatchOr.push({ macAddress: item.macAddress });
 
-        const assignedDevice = item.customerId
+        const assignedDevice = oldCustomerId
             ? await req.prisma.CustomerDevice.findFirst({
-                where: { customerId: item.customerId, OR: deviceMatchOr },
-                select: { serialNumber: true, ponSerial: true }
+                where: { customerId: oldCustomerId, OR: deviceMatchOr },
+                select: { id: true, serialNumber: true, ponSerial: true, macAddress: true, accountingBatchId: true, inventoryItemId: true }
             })
             : null;
         
         // Remove the linked CustomerDevice entry cleanly
-        if (item.customerId) {
+        if (oldCustomerId) {
             await req.prisma.CustomerDevice.deleteMany({
                 where: { 
-                    customerId: item.customerId,
+                    customerId: oldCustomerId,
                     OR: deviceMatchOr
                 }
             });
@@ -960,29 +1285,82 @@ async function returnItem(req, res, next) {
             });
         }
 
-        const updated = await req.prisma.InventoryItem.update({
-            where: { id: Number(itemId) },
-            data: {
-                status: targetStatus,
-                customerId: null,
-                userId: null,
-                branchId: toBranchId ? Number(toBranchId) : item.branchId, // Keep in same branch unless specified
-                ...( ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'RETURNED', 'REFURBISHED'].includes(targetStatus) && Number(item.availableQty || 0) === 0
-                    ? { availableQty: Math.max(1, Number(item.qty || 1)) }
-                    : {} ),
-                updatedAt: new Date()
+        // Also release linked batch if one exists
+        const matchedBatch = await findMatchingBatchForDevice(
+            req.prisma,
+            req.ispId,
+            assignedDevice || {
+                inventoryItemId: item.id,
+                accountingBatchId: item.accountingBatchId,
+                serialNumber: item.serialNumber,
+                ponSerial: item.ponSerialNumber,
+                macAddress: item.macAddress
+            },
+            oldCustomerId
+        );
+        if (matchedBatch && (matchedBatch.customerId === oldCustomerId || matchedBatch.userId === item.userId)) {
+            await req.prisma.inventoryItemBatch.update({
+                where: { id: matchedBatch.id },
+                data: {
+                    customerId: null,
+                    userId: assignToReceiverCustody ? receiver.id : null,
+                    branchId: resolvedBranchId,
+                    status: targetStatus,
+                    stockQty: Number(matchedBatch.stockQty || 0) <= 0 ? 1 : Number(matchedBatch.stockQty)
+                }
+            }).catch(() => {});
+        }
+
+        const itemBatchCount = await getItemBatchCount(req.prisma, req.ispId, item);
+        let updated = item;
+        if (itemBatchCount > 1) {
+            await recalculateInventoryItemQtyFromBatches(req.prisma, req.ispId, item.id, item.accountingItemId);
+            updated = await req.prisma.InventoryItem.findUnique({ where: { id: Number(itemId) } });
+        } else {
+            updated = await req.prisma.InventoryItem.update({
+                where: { id: Number(itemId) },
+                data: {
+                    status: targetStatus,
+                    customerId: null,
+                    userId: assignToReceiverCustody ? receiver.id : null,
+                    branchId: resolvedBranchId,
+                    ...( ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'RETURNED', 'REFURBISHED'].includes(targetStatus) && Number(item.availableQty || 0) === 0
+                        ? { availableQty: Math.max(1, Number(item.qty || 1)) }
+                        : {} ),
+                    updatedAt: new Date()
+                }
+            });
+            if (itemBatchCount === 1) {
+                await recalculateInventoryItemQtyFromBatches(req.prisma, req.ispId, item.id, item.accountingItemId);
             }
-        });
+        }
+
+        const finalNote = receiver
+            ? buildCustodyReturnNote({
+                actionLabel: oldCustomerId ? 'Returned from Customer' : 'Device Returned',
+                actorName,
+                actorId: req.user?.id,
+                receiverName: receiver.name,
+                receiverId: receiver.id,
+                customerUniqueId: oldCustomer?.customerUniqueId || (oldCustomerId ? `Customer #${oldCustomerId}` : null),
+                batchNo: matchedBatch?.batchNo || null,
+                accountingBatchId: matchedBatch?.accountingBatchId || null,
+                serialNumber: item.serialNumber || assignedDevice?.serialNumber || null,
+                destinationLabel: assignToReceiverCustody ? `${receiver.name} (My Assigned Devices)` : (resolvedBranchId ? 'Branch Stock' : 'Head Office Stock'),
+                extraNote: note
+            })
+            : (note || 'Returned from customer/user');
 
         await req.prisma.InventoryLog.create({
             data: {
                 inventoryItemId: updated.id,
                 fromStatus,
                 toStatus: targetStatus,
-                toEntityId: toBranchId ? Number(toBranchId) : item.branchId,
-                entityType: toBranchId ? 'BRANCH' : 'HEAD_OFFICE',
+                fromEntityId: oldCustomerId || item.userId || null,
+                toEntityId: assignToReceiverCustody ? receiver.id : resolvedBranchId,
+                entityType: assignToReceiverCustody ? 'USER' : (resolvedBranchId ? 'BRANCH' : 'HEAD_OFFICE'),
                 actionByUserId: req.user.id,
-                note: note || 'Returned from customer/user'
+                note: finalNote
             }
         });
 
@@ -1003,10 +1381,32 @@ async function getItemLogs(req, res, next) {
 
         const item = await req.prisma.InventoryItem.findUnique({
             where: { id: Number(itemId) },
-            select: { serialNumber: true, type: true }
+            select: { serialNumber: true, type: true, name: true }
         });
 
-        res.json(logs.map(log => ({ ...log, item })));
+        const userIds = [...new Set([
+            ...logs.map(l => l.actionByUserId).filter(Boolean),
+            ...logs.filter(l => l.entityType === 'USER').map(l => l.toEntityId).filter(Boolean)
+        ])];
+        const branchIds = [...new Set(logs.filter(l => l.entityType === 'BRANCH').map(l => l.toEntityId).filter(Boolean))];
+        const [users, branches] = await Promise.all([
+            userIds.length
+                ? req.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true, email: true } })
+                : [],
+            branchIds.length
+                ? req.prisma.Branch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } })
+                : []
+        ]);
+        const userMap = new Map(users.map(u => [u.id, u]));
+        const branchMap = new Map(branches.map(b => [b.id, b]));
+
+        res.json(logs.map(log => ({
+            ...log,
+            item,
+            actionByUser: log.actionByUserId ? userMap.get(log.actionByUserId) || null : null,
+            toUser: log.entityType === 'USER' && log.toEntityId ? userMap.get(log.toEntityId) || null : null,
+            toBranch: log.entityType === 'BRANCH' && log.toEntityId ? branchMap.get(log.toEntityId) || null : null
+        })));
     } catch (err) {
         next(err);
     }
@@ -1112,6 +1512,16 @@ async function bulkTransferItems(req, res, next) {
 
         await assertCanModifyApprovedUsageItem(req, items.map(i => i.id));
 
+        const { getItemBatchCount } = require('../utils/nepurixBatchHelper');
+        for (const it of items) {
+            const bCount = await getItemBatchCount(req.prisma, req.ispId, it);
+            if (bCount > 1) {
+                return res.status(400).json({
+                    error: `"${it.name || `Item #${it.id}`}" is a batch-tracked item (${bCount} batches). Please assign individual batches from View Batch Details or Stock Issue instead of bulk-assigning the parent item.`
+                });
+            }
+        }
+
         const resolvedStatus = status || (toCustomerId ? 'ASSIGNED_TO_CUSTOMER' : (toUserId ? 'ASSIGNED_TO_USER' : (toBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK')));
 
         const updateData = {
@@ -1175,7 +1585,21 @@ async function bulkTransferItems(req, res, next) {
 async function assignInventoryItem(req, res, next) {
     try {
         const { itemId } = req.params;
-        const { customerId, userId, branchId, assignedRoleId, note, qty } = req.body;
+        const {
+            customerId,
+            userId,
+            branchId,
+            assignedRoleId,
+            note,
+            qty,
+            accountingBatchId,
+            serialNumber,
+            macAddress,
+            ponSerial,
+            ponVendorIdIncluded,
+            deviceType,
+            notes
+        } = req.body;
 
         let targetUserId = userId ? Number(userId) : null;
         let targetBranchId = branchId ? Number(branchId) : null;
@@ -1212,6 +1636,128 @@ async function assignInventoryItem(req, res, next) {
         await assertCanModifyApprovedUsageItem(req, item.id);
         if ((item.status === 'DAMAGED' || item.status === 'FAULTY') && req.body?.status !== 'REFURBISHED') {
             return res.status(400).json({ error: `Cannot assign item marked as ${item.status}. Mark it as Refurbished first if reusable.` });
+        }
+
+        const { getItemBatchCount, recalculateInventoryItemQtyFromBatches } = require('../utils/nepurixBatchHelper');
+        const itemBatchCount = await getItemBatchCount(req.prisma, req.ispId, item);
+        const requestedAccBatchId = accountingBatchId && Number(accountingBatchId) > 0 ? Number(accountingBatchId) : null;
+
+        // Batch-tracked item path: assign strictly on InventoryItemBatch, NEVER pollute parent InventoryItem!
+        if (requestedAccBatchId || itemBatchCount > 0) {
+            if (!requestedAccBatchId) {
+                return res.status(400).json({
+                    error: `"${item.name || 'This item'}" has ${itemBatchCount} batch(es). Please select a specific batch unit (BatchNo / MAC / SNO) to assign.`
+                });
+            }
+
+            const batch = await req.prisma.inventoryItemBatch.findFirst({
+                where: {
+                    ispId: req.ispId,
+                    accountingBatchId: requestedAccBatchId
+                }
+            });
+            if (!batch) {
+                return res.status(404).json({ error: `Selected batch #${requestedAccBatchId} was not found.` });
+            }
+            if (customerId && (batch.customerId || batch.status === 'ASSIGNED_TO_CUSTOMER')) {
+                return res.status(409).json({
+                    error: `Batch ${batch.batchNo || `#${requestedAccBatchId}`} is already assigned to a customer. Return or reassign it first.`
+                });
+            }
+
+            const reqQty = qty ? Math.max(1, Number(qty)) : 1;
+            const availBatchQty = Number(batch.stockQty ?? 0);
+            if (availBatchQty <= 0) {
+                return res.status(400).json({ error: `Batch ${batch.batchNo || `#${requestedAccBatchId}`} has 0 available stock.` });
+            }
+            if (reqQty > availBatchQty && String(item.type || '').toUpperCase() !== 'DROPWIRE') {
+                return res.status(400).json({ error: `Requested quantity (${reqQty}) exceeds batch stock (${availBatchQty}).` });
+            }
+
+            const rawBatchHex = String(batch.batchNo || '').replace(/[^a-fA-F0-9]/g, '');
+            const derivedMac = macAddress
+                ? formatEponMacAddress(String(macAddress))
+                : (rawBatchHex.length === 12 ? formatEponMacAddress(rawBatchHex) : null);
+            const derivedSn = String(serialNumber || batch.serialNumber || '').trim() || null;
+            const derivedPon = String(ponSerial || batch.ponSerialNumber || derivedSn || '').trim() || null;
+
+            if (customerId) {
+                const dupOr = [];
+                if (derivedMac) dupOr.push({ macAddress: derivedMac });
+                if (derivedSn) dupOr.push({ serialNumber: derivedSn });
+                if (dupOr.length > 0) {
+                    const existingDev = await req.prisma.CustomerDevice.findFirst({
+                        where: { OR: dupOr },
+                        include: { customer: { select: { id: true, customerUniqueId: true } } }
+                    });
+                    if (existingDev) {
+                        const ownerLabel = existingDev.customer?.customerUniqueId || (existingDev.customerId ? `Customer #${existingDev.customerId}` : 'another customer');
+                        return res.status(409).json({
+                            error: `This device (${derivedMac ? `MAC: ${derivedMac}` : `S/N: ${derivedSn}`}) is already assigned to ${ownerLabel}. Please select a different batch unit.`
+                        });
+                    }
+                }
+            }
+
+            const nextBatchStatus = customerId
+                ? 'ASSIGNED_TO_CUSTOMER'
+                : (targetUserId ? 'ASSIGNED_TO_USER' : (targetBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK'));
+            const nextStockQty = customerId ? Math.max(0, availBatchQty - reqQty) : availBatchQty;
+
+            const result = await req.prisma.$transaction(async (tx) => {
+                const updatedBatch = await tx.inventoryItemBatch.update({
+                    where: { id: batch.id },
+                    data: {
+                        status: nextBatchStatus,
+                        customerId: customerId ? Number(customerId) : null,
+                        userId: customerId ? null : targetUserId,
+                        branchId: targetBranchId !== null ? targetBranchId : batch.branchId,
+                        stockQty: nextStockQty
+                    }
+                });
+
+                await recalculateInventoryItemQtyFromBatches(tx, req.ispId, item.id, item.accountingItemId || batch.accountingItemId);
+
+                await tx.InventoryLog.create({
+                    data: {
+                        inventoryItemId: item.id,
+                        fromStatus: batch.status || 'IN_STOCK',
+                        toStatus: nextBatchStatus,
+                        entityType: customerId ? 'CUSTOMER' : (targetUserId ? 'USER' : (targetBranchId ? 'BRANCH' : 'ROLE')),
+                        toEntityId: customerId ? Number(customerId) : (targetUserId ? Number(targetUserId) : (targetBranchId ? Number(targetBranchId) : Number(assignedRoleId || 0) || null)),
+                        actionByUserId: req.user.id,
+                        note: `${note || `Assigned batch ${batch.batchNo || `#${batch.accountingBatchId}`} (#${batch.accountingBatchId})`} (${reqQty} unit(s))`
+                    }
+                });
+
+                if (customerId) {
+                    const normalizedDevType = String(deviceType || item.type || 'ONT').toUpperCase();
+                    await tx.CustomerDevice.create({
+                        data: {
+                            customerId: Number(customerId),
+                            deviceType: normalizedDevType === 'ROUTE' ? 'ROUTER' : normalizedDevType,
+                            brand: item.name || 'Unknown',
+                            model: item.model || item.name || 'Unknown',
+                            serialNumber: derivedSn,
+                            macAddress: derivedMac,
+                            ponSerial: derivedPon,
+                            ponVendorIdIncluded: ponVendorIdIncluded !== undefined ? Boolean(ponVendorIdIncluded) : item.ponVendorIdIncluded,
+                            inventoryItemId: item.id,
+                            accountingItemId: item.accountingItemId ? String(item.accountingItemId) : (batch.accountingItemId ? String(batch.accountingItemId) : null),
+                            accountingBatchId: Number(batch.accountingBatchId),
+                            accountingItemName: item.name || batch.itemName || null,
+                            quantity: reqQty,
+                            notes: notes ? String(notes).trim() : null,
+                            provisioningStatus: 'PENDING',
+                            updatedAt: new Date()
+                        }
+                    });
+                }
+
+                return updatedBatch;
+            });
+
+            return res.json({ success: true, batch: result, itemId: item.id });
         }
 
         const reqQty = qty ? Number(qty) : 1;
@@ -1826,7 +2372,14 @@ async function assignItemBatch(req, res, next) {
     try {
         const ispId = Number(req.ispId);
         const batchId = Number(req.params.batchId);
-        const { branchId, userId, status } = req.body || {};
+        const { branchId, userId, status, reassign, receivedByUserId, note } = req.body || {};
+
+        const {
+            canGlobalReturnOrReassignBatch,
+            validateStaffReceiver,
+            recalculateInventoryItemQtyFromBatches,
+            buildCustodyReturnNote
+        } = require('../utils/nepurixBatchHelper');
 
         const batch = await req.prisma.inventoryItemBatch.findFirst({
             where: { id: batchId, ispId }
@@ -1834,24 +2387,264 @@ async function assignItemBatch(req, res, next) {
         if (!batch) {
             return res.status(404).json({ error: 'Inventory batch not found' });
         }
-        if (batch.customerId || batch.status === 'ASSIGNED_TO_CUSTOMER') {
-            return res.status(400).json({ error: 'This batch device is already assigned to a customer.' });
+
+        const wasAssignedToCustomer = Boolean(batch.customerId || batch.status === 'ASSIGNED_TO_CUSTOMER');
+        let receiver = null;
+        if (wasAssignedToCustomer) {
+            if (!canGlobalReturnOrReassignBatch(req) || !reassign) {
+                return res.status(400).json({ error: 'This batch device is already assigned to a customer. Only Global Admin or Global Support can return or reassign it.' });
+            }
+            try {
+                receiver = await validateStaffReceiver(req.prisma, ispId, receivedByUserId);
+            } catch (valErr) {
+                return res.status(valErr.statusCode || 400).json({ error: valErr.message });
+            }
         }
 
         const nextUserId = userId !== undefined && userId !== null && userId !== '' && userId !== 'none' ? Number(userId) : null;
         const nextBranchId = branchId !== undefined && branchId !== null && branchId !== '' && branchId !== 'none' ? Number(branchId) : null;
         const nextStatus = status || (nextUserId ? 'ASSIGNED_TO_USER' : (nextBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK'));
 
-        const updated = await req.prisma.inventoryItemBatch.update({
-            where: { id: batch.id },
-            data: {
-                branchId: nextBranchId,
-                userId: nextUserId,
-                status: nextStatus
+        const actorUser = req.user?.id
+            ? await req.prisma.user.findUnique({ where: { id: Number(req.user.id) }, select: { id: true, name: true, email: true } }).catch(() => null)
+            : null;
+        const actorName = actorUser?.name || req.user?.name || req.user?.email || `User #${req.user?.id || ''}`;
+        const oldCustomer = batch.customerId
+            ? await req.prisma.customer.findUnique({ where: { id: batch.customerId }, select: { id: true, customerUniqueId: true } }).catch(() => null)
+            : null;
+
+        const updated = await req.prisma.$transaction(async (tx) => {
+            // If detaching from a customer, also clean up matching CustomerDevice + TR-069 link
+            if (batch.customerId) {
+                const rawHex = String(batch.batchNo || '').replace(/[^a-fA-F0-9]/g, '');
+                const dottedMac = rawHex.length === 12 ? formatEponMacAddress(rawHex) : null;
+                const matchOr = [
+                    { accountingBatchId: Number(batch.accountingBatchId) },
+                    ...(batch.serialNumber ? [{ serialNumber: batch.serialNumber }] : []),
+                    ...(batch.ponSerialNumber ? [{ ponSerial: batch.ponSerialNumber }] : []),
+                    ...(dottedMac ? [{ macAddress: dottedMac }] : []),
+                    ...(batch.batchNo ? [{ macAddress: batch.batchNo }] : [])
+                ];
+                await tx.customerDevice.deleteMany({
+                    where: { customerId: batch.customerId, OR: matchOr }
+                }).catch(() => {});
+
+                const tr069Serials = [...new Set([batch.serialNumber, batch.ponSerialNumber].filter(Boolean))];
+                if (tr069Serials.length > 0) {
+                    await tx.tr069Device.updateMany({
+                        where: { ispId, serialNumber: { in: tr069Serials } },
+                        data: { leadId: null, updatedAt: new Date() }
+                    }).catch(() => {});
+                }
             }
+
+            const saved = await tx.inventoryItemBatch.update({
+                where: { id: batch.id },
+                data: {
+                    customerId: null,
+                    branchId: nextBranchId,
+                    userId: nextUserId,
+                    status: nextStatus,
+                    ...(wasAssignedToCustomer && Number(batch.stockQty || 0) <= 0 ? { stockQty: 1 } : {})
+                }
+            });
+
+            let parentItemId = batch.inventoryItemId || null;
+            if (!parentItemId && batch.accountingItemId) {
+                const p = await tx.InventoryItem.findFirst({
+                    where: { ispId, accountingItemId: String(batch.accountingItemId) },
+                    select: { id: true }
+                }).catch(() => null);
+                parentItemId = p?.id || null;
+            }
+            if (parentItemId) {
+                await recalculateInventoryItemQtyFromBatches(tx, ispId, parentItemId, batch.accountingItemId);
+                const targetUser = nextUserId
+                    ? await tx.user.findUnique({ where: { id: nextUserId }, select: { name: true, email: true } }).catch(() => null)
+                    : null;
+                const targetBranch = nextBranchId
+                    ? await tx.Branch.findUnique({ where: { id: nextBranchId }, select: { name: true } }).catch(() => null)
+                    : null;
+                const destLabel = targetUser
+                    ? `${targetUser.name || targetUser.email} (Staff)`
+                    : (targetBranch ? `${targetBranch.name} (Branch)` : 'Head Office (In Stock)');
+
+                await tx.InventoryLog.create({
+                    data: {
+                        inventoryItemId: parentItemId,
+                        fromStatus: batch.status || 'IN_STOCK',
+                        toStatus: nextStatus,
+                        fromEntityId: batch.customerId || batch.userId || batch.branchId || null,
+                        toEntityId: nextUserId || nextBranchId || null,
+                        entityType: nextUserId ? 'USER' : (nextBranchId ? 'BRANCH' : 'HEAD_OFFICE'),
+                        actionByUserId: req.user?.id || null,
+                        note: buildCustodyReturnNote({
+                            actionLabel: wasAssignedToCustomer ? 'Batch Reassigned from Customer' : 'Batch Assigned',
+                            actorName,
+                            actorId: req.user?.id,
+                            receiverName: receiver?.name || null,
+                            receiverId: receiver?.id || null,
+                            customerUniqueId: oldCustomer?.customerUniqueId || (batch.customerId ? `Customer #${batch.customerId}` : null),
+                            batchNo: batch.batchNo,
+                            accountingBatchId: batch.accountingBatchId,
+                            destinationLabel: destLabel,
+                            extraNote: note
+                        })
+                    }
+                });
+            }
+
+            return saved;
         });
 
         return res.json({ success: true, data: updated });
+    } catch (err) {
+        next(err);
+    }
+}
+
+/**
+ * Return an assigned batch device (Admin & Global Support only).
+ * Compulsorily records who physically received the device + who performed the return.
+ */
+async function returnItemBatch(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const batchId = Number(req.params.batchId);
+        const { receivedByUserId, returnMode, targetBranchId, note } = req.body || {};
+
+        const {
+            canGlobalReturnOrReassignBatch,
+            validateStaffReceiver,
+            recalculateInventoryItemQtyFromBatches,
+            buildCustodyReturnNote
+        } = require('../utils/nepurixBatchHelper');
+
+        if (!canGlobalReturnOrReassignBatch(req)) {
+            return res.status(403).json({ error: 'Only Global Admin or Global Support can return batch devices.' });
+        }
+
+        let receiver;
+        try {
+            receiver = await validateStaffReceiver(req.prisma, ispId, receivedByUserId);
+        } catch (valErr) {
+            return res.status(valErr.statusCode || 400).json({ error: valErr.message });
+        }
+
+        const batch = await req.prisma.inventoryItemBatch.findFirst({
+            where: { id: batchId, ispId }
+        });
+        if (!batch) {
+            return res.status(404).json({ error: 'Inventory batch not found' });
+        }
+
+        const actorUser = req.user?.id
+            ? await req.prisma.user.findUnique({ where: { id: Number(req.user.id) }, select: { id: true, name: true, email: true } }).catch(() => null)
+            : null;
+        const actorName = actorUser?.name || req.user?.name || req.user?.email || `User #${req.user?.id || ''}`;
+        const oldCustomer = batch.customerId
+            ? await req.prisma.customer.findUnique({ where: { id: batch.customerId }, select: { id: true, customerUniqueId: true } }).catch(() => null)
+            : null;
+
+        const mode = String(returnMode || 'USER_CUSTODY').toUpperCase();
+        let nextUserId = receiver.id;
+        let nextBranchId = receiver.branchId || batch.branchId || null;
+        let nextStatus = 'ASSIGNED_TO_USER';
+        let destLabel = `${receiver.name} (My Assigned Devices)`;
+
+        if (mode === 'BRANCH_STOCK') {
+            nextUserId = null;
+            nextBranchId = targetBranchId && targetBranchId !== 'none' ? Number(targetBranchId) : (receiver.branchId || batch.branchId || null);
+            nextStatus = nextBranchId ? 'ASSIGNED_TO_BRANCH' : 'IN_STOCK';
+            const br = nextBranchId
+                ? await req.prisma.Branch.findUnique({ where: { id: Number(nextBranchId) }, select: { name: true } }).catch(() => null)
+                : null;
+            destLabel = br ? `${br.name} (Branch Stock)` : 'Head Office (In Stock)';
+        } else if (mode === 'HEAD_OFFICE') {
+            nextUserId = null;
+            nextBranchId = null;
+            nextStatus = 'IN_STOCK';
+            destLabel = 'Head Office (In Stock)';
+        }
+
+        const updated = await req.prisma.$transaction(async (tx) => {
+            if (batch.customerId) {
+                const rawHex = String(batch.batchNo || '').replace(/[^a-fA-F0-9]/g, '');
+                const dottedMac = rawHex.length === 12 ? formatEponMacAddress(rawHex) : null;
+                const matchOr = [
+                    { accountingBatchId: Number(batch.accountingBatchId) },
+                    ...(batch.serialNumber ? [{ serialNumber: batch.serialNumber }] : []),
+                    ...(batch.ponSerialNumber ? [{ ponSerial: batch.ponSerialNumber }] : []),
+                    ...(dottedMac ? [{ macAddress: dottedMac }] : []),
+                    ...(batch.batchNo ? [{ macAddress: batch.batchNo }] : [])
+                ];
+                await tx.customerDevice.deleteMany({
+                    where: { customerId: batch.customerId, OR: matchOr }
+                }).catch(() => {});
+
+                const tr069Serials = [...new Set([batch.serialNumber, batch.ponSerialNumber].filter(Boolean))];
+                if (tr069Serials.length > 0) {
+                    await tx.tr069Device.updateMany({
+                        where: { ispId, serialNumber: { in: tr069Serials } },
+                        data: { leadId: null, updatedAt: new Date() }
+                    }).catch(() => {});
+                }
+            }
+
+            const saved = await tx.inventoryItemBatch.update({
+                where: { id: batch.id },
+                data: {
+                    customerId: null,
+                    userId: nextUserId,
+                    branchId: nextBranchId,
+                    status: nextStatus,
+                    stockQty: Number(batch.stockQty || 0) <= 0 ? 1 : Number(batch.stockQty)
+                }
+            });
+
+            let parentItemId = batch.inventoryItemId || null;
+            if (!parentItemId && batch.accountingItemId) {
+                const p = await tx.InventoryItem.findFirst({
+                    where: { ispId, accountingItemId: String(batch.accountingItemId) },
+                    select: { id: true }
+                }).catch(() => null);
+                parentItemId = p?.id || null;
+            }
+            if (parentItemId) {
+                await recalculateInventoryItemQtyFromBatches(tx, ispId, parentItemId, batch.accountingItemId);
+                await tx.InventoryLog.create({
+                    data: {
+                        inventoryItemId: parentItemId,
+                        fromStatus: batch.status || 'ASSIGNED_TO_CUSTOMER',
+                        toStatus: nextStatus,
+                        fromEntityId: batch.customerId || batch.userId || batch.branchId || null,
+                        toEntityId: nextUserId || nextBranchId || null,
+                        entityType: nextUserId ? 'USER' : (nextBranchId ? 'BRANCH' : 'HEAD_OFFICE'),
+                        actionByUserId: req.user?.id || null,
+                        note: buildCustodyReturnNote({
+                            actionLabel: batch.customerId ? 'Batch Returned from Customer' : 'Batch Returned',
+                            actorName,
+                            actorId: req.user?.id,
+                            receiverName: receiver.name,
+                            receiverId: receiver.id,
+                            customerUniqueId: oldCustomer?.customerUniqueId || (batch.customerId ? `Customer #${batch.customerId}` : null),
+                            batchNo: batch.batchNo,
+                            accountingBatchId: batch.accountingBatchId,
+                            destinationLabel: destLabel,
+                            extraNote: note
+                        })
+                    }
+                });
+            }
+
+            return saved;
+        });
+
+        return res.json({
+            success: true,
+            message: `Batch returned and assigned to ${destLabel}`,
+            data: updated
+        });
     } catch (err) {
         next(err);
     }
@@ -2190,10 +2983,12 @@ module.exports = {
     getItemLogs,
     assignInventoryItem,
     listMyAssignedInventory,
+    returnMyAssignedDevice,
     getItemBatches,
     listAllInventoryBatches,
     syncItemBatches,
     createLocalItemBatch,
     assignItemBatch,
+    returnItemBatch,
     updateItemBatch
 };

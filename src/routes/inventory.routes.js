@@ -67,6 +67,7 @@ module.exports = (prisma) => {
     router.post('/sync-accounting', auth, checkPermission('inventory_manage'), inventoryController.syncItemsFromAccounting);
     router.post('/revalidate-accounting', auth, checkPermission('inventory_manage'), inventoryController.revalidateAccountingItems);
     router.get('/assigned/me', auth, inventoryController.listMyAssignedInventory);
+    router.post('/assigned/me/return', auth, inventoryController.returnMyAssignedDevice);
     router.post('/', auth, checkPermission('inventory_manage'), inventoryController.addInventoryItem);
     router.put('/:itemId', auth, checkPermission('inventory_manage'), inventoryController.updateInventoryItem);
     router.delete('/:itemId', auth, checkPermission('inventory_manage'), inventoryController.deleteInventoryItem);
@@ -80,7 +81,8 @@ module.exports = (prisma) => {
     router.get('/:itemId/batches', auth, checkAnyPermission(['inventory_read', 'inventory_manage', 'customer_create', 'customer_update']), inventoryController.getItemBatches);
     router.post('/:itemId/batches', auth, checkPermission('inventory_manage'), inventoryController.createLocalItemBatch);
     router.post('/:itemId/batches/sync', auth, checkPermission('inventory_manage'), inventoryController.syncItemBatches);
-    router.put('/batches/:batchId/assign', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve']), inventoryController.assignItemBatch);
+    router.put('/batches/:batchId/assign', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve', 'inventory_return_to_stock']), inventoryController.assignItemBatch);
+    router.post('/batches/:batchId/return', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve', 'inventory_return_to_stock', 'inventory_read']), inventoryController.returnItemBatch);
     router.put('/batches/:batchId', auth, checkAnyPermission(['inventory_manage', 'inventory_usage_approve']), inventoryController.updateItemBatch);
 
     return router;
