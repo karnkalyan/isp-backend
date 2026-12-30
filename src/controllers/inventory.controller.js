@@ -1578,16 +1578,124 @@ async function getBatchLogs(req, res, next) {
             ? await req.prisma.InventoryLog.findMany({
                 where: { inventoryItemId: parentItemId },
                 orderBy: { createdAt: 'desc' },
-                take: 500
+                take: 1000
             })
             : [];
-        const matched = filterLogsForBatch(rawLogs, batch);
-        const enrichedMap = await enrichInventoryLogsWithActors(req.prisma, matched);
+        const matchedLogs = filterLogsForBatch(rawLogs, batch);
+
+        // Also recover customer-assignment logs when a cleanup/return log identifies the previous customerId
+        const relatedCustomerIds = new Set();
+        if (batch.customerId) relatedCustomerIds.add(Number(batch.customerId));
+        for (const ml of matchedLogs) {
+            if (ml.fromEntityId && String(ml.note || '').includes('Cleanup repair')) {
+                relatedCustomerIds.add(Number(ml.fromEntityId));
+            }
+        }
+        if (relatedCustomerIds.size > 0) {
+            const seenIds = new Set(matchedLogs.map(m => m.id));
+            for (const l of rawLogs) {
+                if (seenIds.has(l.id)) continue;
+                if (l.entityType === 'CUSTOMER' && l.toEntityId && relatedCustomerIds.has(Number(l.toEntityId))) {
+                    matchedLogs.push(l);
+                    seenIds.add(l.id);
+                }
+            }
+        }
+
+        const enrichedMap = await enrichInventoryLogsWithActors(req.prisma, matchedLogs);
+        const timeline = matchedLogs.map(l => enrichedMap.get(l.id) || l);
+
+        // Pull Stock Issue / Stock Receive history for this batch
+        const issueWhereConds = [`si.ispId = ?`];
+        const issueParams = [ispId];
+        const batchOrConds = [`sii.accountingBatchId = ?`];
+        issueParams.push(Number(batch.accountingBatchId));
+        if (batch.batchNo) {
+            batchOrConds.push(`sii.batchInfo LIKE ?`);
+            issueParams.push(`%${String(batch.batchNo).trim()}%`);
+        }
+        issueWhereConds.push(`(${batchOrConds.join(' OR ')})`);
+
+        const stockIssues = await req.prisma.$queryRawUnsafe(
+            `SELECT si.id, si.issueNo, si.status, si.fromBranchId, si.toBranchId, si.issuedById, si.handledById, si.handledByName, si.receivedById, si.receivedByName, si.createdAt, si.receivedAt, si.remarks, sii.issueQty, sii.receivedQty
+             FROM stock_issue_items sii
+             JOIN stock_issues si ON si.id = sii.issueId
+             WHERE ${issueWhereConds.join(' AND ')}
+             ORDER BY si.createdAt DESC
+             LIMIT 20`,
+            ...issueParams
+        ).catch(() => []);
+
+        if (Array.isArray(stockIssues) && stockIssues.length > 0) {
+            const siBranchIds = [...new Set(stockIssues.flatMap(s => [s.fromBranchId, s.toBranchId]).filter(Boolean).map(Number))];
+            const siUserIds = [...new Set(stockIssues.flatMap(s => [s.issuedById, s.handledById, s.receivedById]).filter(Boolean).map(Number))];
+            const [siBranches, siUsers] = await Promise.all([
+                siBranchIds.length ? req.prisma.Branch.findMany({ where: { id: { in: siBranchIds } }, select: { id: true, name: true } }).catch(() => []) : [],
+                siUserIds.length ? req.prisma.user.findMany({ where: { id: { in: siUserIds } }, select: { id: true, name: true, email: true } }).catch(() => []) : []
+            ]);
+            const siBranchMap = new Map(siBranches.map(b => [b.id, b]));
+            const siUserMap = new Map(siUsers.map(u => [u.id, u]));
+
+            for (const s of stockIssues) {
+                const toBr = s.toBranchId ? siBranchMap.get(Number(s.toBranchId)) : null;
+                const fromBr = s.fromBranchId ? siBranchMap.get(Number(s.fromBranchId)) : null;
+                const issuedBy = s.issuedById ? siUserMap.get(Number(s.issuedById)) : null;
+                const handledBy = s.handledById ? siUserMap.get(Number(s.handledById)) : (s.handledByName ? { name: s.handledByName } : null);
+                const receivedBy = s.receivedById ? siUserMap.get(Number(s.receivedById)) : (s.receivedByName ? { name: s.receivedByName } : null);
+
+                timeline.push({
+                    id: `stock-issue-${s.id}`,
+                    toStatus: `STOCK_ISSUE_${String(s.status || '').toUpperCase()}`,
+                    createdAt: s.receivedAt || s.createdAt,
+                    actionByUser: issuedBy || null,
+                    toUser: receivedBy || handledBy || null,
+                    toBranch: toBr || null,
+                    note: `Stock Issue ${s.issueNo} (${s.status}) | From: ${fromBr?.name || 'Head Office'} → To: ${toBr?.name || 'Branch'}${handledBy?.name ? ` | Handled By: ${handledBy.name}` : ''}${receivedBy?.name ? ` | Received By: ${receivedBy.name}` : ''}${s.remarks ? ` | Note: ${s.remarks}` : ''}`
+                });
+            }
+        }
+
+        // Pull AuditLog records mentioning this batchNo / SNO / PON SNO
+        const rawHex = String(batch.batchNo || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase();
+        const dottedMac = rawHex.length === 12 ? rawHex.match(/.{1,4}/g).join('.') : null;
+        const auditTokens = [...new Set([
+            batch.batchNo ? String(batch.batchNo).trim() : null,
+            dottedMac,
+            batch.serialNumber ? String(batch.serialNumber).trim() : null,
+            batch.ponSerialNumber ? String(batch.ponSerialNumber).trim() : null
+        ].filter(Boolean))];
+
+        if (auditTokens.length > 0) {
+            const audits = await req.prisma.auditLog.findMany({
+                where: {
+                    action: { in: ['CUSTOMER_CREATE', 'CUSTOMER_DEVICE_DELETE', 'CUSTOMER_DEVICE_UPDATE', 'CUSTOMER_DELETE_REVERT_LEAD'] },
+                    OR: auditTokens.map(t => ({ details: { contains: t } }))
+                },
+                include: { user: { select: { id: true, name: true, email: true } } },
+                orderBy: { timestamp: 'desc' },
+                take: 20
+            }).catch(() => []);
+
+            for (const a of audits) {
+                let parsed = {};
+                try { parsed = JSON.parse(a.details || '{}'); } catch {}
+                timeline.push({
+                    id: `audit-${a.id}`,
+                    toStatus: a.action,
+                    createdAt: a.timestamp,
+                    actionByUser: a.user || null,
+                    toUser: parsed.receivedByName ? { name: parsed.receivedByName } : null,
+                    note: `${a.action.replace(/_/g, ' ')}${parsed.customerUniqueId ? ` (${parsed.customerUniqueId})` : (parsed.customerId ? ` (Customer #${parsed.customerId})` : '')}${parsed.receivedByName ? ` | Received By: ${parsed.receivedByName}` : ''}${parsed.note ? ` | Note: ${parsed.note}` : ''}`
+                });
+            }
+        }
+
+        timeline.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
         return res.json({
             success: true,
             batch,
-            logs: matched.map(l => enrichedMap.get(l.id) || l)
+            logs: timeline
         });
     } catch (err) {
         next(err);
