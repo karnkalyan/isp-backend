@@ -432,7 +432,8 @@ async function generateDynamicQr(req, res) {
         return res.status(403).json({ success: false, error: 'NEPALPAY QR Top-Up is not enabled for this organization/branch/reseller.' });
       }
 
-      const billNumber = (bodyBillNumber || `WT-${targetBranchId || 'ISP'}-${Date.now()}`).slice(0, 25);
+      const shortTs = Date.now().toString(36).toUpperCase();
+      const billNumber = String(bodyBillNumber || `WT${targetBranchId || 0}-${shortTs}`).trim().slice(0, 19);
       const qrResult = await client.generateDynamicQr({
         amount: resolvedAmount,
         billNumber,
@@ -572,7 +573,8 @@ async function generateDynamicQr(req, res) {
       return res.status(400).json({ success: false, error: 'A valid positive transaction amount is required.' });
     }
 
-    const billNumber = (bodyBillNumber || `NP-${customer.customerUniqueId || customerId}-${Date.now()}`).slice(0, 25);
+    const shortTs = Date.now().toString(36).toUpperCase();
+    const billNumber = String(bodyBillNumber || `NP${customerId}-${shortTs}`).trim().slice(0, 19);
     const qrResult = await client.generateDynamicQr({
       amount: resolvedAmount,
       billNumber,

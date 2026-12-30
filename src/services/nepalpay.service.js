@@ -260,7 +260,7 @@ class NepalPayQrClient {
     const formattedAmount = Number(amount || 0).toFixed(2);
     const merchantInfo = formatTlv('00', 'NP.NCHL.MERCHANT') + formatTlv('01', this.merchantId);
     const additionalData =
-      formatTlv('01', sanitizeAscii(billNumber, 25)) +
+      formatTlv('01', sanitizeAscii(billNumber, 19)) +
       formatTlv('05', sanitizeAscii(traceId, 25)) +
       formatTlv('07', sanitizeAscii(this.terminalId, 25)) +
       (purpose ? formatTlv('08', sanitizeAscii(purpose, 25)) : '');
@@ -298,8 +298,9 @@ class NepalPayQrClient {
       throw new Error('Transaction amount must be greater than 0.');
     }
 
-    const cleanBill = sanitizeAscii(billNumber || `NP${Date.now()}`, 25);
-    const cleanRef = sanitizeAscii(referenceLabel || cleanBill, 25);
+    // NCHL Gateway QR requires billNumber / referenceLabel strictly below 20 characters (max 19)
+    const cleanBill = sanitizeAscii(billNumber || `NP${Date.now().toString(36).toUpperCase()}`, 19);
+    const cleanRef = sanitizeAscii(referenceLabel || cleanBill, 19);
     const transactionCurrency = 524;
     const expDate = new Date(Date.now() + expiresInMinutes * 60 * 1000);
     const qrExpirationDate = formatLocalIsoDateTime(expDate);
