@@ -69,14 +69,32 @@ async function resolveFiscalYearId(prisma, ispId) {
 }
 
 async function resolveNepalPayMethodId(prisma, ispId) {
+  const numIspId = Number(ispId);
   const existing = await prisma.billingPaymentMethod.findFirst({
     where: {
-      ispId: Number(ispId),
+      ispId: numIspId,
+      OR: [
+        { code: { in: ['NEPALPAY_QR', 'NEPALPAY'] } },
+        { name: { contains: 'NepalPay' } }
+      ]
+    },
+    orderBy: { id: 'asc' }
+  }).catch(() => null);
+  if (existing) return existing.id;
+
+  const created = await prisma.billingPaymentMethod.upsert({
+    where: { ispId_code: { ispId: numIspId, code: 'NEPALPAY_QR' } },
+    update: { isEnabled: true },
+    create: {
+      ispId: numIspId,
+      code: 'NEPALPAY_QR',
+      name: 'NepalPay',
+      description: 'NEPALPAY Dynamic QR Payment',
       isEnabled: true,
-      code: { in: ['NEPALPAY_QR', 'NEPALPAY', 'CONNECTIPS'] }
+      isDefault: false
     }
   }).catch(() => null);
-  return existing?.id || null;
+  return created?.id || null;
 }
 
 async function finalizeWalletTopup(prisma, txnRow, { paymentRef, payerMobile, rawPayload }) {
