@@ -419,6 +419,7 @@ const UI_PERMISSION_DEFINITIONS = [
 
   // Special Permissions - Tickets, ACS, Inventory, Network, Workforce & Customer Tabs
   { name: 'inventory_return_to_stock', menuName: 'special_inventory', legacy: [] },
+  { name: 'customer_skip_dropwire', menuName: 'special_inventory', legacy: [] },
   { name: 'ticket_read_write', menuName: 'special_tickets', legacy: ['tickets_manage'] },
   { name: 'ticket_delete', menuName: 'special_tickets', legacy: ['tickets_delete'] },
   { name: 'ticket_reassign', menuName: 'special_tickets', legacy: ['tickets_manage'] },
