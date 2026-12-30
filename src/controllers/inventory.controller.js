@@ -421,7 +421,120 @@ async function listInventoryItems(req, res, next) {
 
         // The frontend expects { success: true, data: items } for the lifecycle component
         if (includeLogsFlag) {
-            return res.json({ success: true, data: finalEnrichedItems });
+            const batchWhere = { ispId };
+            if (where.branchId) batchWhere.branchId = where.branchId;
+            if (search) {
+                const rawSearch = String(search).trim();
+                const normSearch = rawSearch.replace(/[^a-zA-Z0-9]/g, '');
+                const numSearch = /^\d+$/.test(rawSearch) ? Number(rawSearch) : null;
+                batchWhere.OR = [
+                    { batchNo: { contains: rawSearch } },
+                    { serialNumber: { contains: rawSearch } },
+                    { ponSerialNumber: { contains: rawSearch } },
+                    { itemName: { contains: rawSearch } },
+                    ...(normSearch && normSearch !== rawSearch ? [
+                        { batchNo: { contains: normSearch } },
+                        { serialNumber: { contains: normSearch } },
+                        { ponSerialNumber: { contains: normSearch } }
+                    ] : []),
+                    ...(numSearch ? [{ accountingBatchId: numSearch }] : [])
+                ];
+            }
+
+            const lifecycleBatches = await req.prisma.inventoryItemBatch.findMany({
+                where: batchWhere,
+                orderBy: { updatedAt: 'desc' },
+                take: 1500
+            }).catch(() => []);
+
+            const bParentIds = [...new Set(lifecycleBatches.map(b => b.inventoryItemId).filter(Boolean))];
+            const bAccIds = [...new Set(lifecycleBatches.map(b => b.accountingItemId).filter(Boolean).map(String))];
+            const bBranchIds = [...new Set(lifecycleBatches.map(b => b.branchId).filter(Boolean))];
+            const bUserIds = [...new Set(lifecycleBatches.map(b => b.userId).filter(Boolean))];
+            const bCustIds = [...new Set(lifecycleBatches.map(b => b.customerId).filter(Boolean))];
+
+            const [bParents, bBranches, bUsers, bCustomers, bRawLogs] = await Promise.all([
+                (bParentIds.length || bAccIds.length)
+                    ? req.prisma.InventoryItem.findMany({
+                        where: {
+                            ispId,
+                            OR: [
+                                ...(bParentIds.length ? [{ id: { in: bParentIds } }] : []),
+                                ...(bAccIds.length ? [{ accountingItemId: { in: bAccIds } }] : [])
+                            ]
+                        },
+                        select: { id: true, name: true, type: true, itemCode: true, itemGroup: true, unit: true, unitSymbol: true, accountingItemId: true }
+                    }).catch(() => [])
+                    : [],
+                bBranchIds.length ? req.prisma.Branch.findMany({ where: { id: { in: bBranchIds } }, select: { id: true, name: true } }).catch(() => []) : [],
+                bUserIds.length ? req.prisma.user.findMany({ where: { id: { in: bUserIds } }, select: { id: true, name: true, email: true } }).catch(() => []) : [],
+                bCustIds.length ? req.prisma.customer.findMany({
+                    where: { id: { in: bCustIds } },
+                    select: { id: true, customerUniqueId: true, lead: { select: { firstName: true, lastName: true } } }
+                }).catch(() => []) : [],
+                bParentIds.length
+                    ? req.prisma.InventoryLog.findMany({
+                        where: { inventoryItemId: { in: bParentIds } },
+                        orderBy: { createdAt: 'desc' },
+                        take: 2000
+                    }).catch(() => [])
+                    : []
+            ]);
+
+            const allLogsToEnrich = [...logs, ...bRawLogs];
+            const enrichedLogMap = await enrichInventoryLogsWithActors(req.prisma, allLogsToEnrich);
+            const enrichedParentItems = finalEnrichedItems.map(it => ({
+                ...it,
+                logs: (it.logs || []).map(l => enrichedLogMap.get(l.id) || l)
+            }));
+
+            const bParentById = new Map(bParents.map(p => [p.id, p]));
+            const bParentByAcc = new Map(bParents.filter(p => p.accountingItemId).map(p => [String(p.accountingItemId), p]));
+            const bBranchMap = new Map(bBranches.map(br => [br.id, br]));
+            const bUserMap = new Map(bUsers.map(u => [u.id, u]));
+            const bCustMap = new Map(bCustomers.map(c => [c.id, c]));
+
+            const bLogsByParentId = new Map();
+            for (const l of bRawLogs) {
+                const enriched = enrichedLogMap.get(l.id) || l;
+                if (!bLogsByParentId.has(l.inventoryItemId)) bLogsByParentId.set(l.inventoryItemId, []);
+                bLogsByParentId.get(l.inventoryItemId).push(enriched);
+            }
+
+            const batchRows = lifecycleBatches.map(b => {
+                const parent = (b.inventoryItemId && bParentById.get(b.inventoryItemId)) || (b.accountingItemId && bParentByAcc.get(String(b.accountingItemId))) || null;
+                const parentId = parent?.id || b.inventoryItemId || null;
+                const pLogs = parentId ? (bLogsByParentId.get(parentId) || []) : [];
+                const matchedLogs = filterLogsForBatch(pLogs, b);
+                const rawHex = String(b.batchNo || '').replace(/[^a-fA-F0-9]/g, '');
+                const formattedMac = rawHex.length === 12 ? formatEponMacAddress(rawHex) : null;
+                return {
+                    id: `batch-${b.id}`,
+                    recordKind: 'BATCH',
+                    batchId: b.id,
+                    accountingBatchId: b.accountingBatchId,
+                    inventoryItemId: parentId,
+                    name: parent?.name || b.itemName || `Item #${b.accountingItemId || b.id}`,
+                    type: parent?.type || 'ONT',
+                    itemCode: parent?.itemCode || null,
+                    itemGroup: parent?.itemGroup || null,
+                    unit: parent?.unit || null,
+                    unitSymbol: parent?.unitSymbol || null,
+                    batchNo: b.batchNo || null,
+                    serialNumber: b.serialNumber || null,
+                    ponSerialNumber: b.ponSerialNumber || null,
+                    macAddress: formattedMac || null,
+                    qty: b.stockQty ?? 1,
+                    status: b.status || 'IN_STOCK',
+                    branch: b.branchId ? bBranchMap.get(b.branchId) || null : null,
+                    user: b.userId ? bUserMap.get(b.userId) || null : null,
+                    customer: b.customerId ? bCustMap.get(b.customerId) || null : null,
+                    updatedAt: b.updatedAt,
+                    logs: matchedLogs
+                };
+            });
+
+            return res.json({ success: true, data: [...batchRows, ...enrichedParentItems] });
         }
 
         if (hasPagination) {
@@ -1111,7 +1224,7 @@ async function transferItem(req, res, next) {
         if (reqQty < item.availableQty) {
             // Partial Transfer: Split the item
             const newParentAvailable = item.availableQty - reqQty;
-            
+
             // 1. Update parent availableQty
             await req.prisma.InventoryItem.update({
                 where: { id: item.id },
@@ -1261,11 +1374,11 @@ async function returnItem(req, res, next) {
                 select: { id: true, serialNumber: true, ponSerial: true, macAddress: true, accountingBatchId: true, inventoryItemId: true }
             })
             : null;
-        
+
         // Remove the linked CustomerDevice entry cleanly
         if (oldCustomerId) {
             await req.prisma.CustomerDevice.deleteMany({
-                where: { 
+                where: {
                     customerId: oldCustomerId,
                     OR: deviceMatchOr
                 }
@@ -1308,7 +1421,7 @@ async function returnItem(req, res, next) {
                     status: targetStatus,
                     stockQty: Number(matchedBatch.stockQty || 0) <= 0 ? 1 : Number(matchedBatch.stockQty)
                 }
-            }).catch(() => {});
+            }).catch(() => { });
         }
 
         const itemBatchCount = await getItemBatchCount(req.prisma, req.ispId, item);
@@ -1324,9 +1437,9 @@ async function returnItem(req, res, next) {
                     customerId: null,
                     userId: assignToReceiverCustody ? receiver.id : null,
                     branchId: resolvedBranchId,
-                    ...( ['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'RETURNED', 'REFURBISHED'].includes(targetStatus) && Number(item.availableQty || 0) === 0
+                    ...(['IN_STOCK', 'ASSIGNED_TO_BRANCH', 'ASSIGNED_TO_USER', 'RETURNED', 'REFURBISHED'].includes(targetStatus) && Number(item.availableQty || 0) === 0
                         ? { availableQty: Math.max(1, Number(item.qty || 1)) }
-                        : {} ),
+                        : {}),
                     updatedAt: new Date()
                 }
             });
@@ -1370,6 +1483,53 @@ async function returnItem(req, res, next) {
     }
 }
 
+async function enrichInventoryLogsWithActors(prisma, logs) {
+    const map = new Map();
+    if (!Array.isArray(logs) || logs.length === 0) return map;
+
+    const userIds = [...new Set([
+        ...logs.map(l => l.actionByUserId).filter(Boolean),
+        ...logs.filter(l => l.entityType === 'USER').map(l => l.toEntityId).filter(Boolean)
+    ])];
+    const branchIds = [...new Set(logs.filter(l => l.entityType === 'BRANCH').map(l => l.toEntityId).filter(Boolean))];
+    const [users, branches] = await Promise.all([
+        userIds.length
+            ? prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true, email: true } }).catch(() => [])
+            : [],
+        branchIds.length
+            ? prisma.Branch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } }).catch(() => [])
+            : []
+    ]);
+    const userMap = new Map(users.map(u => [u.id, u]));
+    const branchMap = new Map(branches.map(b => [b.id, b]));
+
+    for (const log of logs) {
+        map.set(log.id, {
+            ...log,
+            actionByUser: log.actionByUserId ? userMap.get(log.actionByUserId) || null : null,
+            toUser: log.entityType === 'USER' && log.toEntityId ? userMap.get(log.toEntityId) || null : null,
+            toBranch: log.entityType === 'BRANCH' && log.toEntityId ? branchMap.get(log.toEntityId) || null : null
+        });
+    }
+    return map;
+}
+
+function filterLogsForBatch(logs, batch) {
+    if (!Array.isArray(logs) || !batch) return [];
+    const tokens = [
+        batch.batchNo ? String(batch.batchNo).trim().toLowerCase() : null,
+        batch.accountingBatchId ? `#${batch.accountingBatchId}` : null,
+        batch.serialNumber ? String(batch.serialNumber).trim().toLowerCase() : null,
+        batch.ponSerialNumber ? String(batch.ponSerialNumber).trim().toLowerCase() : null
+    ].filter(Boolean);
+    if (tokens.length === 0) return [];
+
+    return logs.filter(l => {
+        const note = String(l.note || '').toLowerCase();
+        return tokens.some(tok => note.includes(tok));
+    });
+}
+
 async function getItemLogs(req, res, next) {
 
     try {
@@ -1384,29 +1544,51 @@ async function getItemLogs(req, res, next) {
             select: { serialNumber: true, type: true, name: true }
         });
 
-        const userIds = [...new Set([
-            ...logs.map(l => l.actionByUserId).filter(Boolean),
-            ...logs.filter(l => l.entityType === 'USER').map(l => l.toEntityId).filter(Boolean)
-        ])];
-        const branchIds = [...new Set(logs.filter(l => l.entityType === 'BRANCH').map(l => l.toEntityId).filter(Boolean))];
-        const [users, branches] = await Promise.all([
-            userIds.length
-                ? req.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true, email: true } })
-                : [],
-            branchIds.length
-                ? req.prisma.Branch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } })
-                : []
-        ]);
-        const userMap = new Map(users.map(u => [u.id, u]));
-        const branchMap = new Map(branches.map(b => [b.id, b]));
-
+        const enrichedMap = await enrichInventoryLogsWithActors(req.prisma, logs);
         res.json(logs.map(log => ({
-            ...log,
-            item,
-            actionByUser: log.actionByUserId ? userMap.get(log.actionByUserId) || null : null,
-            toUser: log.entityType === 'USER' && log.toEntityId ? userMap.get(log.toEntityId) || null : null,
-            toBranch: log.entityType === 'BRANCH' && log.toEntityId ? branchMap.get(log.toEntityId) || null : null
+            ...(enrichedMap.get(log.id) || log),
+            item
         })));
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function getBatchLogs(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const batchId = Number(req.params.batchId);
+        const batch = await req.prisma.inventoryItemBatch.findFirst({
+            where: { id: batchId, ispId }
+        });
+        if (!batch) {
+            return res.status(404).json({ error: 'Inventory batch not found' });
+        }
+
+        let parentItemId = batch.inventoryItemId || null;
+        if (!parentItemId && batch.accountingItemId) {
+            const parent = await req.prisma.InventoryItem.findFirst({
+                where: { ispId, accountingItemId: String(batch.accountingItemId) },
+                select: { id: true }
+            }).catch(() => null);
+            parentItemId = parent?.id || null;
+        }
+
+        const rawLogs = parentItemId
+            ? await req.prisma.InventoryLog.findMany({
+                where: { inventoryItemId: parentItemId },
+                orderBy: { createdAt: 'desc' },
+                take: 500
+            })
+            : [];
+        const matched = filterLogsForBatch(rawLogs, batch);
+        const enrichedMap = await enrichInventoryLogsWithActors(req.prisma, matched);
+
+        return res.json({
+            success: true,
+            batch,
+            logs: matched.map(l => enrichedMap.get(l.id) || l)
+        });
     } catch (err) {
         next(err);
     }
@@ -2427,14 +2609,14 @@ async function assignItemBatch(req, res, next) {
                 ];
                 await tx.customerDevice.deleteMany({
                     where: { customerId: batch.customerId, OR: matchOr }
-                }).catch(() => {});
+                }).catch(() => { });
 
                 const tr069Serials = [...new Set([batch.serialNumber, batch.ponSerialNumber].filter(Boolean))];
                 if (tr069Serials.length > 0) {
                     await tx.tr069Device.updateMany({
                         where: { ispId, serialNumber: { in: tr069Serials } },
                         data: { leadId: null, updatedAt: new Date() }
-                    }).catch(() => {});
+                    }).catch(() => { });
                 }
             }
 
@@ -2580,14 +2762,14 @@ async function returnItemBatch(req, res, next) {
                 ];
                 await tx.customerDevice.deleteMany({
                     where: { customerId: batch.customerId, OR: matchOr }
-                }).catch(() => {});
+                }).catch(() => { });
 
                 const tr069Serials = [...new Set([batch.serialNumber, batch.ponSerialNumber].filter(Boolean))];
                 if (tr069Serials.length > 0) {
                     await tx.tr069Device.updateMany({
                         where: { ispId, serialNumber: { in: tr069Serials } },
                         data: { leadId: null, updatedAt: new Date() }
-                    }).catch(() => {});
+                    }).catch(() => { });
                 }
             }
 
@@ -2953,7 +3135,7 @@ async function createLocalItemBatch(req, res, next) {
             await req.prisma.InventoryItem.update({
                 where: { id: item.id },
                 data: { accountingBatchId: created[0].accountingBatchId }
-            }).catch(() => {});
+            }).catch(() => { });
         }
 
         await recalculateInventoryItemQtyFromBatches(req.prisma, ispId, item.id, item.accountingItemId);
@@ -2981,6 +3163,7 @@ module.exports = {
     bulkTransferItems,
     returnItem,
     getItemLogs,
+    getBatchLogs,
     assignInventoryItem,
     listMyAssignedInventory,
     returnMyAssignedDevice,

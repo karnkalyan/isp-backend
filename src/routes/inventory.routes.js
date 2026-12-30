@@ -72,6 +72,7 @@ module.exports = (prisma) => {
     router.put('/:itemId', auth, checkPermission('inventory_manage'), inventoryController.updateInventoryItem);
     router.delete('/:itemId', auth, checkPermission('inventory_manage'), inventoryController.deleteInventoryItem);
     router.get('/:itemId/logs', auth, checkPermission('inventory_read'), inventoryController.getItemLogs);
+    router.get('/batches/:batchId/logs', auth, checkPermission('inventory_read'), inventoryController.getBatchLogs);
     router.put('/:itemId/transfer', auth, checkPermission('inventory_manage'), inventoryController.transferItem);
     router.post('/bulk-import', auth, checkPermission('inventory_manage'), inventoryController.bulkAddInventoryItems);
     router.post('/bulk-transfer', auth, checkPermission('inventory_manage'), inventoryController.bulkTransferItems);
