@@ -85,6 +85,31 @@ async function getWalletSummary(req, res, next) {
     const isGlobal = !req.branchId;
     const allowedBranchIds = await getUserBranchScopeIds(prisma, req);
 
+    const allowedIdsArr = allowedBranchIds
+      ? Array.from(allowedBranchIds).map(Number).filter((n) => Number.isFinite(n) && n > 0)
+      : null;
+
+    const aggPromise = allowedIdsArr
+      ? (allowedIdsArr.length === 0
+          ? Promise.resolve([])
+          : prisma.$queryRawUnsafe(
+              `SELECT transactionType, COALESCE(SUM(amount), 0) AS totalAmount, COUNT(*) AS txCount
+               FROM \`wallet_transactions\`
+               WHERE ispId = ?
+                 AND (fromBranchId IN (${allowedIdsArr.map(() => '?').join(',')}) OR toBranchId IN (${allowedIdsArr.map(() => '?').join(',')}))
+               GROUP BY transactionType`,
+              ispId,
+              ...allowedIdsArr,
+              ...allowedIdsArr
+            ).catch(() => []))
+      : prisma.$queryRawUnsafe(
+          `SELECT transactionType, COALESCE(SUM(amount), 0) AS totalAmount, COUNT(*) AS txCount
+           FROM \`wallet_transactions\`
+           WHERE ispId = ?
+           GROUP BY transactionType`,
+          ispId
+        ).catch(() => []);
+
     const [ispRows, branchRows, paymentMethodRows, aggRows] = await Promise.all([
       prisma.$queryRawUnsafe(
         'SELECT id, companyName, walletBalance FROM `ISP` WHERE id = ? LIMIT 1',
@@ -99,13 +124,7 @@ async function getWalletSummary(req, res, next) {
         select: { id: true, code: true, name: true },
         orderBy: { name: 'asc' }
       }).catch(() => []),
-      prisma.$queryRawUnsafe(
-        `SELECT transactionType, COALESCE(SUM(amount), 0) AS totalAmount, COUNT(*) AS txCount
-         FROM \`wallet_transactions\`
-         WHERE ispId = ?
-         GROUP BY transactionType`,
-        ispId
-      ).catch(() => [])
+      aggPromise
     ]);
 
     const company = ispRows?.[0] || { id: ispId, companyName: 'Company', walletBalance: 0 };
