@@ -284,7 +284,7 @@ async function listInventoryItems(req, res, next) {
             items = await req.prisma.InventoryItem.findMany({
                 where,
                 orderBy: { updatedAt: 'desc' },
-                ...(forProvisioning === 'true' ? { take: 1000 } : {})
+                ...(forProvisioning === 'true' ? { take: 1000 } : (includeLogsFlag ? { take: search ? 500 : 300 } : {}))
             });
         }
 
