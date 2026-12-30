@@ -479,11 +479,56 @@ class NepurixClient {
         console.error('[NEPURIX] Failed to check existing customers:', err.message);
       }
 
-      // Nepurix does not provide a standalone POST /api/v1/customer endpoint;
-      // customers are created automatically in Nepurix when a sales invoice is pushed.
+      // 2. Create customer via Nepurix POST /api/v1/customer-save
+      const resolvedUsername = String(
+        payload?.username || payload?.Username || payload?.UserName || payload?.userName || payload?.referenceId || ''
+      ).trim();
+      const saveBody = {
+        name: String(payload?.name || payload?.Name || '').trim(),
+        username: resolvedUsername,
+        email: String(payload?.email || payload?.Email || '').trim(),
+        panNo: String(payload?.panNo || payload?.PanNo || '').trim(),
+        address: String(payload?.address || payload?.Address || '').trim(),
+      };
+
+      const postRes = await this.#apiRequest('/api/v1/customer-save', 'POST', saveBody);
+      const normalized = this.#normalizeResult(postRes);
+
+      if (normalized && !normalized.Error) {
+        if (typeof normalized === 'number' || (typeof normalized === 'string' && /^\d+$/.test(normalized.trim()))) {
+          return {
+            Id: Number(normalized),
+            Name: saveBody.name,
+            Username: saveBody.username,
+            Email: saveBody.email,
+            PanNo: saveBody.panNo,
+            Address: saveBody.address,
+          };
+        }
+        if (typeof normalized === 'object' && (normalized.Id != null || normalized.id != null)) {
+          return normalized;
+        }
+        // Re-query list to get the newly created Nepurix customer record with Id
+        try {
+          const listAfter = await this.customer.list();
+          const verified = findInList(listAfter);
+          if (verified) return verified;
+        } catch (_) {}
+        return {
+          ...(typeof normalized === 'object' ? normalized : {}),
+          Name: saveBody.name,
+          Username: saveBody.username,
+          Email: saveBody.email,
+          PanNo: saveBody.panNo,
+          Address: saveBody.address,
+          _createdWithoutId: true,
+        };
+      }
+
       return {
-        Error: 'Customer not found in Nepurix. Nepurix creates customers automatically when a sales invoice is synced.',
-        endpointUnsupported: true,
+        Error: normalized?.Error || postRes?.Error || 'Nepurix customer-save failed',
+        Status: postRes?.Status || normalized?.Status || null,
+        Data: postRes?.Data || normalized?.Data || null,
       };
     },
     get: async (id) => {

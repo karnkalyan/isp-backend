@@ -2816,12 +2816,39 @@ async function provisionCustomer(req, res, next) {
                   break;
                 }
 
+                const custMeta = await prisma.customer.findUnique({
+                  where: { id: customerId },
+                  include: {
+                    lead: true,
+                    connectionUsers: { where: { isDeleted: false }, orderBy: { id: 'asc' }, take: 1, select: { username: true } },
+                  },
+                }).catch(() => null);
+                const radiusSvcEntry = services.find((s) => s.service === SERVICE_CODES.RADIUS);
+                const resolvedUname = String(
+                  data?.username || data?.Username || data?.UserName || radiusSvcEntry?.data?.username || custMeta?.connectionUsers?.[0]?.username || custMeta?.customerUniqueId || ''
+                ).trim();
+                const fullNameFromLead = [
+                  [custMeta?.lead?.firstName, custMeta?.lead?.middleName].map((v) => String(v || '').trim()).filter(Boolean).join(' '),
+                  String(custMeta?.lead?.lastName || '').trim(),
+                ].filter(Boolean).join(' ').trim();
+                const addrFromLead = [custMeta?.lead?.street, custMeta?.lead?.city, custMeta?.lead?.province].filter(Boolean).join(', ');
+
                 const results = [];
                 for (const billingClient of clientsToProvision) {
                   try {
-                    const resData = await billingClient.client.customer.create(data);
+                    const createPayload = billingClient.code === SERVICE_CODES.NEPURIX
+                      ? {
+                          ...data,
+                          name: String(data?.name || data?.Name || fullNameFromLead || resolvedUname).trim(),
+                          username: resolvedUname,
+                          email: String(data?.email || data?.Email || custMeta?.lead?.email || '').trim(),
+                          panNo: String(data?.panNo || data?.PanNo || custMeta?.panNo || custMeta?.lead?.panNumber || '').trim(),
+                          address: String(data?.address || data?.Address || addrFromLead || '').trim(),
+                        }
+                      : data;
+                    const resData = await billingClient.client.customer.create(createPayload);
                     const realAccId = resData?.Id ?? resData?.id ?? resData?.Data?.Id ?? resData?.Data?.id;
-                    if (resData?.Error && !resData?.endpointUnsupported) {
+                    if (resData?.Error) {
                       throw new Error(String(resData.Error));
                     }
                     if (realAccId != null && String(realAccId).trim()) {
@@ -2831,7 +2858,7 @@ async function provisionCustomer(req, res, next) {
                       }).catch(() => {});
                     }
                     const sId = await getServiceIdByCode(billingClient.code);
-                    if (sId && !resData?.endpointUnsupported) {
+                    if (sId) {
                       await prisma.customerSubscribedService.upsert({
                         where: { customerId_serviceId: { customerId, serviceId: sId } },
                         update: { status: 'active', serviceData: resData },
@@ -7842,84 +7869,38 @@ async function reprovisionAccount(req, res, next) {
         let result = await billingClient.client.customer.create(payload);
 
         if (billingClient.code === 'NEPURIX') {
+          const apiError = result?.Error || result?.Errors || result?.error;
+          if (apiError || result?.Key === 'MOCK_KEY') {
+            throw new Error(Array.isArray(apiError) ? apiError.join(', ') : String(apiError || 'Nepurix customer-save failed'));
+          }
+
           let realId = result?.Id ?? result?.id ?? result?.Data?.Id ?? result?.Data?.id ?? null;
 
-          // Nepurix creates customers automatically via Sales Invoice sync (no standalone customer POST endpoint).
-          // If not already in Nepurix, sync the customer's eligible unsynced paid/credit invoice and re-link.
-          let invoiceSyncNote = '';
-          if (!realId && (result?.endpointUnsupported || result?.Error)) {
-            const pendingOrder = await prisma.customerOrderManagement.findFirst({
-              where: {
-                customerId,
-                isDeleted: false,
-                isActive: true,
-                accountingInvoiceId: null,
-                totalAmount: { gt: 0 },
-                items: { none: { referenceId: 'CANCELLED' } },
-                AND: [
-                  { OR: [{ paymentId: null }, { NOT: { paymentId: { contains: 'CANCEL' } } }] },
-                  { OR: [{ isPaid: true }, { paymentId: { contains: 'CREDIT' } }] },
-                ],
-              },
-              orderBy: { id: 'desc' },
-              select: { id: true, invoiceId: true },
-            });
-
-            if (pendingOrder) {
-              const syncRes = await syncOrderToAccounting(prisma, req.ispId, pendingOrder.id).catch((e) => ({ error: e.message }));
-              if (syncRes?.id) {
-                const listAfter = await billingClient.client.customer.list().catch(() => []);
-                const norm = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
-                const targetU = norm(radiusUsername);
-                const targetUid = norm(customer.customerUniqueId);
-                const targetN = norm(name);
-                const matched = Array.isArray(listAfter)
-                  ? listAfter.find((c) => {
-                      const u = norm(c?.Username ?? c?.UserName ?? c?.username ?? c?.ReferenceId);
-                      return (targetU && u === targetU) || (targetUid && u === targetUid) || (targetN && norm(c?.Name ?? c?.name) === targetN);
-                    })
-                  : null;
-                if (matched) {
-                  result = matched;
-                  realId = matched?.Id ?? matched?.id ?? null;
-                }
-              } else {
-                invoiceSyncNote = ` (Invoice #${pendingOrder.invoiceId || pendingOrder.id} sync: ${syncRes?.error || syncRes?.reason || 'failed'})`;
+          // Ensure Nepurix Username matches our RADIUS username / customerUniqueId when linked to an existing record
+          if (realId) {
+            const remoteUname = String(result?.Username ?? result?.UserName ?? result?.username ?? '').trim();
+            if (radiusUsername && remoteUname.toLowerCase() !== radiusUsername.toLowerCase() && typeof billingClient.client.customer.update === 'function') {
+              try {
+                await billingClient.client.customer.update(
+                  { username: remoteUname || radiusUsername, id: String(realId) },
+                  { Username: radiusUsername, Name: name },
+                  'POST'
+                );
+                result = { ...result, Username: radiusUsername, Name: name };
+              } catch (updErr) {
+                console.warn(`[NEPURIX] Non-fatal username sync warning for customer #${customerId}:`, updErr.message);
               }
-            } else {
-              invoiceSyncNote = ' (No eligible paid/credit invoice found — Trial/zero-amount accounts are created in Nepurix once their first paid/credit invoice is synced)';
             }
-          }
 
-          const apiError = result?.Error || result?.Errors || result?.error;
-          if (!realId || result?.Key === 'MOCK_KEY') {
-            const detail = invoiceSyncNote
-              ? `Customer not found in Nepurix${invoiceSyncNote}`
-              : (apiError ? (Array.isArray(apiError) ? apiError.join(', ') : String(apiError)) : 'Customer not found in Nepurix.');
-            throw new Error(detail);
+            linkedAccountingCustomerId = String(realId).trim();
+            linkedAccountingCustomer = result;
+            await prisma.customer.update({
+              where: { id: customerId },
+              data: { accountingCustomerId: linkedAccountingCustomerId },
+            });
+          } else {
+            linkedAccountingCustomer = result;
           }
-
-          // Ensure Nepurix Username matches our RADIUS username / customerUniqueId
-          const remoteUname = String(result?.Username ?? result?.UserName ?? result?.username ?? '').trim();
-          if (radiusUsername && remoteUname.toLowerCase() !== radiusUsername.toLowerCase() && typeof billingClient.client.customer.update === 'function') {
-            try {
-              await billingClient.client.customer.update(
-                { username: remoteUname || radiusUsername, id: String(realId) },
-                { Username: radiusUsername, Name: name },
-                'POST'
-              );
-              result = { ...result, Username: radiusUsername, Name: name };
-            } catch (updErr) {
-              console.warn(`[NEPURIX] Non-fatal username sync warning for customer #${customerId}:`, updErr.message);
-            }
-          }
-
-          linkedAccountingCustomerId = String(realId).trim();
-          linkedAccountingCustomer = result;
-          await prisma.customer.update({
-            where: { id: customerId },
-            data: { accountingCustomerId: linkedAccountingCustomerId },
-          });
         } else {
           const apiError = result?.Error || result?.Errors || result?.error;
           if (apiError) {
