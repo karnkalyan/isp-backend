@@ -2839,7 +2839,7 @@ async function provisionCustomer(req, res, next) {
                     const createPayload = billingClient.code === SERVICE_CODES.NEPURIX
                       ? {
                           ...data,
-                          name: String(data?.name || data?.Name || fullNameFromLead || resolvedUname).trim(),
+                          name: String(fullNameFromLead || data?.name || data?.Name || resolvedUname).replace(/\s+/g, ' ').trim(),
                           username: resolvedUname,
                           email: String(data?.email || data?.Email || custMeta?.lead?.email || '').trim(),
                           panNo: String(data?.panNo || data?.PanNo || custMeta?.panNo || custMeta?.lead?.panNumber || '').trim(),
