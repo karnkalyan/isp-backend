@@ -3703,8 +3703,18 @@ async function listInvoices(req, res, next) {
                                     middleName: true,
                                     lastName: true,
                                     email: true,
-                                    phoneNumber: true
+                                    phoneNumber: true,
+                                    address: true,
+                                    street: true,
+                                    district: true,
+                                    province: true
                                 }
+                            },
+                            connectionUsers: {
+                                where: { isDeleted: false },
+                                take: 1,
+                                orderBy: { id: 'asc' },
+                                select: { username: true }
                             },
                             branch: {
                                 select: {
@@ -3816,9 +3826,10 @@ async function listInvoices(req, res, next) {
                     .join(' ') || 'Unknown'
                 : 'Unknown';
 
-            const customerAddress = order.customer
-                ? [order.customer.street, order.customer.district, order.customer.state].filter(Boolean).join(', ')
+            const customerAddress = order.customer?.lead
+                ? (order.customer.lead.address || [order.customer.lead.street, order.customer.lead.district, order.customer.lead.province].filter(Boolean).join(', '))
                 : '';
+            const radiusUsername = order.customer?.connectionUsers?.[0]?.username || null;
 
             const firstOrderId = firstOrderIdByCustomer.get(order.customerId);
             const isTrialInvoice = Number(order.totalAmount || 0) === 0;
@@ -3879,6 +3890,7 @@ async function listInvoices(req, res, next) {
                 invoiceId: order.invoiceId || `INV-${order.id.toString().padStart(4, '0')}`,
                 rawInvoiceId: order.invoiceId || null,
                 customer: customerName,
+                username: radiusUsername,
                 customerEmail: order.customer?.lead?.email || '',
                 customerPhone: order.customer?.lead?.phoneNumber || '',
                 customerId: order.customer?.customerUniqueId || `CUST-${order.customer?.id}`,
