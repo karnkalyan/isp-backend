@@ -450,7 +450,13 @@ class NepurixClient {
         if (!Array.isArray(list) || !list.length) return null;
         if (targetId) {
           const hit = list.find(c => String(c?.Id ?? c?.id ?? '').trim() === targetId);
-          if (hit) return hit;
+          if (hit) {
+            const hitUser = norm(hit?.Username ?? hit?.UserName ?? hit?.username ?? hit?.ReferenceId ?? hit?.referenceId);
+            // If both sides have usernames and they differ, do NOT reuse another customer's Nepurix ID
+            if (!targetUser || !hitUser || hitUser === targetUser || (targetRef && hitUser === targetRef)) {
+              return hit;
+            }
+          }
         }
         if (targetUser || targetRef) {
           const hit = list.find(c => {
@@ -458,6 +464,8 @@ class NepurixClient {
             return u && ((targetUser && u === targetUser) || (targetRef && u === targetRef));
           });
           if (hit) return hit;
+          // Strictly do NOT fall back to phone/name when a unique username/referenceId is provided
+          return null;
         }
         if (targetPhone) {
           const hit = list.find(c => normPhone(c?.Phone ?? c?.phone ?? c?.Mobile ?? c?.mobile) === targetPhone);

@@ -1798,11 +1798,18 @@ async function getCustomerAccountingProfile(prisma, ispId, customerId) {
   let matched = null;
   let matchedBy = null;
 
-  // 1. Match by stored accountingCustomerId
+  // 1. Match by stored accountingCustomerId (only if its Nepurix Username doesn't belong to a different customer)
   if (localCustomer.accountingCustomerId) {
     const linkedId = String(localCustomer.accountingCustomerId).trim();
-    matched = list.find((row) => String(row?.Id ?? row?.id ?? '').trim() === linkedId) || null;
-    if (matched) matchedBy = 'linked';
+    const candidate = list.find((row) => String(row?.Id ?? row?.id ?? '').trim() === linkedId) || null;
+    if (candidate) {
+      const rUname = norm(candidate?.Username ?? candidate?.UserName ?? candidate?.username ?? candidate?.ReferenceId ?? candidate?.referenceId);
+      const belongsToThisCustomer = !rUname || (!targetRadius && !targetUniqueId) || (targetRadius && rUname === targetRadius) || (targetUniqueId && rUname === targetUniqueId);
+      if (belongsToThisCustomer) {
+        matched = candidate;
+        matchedBy = 'linked';
+      }
+    }
   }
 
   // 2. Strict match by Accounting Username/ReferenceId against RADIUS username OR customerUniqueId (for legacy customers)
