@@ -3305,12 +3305,30 @@ async function listCustomers(req, res, next) {
       const cleanedMacHex = q.replace(/[^0-9A-Fa-f]/g, '').toLowerCase();
       const looksLikeMac = q.includes(':') || q.includes('-') || (/^[0-9a-f]{4,}$/i.test(cleanedMacHex) && cleanedMacHex.length <= 12);
 
+      const digitsOnly = q.replace(/\D/g, '');
+      const normalizedPhone = digitsOnly.length >= 7 ? digitsOnly.slice(-10) : '';
       const orList = [
         { lead: { firstName: { contains: q } } },
+        { lead: { middleName: { contains: q } } },
         { lead: { lastName: { contains: q } } },
         { lead: { email: { contains: q } } },
         { lead: { phoneNumber: { contains: q } } },
         { lead: { secondaryContactNumber: { contains: q } } },
+        ...(normalizedPhone && normalizedPhone !== q ? [
+          { lead: { phoneNumber: { contains: normalizedPhone } } },
+          { lead: { secondaryContactNumber: { contains: normalizedPhone } } }
+        ] : []),
+        ...(parts.length > 1 ? [{
+          lead: {
+            AND: parts.filter(Boolean).map(word => ({
+              OR: [
+                { firstName: { contains: word } },
+                { middleName: { contains: word } },
+                { lastName: { contains: word } }
+              ]
+            }))
+          }
+        }] : []),
         { lead: { address: { contains: q } } },
         { lead: { street: { contains: q } } },
         { lead: { district: { contains: q } } },
