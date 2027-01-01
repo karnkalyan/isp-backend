@@ -3645,10 +3645,13 @@ async function listInvoices(req, res, next) {
         if (search && String(search).trim()) {
             const normalizedSearch = String(search).trim();
             const invoiceNumber = normalizedSearch.match(/^INV-0*(\d+)$/i)?.[1];
+            const acctRefMatch = normalizedSearch.replace(/^(?:NEPURIX|TSHUL)\s*#?\s*/i, '').replace(/^#/, '').trim();
             const numericQuery = /^\d+$/.test(normalizedSearch) ? Number(normalizedSearch) : null;
             const searchWords = normalizedSearch.split(/\s+/).filter(Boolean);
             const searchOr = [
                 { invoiceId: { contains: normalizedSearch } },
+                { accountingInvoiceId: { contains: normalizedSearch } },
+                ...(acctRefMatch && acctRefMatch !== normalizedSearch ? [{ accountingInvoiceId: { contains: acctRefMatch } }] : []),
                 ...(invoiceNumber ? [
                     { invoiceId: { contains: invoiceNumber } },
                     { id: Number(invoiceNumber) }
@@ -3697,6 +3700,7 @@ async function listInvoices(req, res, next) {
                             lead: {
                                 select: {
                                     firstName: true,
+                                    middleName: true,
                                     lastName: true,
                                     email: true,
                                     phoneNumber: true
@@ -3806,7 +3810,10 @@ async function listInvoices(req, res, next) {
             const esewaPayment = esewaPaymentByOrderId.get(String(order.id)) || null;
             const accountingInvoice = accountingInvoices.get(order.id) || null;
             const customerName = order.customer?.lead
-                ? `${order.customer.lead.firstName} ${order.customer.lead.lastName || ''}`.trim()
+                ? [order.customer.lead.firstName, order.customer.lead.middleName, order.customer.lead.lastName]
+                    .map(s => String(s || '').trim())
+                    .filter(Boolean)
+                    .join(' ') || 'Unknown'
                 : 'Unknown';
 
             const customerAddress = order.customer
