@@ -142,6 +142,7 @@ async function listInventoryItems(req, res, next) {
         }
 
         let searchOrConditions = null;
+        let matchedBatchesForPreview = [];
         if (search) {
             const rawSearch = String(search).trim();
             const normalizedSearch = rawSearch.replace(/[^a-zA-Z0-9]/g, '');
@@ -179,13 +180,23 @@ async function listInventoryItems(req, res, next) {
             if (numericBatch && Number.isInteger(numericBatch)) {
                 batchSearchOr.push({ accountingBatchId: numericBatch });
             }
-            const matchedBatches = await req.prisma.inventoryItemBatch.findMany({
+            matchedBatchesForPreview = await req.prisma.inventoryItemBatch.findMany({
                 where: { ispId, OR: batchSearchOr },
-                select: { inventoryItemId: true, accountingItemId: true },
+                select: {
+                    id: true,
+                    inventoryItemId: true,
+                    accountingItemId: true,
+                    accountingBatchId: true,
+                    batchNo: true,
+                    serialNumber: true,
+                    ponSerialNumber: true,
+                    stockQty: true,
+                    status: true
+                },
                 take: 250
             }).catch(() => []);
-            const matchedInvIds = [...new Set(matchedBatches.map(b => b.inventoryItemId).filter(Boolean))];
-            const matchedAccIds = [...new Set(matchedBatches.map(b => b.accountingItemId).filter(Boolean).map(String))];
+            const matchedInvIds = [...new Set(matchedBatchesForPreview.map(b => b.inventoryItemId).filter(Boolean))];
+            const matchedAccIds = [...new Set(matchedBatchesForPreview.map(b => b.accountingItemId).filter(Boolean).map(String))];
             if (matchedInvIds.length) {
                 searchOrConditions.push({ id: { in: matchedInvIds } });
             }
@@ -384,6 +395,13 @@ async function listInventoryItems(req, res, next) {
             const effectiveAvail = hasBatches ? batchSummary.remainingQty : Number(item.availableQty ?? item.qty ?? 0);
             const effectiveUsed = hasBatches ? batchSummary.usedQty : Math.max(0, effectiveQty - effectiveAvail);
 
+            const matchedForRow = matchedBatchesForPreview.length
+                ? matchedBatchesForPreview.filter(mb =>
+                    (mb.inventoryItemId && mb.inventoryItemId === item.id) ||
+                    (item.accountingItemId && mb.accountingItemId && String(mb.accountingItemId) === String(item.accountingItemId))
+                ).slice(0, 5)
+                : [];
+
             return {
                 ...item,
                 ...(isMultiBatchParent ? {
@@ -405,6 +423,7 @@ async function listInventoryItems(req, res, next) {
                 batchTotalQty: batchSummary ? batchSummary.totalQty : 0,
                 batchRemainingQty: batchSummary ? batchSummary.remainingQty : 0,
                 batchUsedQty: batchSummary ? batchSummary.usedQty : 0,
+                ...(matchedForRow.length ? { matchedBatches: matchedForRow } : {}),
                 branch: isMultiBatchParent ? null : (item.branchId ? branchById.get(item.branchId) || null : null),
                 user: isMultiBatchParent ? null : (item.userId ? userById.get(item.userId) || null : null),
                 customer: isMultiBatchParent ? null : (item.customerId ? customerById.get(item.customerId) || null : null),
@@ -3258,11 +3277,273 @@ async function createLocalItemBatch(req, res, next) {
     }
 }
 
+function parseJsonArraySafe(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim()) {
+        try {
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed : [];
+        } catch {
+            return [];
+        }
+    }
+    return [];
+}
+
+function normalizePurchaseInvoiceRow(row) {
+    const details = parseJsonArraySafe(row?.Detail ?? row?.detail).map(d => ({
+        itemId: d?.ItemId ?? d?.itemId ?? null,
+        itemName: String(d?.ItemName ?? d?.itemName ?? '').trim(),
+        itemUnit: String(d?.ItemUnit ?? d?.itemUnit ?? '').trim(),
+        isBatchPerQuantity: Boolean(d?.IsBatchPerQuantity ?? d?.isBatchPerQuantity),
+        quantity: Number(d?.Quantity ?? d?.quantity ?? 0),
+        rate: Number(d?.Rate ?? d?.rate ?? 0),
+        basicAmount: Number(d?.BasicAmount ?? d?.basicAmount ?? 0),
+        discountAmount: Number(d?.DiscountAmount ?? d?.discountAmount ?? 0),
+        amount: Number(d?.Amount ?? d?.amount ?? 0),
+        description: String(d?.Description ?? d?.description ?? '').trim(),
+        batches: (Array.isArray(d?.Batches) ? d.Batches : (Array.isArray(d?.batches) ? d.batches : [])).map(b => ({
+            batchId: b?.BatchId ?? b?.batchId ?? null,
+            batchNo: String(b?.BatchNo ?? b?.batchNo ?? '').trim(),
+            batchAttribute: b?.BatchAttribute ?? b?.batchAttribute ?? null
+        }))
+    }));
+    const finTags = parseJsonArraySafe(row?.FinTagDetail ?? row?.finTagDetail).map(f => ({
+        category: String(f?.Category ?? f?.category ?? '').trim(),
+        finTag: String(f?.FinTag ?? f?.finTag ?? '').trim()
+    }));
+    return {
+        id: row?.Id ?? row?.id,
+        invoiceType: row?.InvoiceType ?? row?.invoiceType ?? null,
+        documentNo: row?.DocumentNo ?? row?.documentNo ?? null,
+        displayDocumentNo: row?.DisplayDocumentNo ?? row?.displayDocumentNo ?? null,
+        date: row?.Date ?? row?.date ?? null,
+        dueDate: row?.DueDate ?? row?.dueDate ?? null,
+        vendorId: row?.VendorId ?? row?.vendorId ?? null,
+        vendor: row?.Vendor ?? row?.vendor ?? null,
+        partyBillNo: row?.PartyBillNo ?? row?.partyBillNo ?? null,
+        remarks: row?.Remarks ?? row?.remarks ?? null,
+        subTotal: Number(row?.SubTotal ?? row?.subTotal ?? 0),
+        discount: Number(row?.Discount ?? row?.discount ?? 0),
+        taxableAmount: Number(row?.TaxableAmount ?? row?.taxableAmount ?? 0),
+        vat: Number(row?.Vat ?? row?.vat ?? 0),
+        netAmount: Number(row?.NetAmount ?? row?.netAmount ?? 0),
+        finTagDetail: finTags,
+        details
+    };
+}
+
+async function listAccountingPurchaseInvoices(req, res, next) {
+    try {
+        const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+        const billingClients = await ServiceFactory.getActiveBillingClients(req.ispId, req.prisma);
+        const nepurix = billingClients.find(c => c.client?.purchaseInvoice?.list) || billingClients[0];
+        if (!nepurix?.client?.purchaseInvoice?.list) {
+            return res.status(400).json({ error: 'Accounting purchase-invoice service is not configured or enabled.' });
+        }
+
+        const raw = await nepurix.client.purchaseInvoice.list();
+        const rows = Array.isArray(raw) ? raw : (Array.isArray(raw?.Data) ? raw.Data : []);
+        let normalized = rows.map(normalizePurchaseInvoiceRow).sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+
+        const q = String(req.query?.search || '').trim().toLowerCase();
+        if (q) {
+            normalized = normalized.filter(inv => {
+                if (
+                    String(inv.displayDocumentNo || '').toLowerCase().includes(q) ||
+                    String(inv.vendor || '').toLowerCase().includes(q) ||
+                    String(inv.partyBillNo || '').toLowerCase().includes(q) ||
+                    String(inv.remarks || '').toLowerCase().includes(q) ||
+                    inv.finTagDetail.some(f => f.finTag.toLowerCase().includes(q))
+                ) return true;
+                return inv.details.some(d =>
+                    d.itemName.toLowerCase().includes(q) ||
+                    d.description.toLowerCase().includes(q) ||
+                    d.batches.some(b =>
+                        String(b.batchNo || '').toLowerCase().includes(q) ||
+                        String(b.batchId || '').includes(q) ||
+                        JSON.stringify(b.batchAttribute || '').toLowerCase().includes(q)
+                    )
+                );
+            });
+        }
+
+        const pageNum = Math.max(1, Number(req.query?.page) || 1);
+        const limitNum = Math.min(100, Math.max(1, Number(req.query?.limit) || 25));
+        const total = normalized.length;
+        const paged = normalized.slice((pageNum - 1) * limitNum, pageNum * limitNum);
+
+        return res.json({
+            success: true,
+            provider: nepurix.code || 'NEPURIX',
+            data: paged,
+            pagination: {
+                page: pageNum,
+                limit: limitNum,
+                total,
+                totalPages: Math.max(1, Math.ceil(total / limitNum))
+            }
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
+async function syncPurchaseInvoicesFromAccounting(req, res, next) {
+    try {
+        const ispId = Number(req.ispId);
+        const { ServiceFactory } = require('../lib/clients/ServiceFactory');
+        const {
+            parseNepurixBatchAttributes,
+            isBatchUsed,
+            recalculateInventoryItemQtyFromBatches
+        } = require('../utils/nepurixBatchHelper');
+
+        const billingClients = await ServiceFactory.getActiveBillingClients(ispId, req.prisma);
+        const nepurix = billingClients.find(c => c.client?.purchaseInvoice?.list) || billingClients[0];
+        if (!nepurix?.client?.purchaseInvoice?.list) {
+            return res.status(400).json({ error: 'Accounting purchase-invoice service is not configured or enabled.' });
+        }
+
+        const providerCode = nepurix.code || 'NEPURIX';
+        const raw = await nepurix.client.purchaseInvoice.list();
+        const rows = Array.isArray(raw) ? raw : (Array.isArray(raw?.Data) ? raw.Data : []);
+        const invoices = rows.map(normalizePurchaseInvoiceRow);
+
+        let itemsCreated = 0;
+        let batchesUpserted = 0;
+        const touchedItems = new Map();
+
+        for (const inv of invoices) {
+            for (const d of inv.details) {
+                if (!d.itemId && !d.itemName) continue;
+                const accItemIdStr = d.itemId ? String(d.itemId) : null;
+
+                let parentItem = await req.prisma.InventoryItem.findFirst({
+                    where: {
+                        ispId,
+                        ...(accItemIdStr ? { accountingItemId: accItemIdStr } : { name: d.itemName }),
+                        customerId: null
+                    },
+                    orderBy: { id: 'asc' }
+                });
+
+                if (!parentItem) {
+                    const mappedType = inferInventoryTypeFromAccounting({
+                        name: d.itemName,
+                        itemGroup: '',
+                        unit: d.itemUnit
+                    });
+                    parentItem = await req.prisma.InventoryItem.create({
+                        data: {
+                            type: mappedType,
+                            name: d.itemName || `Item #${accItemIdStr}`,
+                            status: 'IN_STOCK',
+                            condition: 'Good',
+                            ispId,
+                            qty: Math.max(1, Math.round(d.quantity || 1)),
+                            availableQty: Math.max(1, Math.round(d.quantity || 1)),
+                            accountingItemId: accItemIdStr,
+                            accountingProvider: providerCode,
+                            unit: d.itemUnit || null,
+                            unitSymbol: d.itemUnit || null,
+                            purchaseRate: d.rate || null,
+                            updatedAt: new Date()
+                        }
+                    });
+                    itemsCreated++;
+                } else if (d.rate && !parentItem.purchaseRate) {
+                    await req.prisma.InventoryItem.update({
+                        where: { id: parentItem.id },
+                        data: { purchaseRate: d.rate, updatedAt: new Date() }
+                    }).catch(() => {});
+                }
+
+                for (const b of d.batches) {
+                    const bId = Number(b.batchId);
+                    if (!Number.isInteger(bId) || bId <= 0) continue;
+
+                    const rawAttrStr = typeof b.batchAttribute === 'string'
+                        ? b.batchAttribute
+                        : (b.batchAttribute ? JSON.stringify(b.batchAttribute) : null);
+                    const { serialNumber, ponSerialNumber } = parseNepurixBatchAttributes(b.batchAttribute);
+
+                    const existingBatch = await req.prisma.inventoryItemBatch.findUnique({
+                        where: {
+                            ispId_accountingProvider_accountingBatchId: {
+                                ispId,
+                                accountingProvider: providerCode,
+                                accountingBatchId: bId
+                            }
+                        }
+                    }).catch(() => null);
+
+                    const unitStock = d.isBatchPerQuantity ? 1 : (d.batches.length === 1 && d.quantity > 0 ? d.quantity : 1);
+
+                    if (existingBatch) {
+                        const used = isBatchUsed(existingBatch);
+                        await req.prisma.inventoryItemBatch.update({
+                            where: { id: existingBatch.id },
+                            data: {
+                                ...(parentItem?.id && !existingBatch.inventoryItemId ? { inventoryItemId: parentItem.id } : {}),
+                                ...(accItemIdStr ? { accountingItemId: accItemIdStr } : {}),
+                                itemName: d.itemName || existingBatch.itemName,
+                                batchNo: b.batchNo || existingBatch.batchNo,
+                                serialNumber: serialNumber || existingBatch.serialNumber,
+                                ponSerialNumber: ponSerialNumber || existingBatch.ponSerialNumber,
+                                rawAttributesJson: rawAttrStr || existingBatch.rawAttributesJson,
+                                ...(!used && unitStock > Number(existingBatch.stockQty || 0) ? { stockQty: unitStock } : {}),
+                                lastSyncedAt: new Date()
+                            }
+                        });
+                    } else {
+                        await req.prisma.inventoryItemBatch.create({
+                            data: {
+                                ispId,
+                                inventoryItemId: parentItem?.id || null,
+                                accountingItemId: accItemIdStr || String(parentItem.id),
+                                accountingBatchId: bId,
+                                accountingProvider: providerCode,
+                                itemName: d.itemName || parentItem?.name || null,
+                                batchNo: b.batchNo || null,
+                                serialNumber,
+                                ponSerialNumber,
+                                stockQty: unitStock,
+                                rawAttributesJson: rawAttrStr,
+                                status: 'IN_STOCK',
+                                lastSyncedAt: new Date()
+                            }
+                        });
+                    }
+                    batchesUpserted++;
+                    if (parentItem?.id) touchedItems.set(parentItem.id, accItemIdStr);
+                }
+            }
+        }
+
+        for (const [itemId, accId] of touchedItems.entries()) {
+            await recalculateInventoryItemQtyFromBatches(req.prisma, ispId, itemId, accId);
+        }
+
+        return res.json({
+            success: true,
+            invoiceCount: invoices.length,
+            itemsCreated,
+            batchesUpserted,
+            updatedParentItems: touchedItems.size
+        });
+    } catch (err) {
+        next(err);
+    }
+}
+
 module.exports = {
     listInventoryItems,
     listInventoryItemGroups,
     syncItemsFromAccounting,
     revalidateAccountingItems,
+    listAccountingPurchaseInvoices,
+    syncPurchaseInvoicesFromAccounting,
     addInventoryItem,
     updateInventoryItem,
     deleteInventoryItem,

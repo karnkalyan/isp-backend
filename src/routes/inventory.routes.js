@@ -66,6 +66,8 @@ module.exports = (prisma) => {
     router.get('/batches', auth, checkPermission('inventory_read'), inventoryController.listAllInventoryBatches);
     router.post('/sync-accounting', auth, checkPermission('inventory_manage'), inventoryController.syncItemsFromAccounting);
     router.post('/revalidate-accounting', auth, checkPermission('inventory_manage'), inventoryController.revalidateAccountingItems);
+    router.get('/purchase-invoices', auth, checkPermission('inventory_read'), inventoryController.listAccountingPurchaseInvoices);
+    router.post('/sync-purchase-invoices', auth, checkPermission('inventory_manage'), inventoryController.syncPurchaseInvoicesFromAccounting);
     router.get('/assigned/me', auth, inventoryController.listMyAssignedInventory);
     router.post('/assigned/me/return', auth, inventoryController.returnMyAssignedDevice);
     router.post('/', auth, checkPermission('inventory_manage'), inventoryController.addInventoryItem);

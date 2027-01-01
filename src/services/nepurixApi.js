@@ -260,6 +260,7 @@ class NepurixClient {
 
       const isListEndpoint = 
         urlPath.includes('/sales-invoices') ||
+        urlPath.includes('/purchase-invoice') ||
         urlPath.includes('/customer') ||
         urlPath.includes('/item-batch') ||
         urlPath.includes('/item') ||
@@ -298,7 +299,8 @@ class NepurixClient {
           (urlPath === '/api/v1/item' ||
             urlPath.startsWith('/api/v1/item-batch') ||
             urlPath === '/api/v1/customer' ||
-            urlPath === '/api/v1/sales-invoices');
+            urlPath === '/api/v1/sales-invoices' ||
+            urlPath === '/api/v1/purchase-invoice');
         if (isBulkList) {
           const itemCount = Array.isArray(res.data?.Data) ? res.data.Data.length : (Array.isArray(res.data) ? res.data.length : 0);
           console.log(`[NEPURIX RESPONSE SUCCESS] ${method} ${urlPath} - Status: ${res.status} - Records: ${itemCount}`);
@@ -684,6 +686,13 @@ class NepurixClient {
     update: async (id, payload) => {
       const res = await this.#apiRequest(`/api/v1/sales-invoices?id=${id}`, 'PUT', payload);
       return this.#normalizeResult(res);
+    },
+  };
+
+  purchaseInvoice = {
+    list: async () => {
+      const res = await this.#apiRequest('/api/v1/purchase-invoice', 'GET');
+      return this.#normalizeResult(res, []);
     },
   };
 
