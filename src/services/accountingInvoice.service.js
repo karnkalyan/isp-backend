@@ -889,6 +889,42 @@ async function buildNepurixPayload(prisma, ispId, order, customItemsToUse = null
   return payload;
 }
 
+async function ensureNepurixCustomerForOrder(prisma, ispId, order, service) {
+  if (!service || service.code !== SERVICE_CODES.NEPURIX || !order?.customer || !service.client?.customer?.create) {
+    return null;
+  }
+  try {
+    const lead = order.customer.lead || {};
+    const fullName = [lead.firstName, lead.middleName, lead.lastName]
+      .map(s => String(s || '').trim())
+      .filter(Boolean)
+      .join(' ')
+      .trim() || order.customer.customerUniqueId || `Customer #${order.customer.id}`;
+    const radiusUsername = order.customer.connectionUsers?.[0]?.username || order.customer.customerUniqueId || '';
+    const res = await service.client.customer.create({
+      accountingCustomerId: order.customer.accountingCustomerId || null,
+      name: fullName,
+      username: radiusUsername,
+      referenceId: order.customer.customerUniqueId || radiusUsername,
+      email: lead.email || '',
+      phone: lead.phoneNumber || '',
+      panNo: order.customer.panNo || '',
+      address: lead.address || [lead.street, lead.district, lead.province].filter(Boolean).join(', ') || ''
+    });
+    const matchedId = res?.Id ?? res?.id ?? null;
+    if (matchedId && String(matchedId) !== String(order.customer.accountingCustomerId || '')) {
+      await prisma.customer.update({
+        where: { id: order.customer.id },
+        data: { accountingCustomerId: String(matchedId) }
+      }).catch(() => {});
+    }
+    return res;
+  } catch (err) {
+    console.warn(`[ACCOUNTING SYNC] Non-fatal ensureNepurixCustomerForOrder warning:`, err.message);
+    return null;
+  }
+}
+
 function buildTshulPayload(order, rawItemsToUse, tscPercentage = 10, discountAllocationMode = 'PROPORTIONAL_AMOUNT') {
   const lead = order.customer?.lead || {};
   const customerReferenceId = order.customer?.customerUniqueId || `CUST-${order.customerId}`;
@@ -1036,6 +1072,9 @@ async function syncOrderToAccounting(prisma, ispId, orderId) {
     await ensureFinanceSchemaOnce(prisma);
 
     const itemsToUse = await buildAccountingItems(prisma, ispId, order, service, { bypassCatalogCache: true });
+    if (service.code === SERVICE_CODES.NEPURIX) {
+      await ensureNepurixCustomerForOrder(prisma, ispId, order, service);
+    }
     const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
     const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
     const tscPct = number(tscSetting?.value || 10);
@@ -1240,11 +1279,15 @@ async function revalidateAccountingInvoice(prisma, ispId, { orderId = null, acco
   let apiResult = null;
   try {
     const itemsToUse = await buildAccountingItems(prisma, ispId, order, service, { bypassCatalogCache: true });
+    if (service.code === SERVICE_CODES.NEPURIX) {
+      await ensureNepurixCustomerForOrder(prisma, ispId, order, service);
+    }
     const tscSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'tscPercentage' } });
     const discModeSetting = await prisma.iSPSettings.findFirst({ where: { ispId: Number(ispId), key: 'discountAllocationMode' } }).catch(() => null);
     const tscPct = number(tscSetting?.value || 10);
 
     if (service.code === SERVICE_CODES.NEPURIX) {
+      await ensureNepurixCustomerForOrder(prisma, ispId, order, service);
       const basePayload = await buildNepurixPayload(prisma, ispId, order, itemsToUse, service);
       const { deactivationDate, ...restPayload } = basePayload;
       payload = {
