@@ -1849,6 +1849,7 @@ module.exports = {
   buildNepurixPayload,
   syncOrderToAccounting,
   revalidateAccountingInvoice,
+  updateAccountingInvoiceForOrder: revalidateAccountingInvoice,
   revalidateNepurixCustomers,
   getCustomerAccountingProfile,
   fetchAccountingInvoices

@@ -338,7 +338,7 @@ class NepurixClient {
           serviceCode: 'NEPURIX',
           operation: `${method} ${urlPath}`,
           status: 'failed',
-          message: String(errMsg),
+          message: String(errMsg || '').slice(0, 190),
           data: {
             request: { data },
             response: res.data
@@ -358,7 +358,7 @@ class NepurixClient {
             serviceCode: 'NEPURIX',
             operation: `${method} ${path}`,
             status: 'failed',
-            message: String(apiErr),
+            message: String(apiErr || '').slice(0, 190),
             data: {
               request: { data },
               errorResponse: err.response.data
@@ -376,7 +376,7 @@ class NepurixClient {
           serviceCode: 'NEPURIX',
           operation: `${method} ${path}`,
           status: 'failed',
-          message: err.message,
+          message: String(err.message || '').slice(0, 190),
           data: {
             request: { data }
           }
